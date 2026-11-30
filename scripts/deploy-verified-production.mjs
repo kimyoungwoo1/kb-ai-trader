@@ -171,11 +171,35 @@ const activeWranglerVersion = async () => {
   const output=await cliRead(['wrangler','deployments','status','--name',name],'Wrangler 현재 운영 버전 조회')
   return parseActiveVersion(output)
 }
+async function readProductionHealth(){
+  const url=domain+'/api/health'
+  const transient=new Set(['EAI_AGAIN','ECONNRESET','ETIMEDOUT','UND_ERR_CONNECT_TIMEOUT','UND_ERR_SOCKET','TimeoutError'])
+  for(let attempt=1;attempt<=3;attempt++){
+    let reason
+    let retryable
+    try{
+      const response=await fetch(url,{cache:'no-store',signal:AbortSignal.timeout(15000)})
+      if(response.ok)return response
+      reason='HTTP '+response.status
+      retryable=[502,503,504,520,521,522,523,524].includes(response.status)
+      void response.body?.cancel().catch(()=>{})
+    }catch(error){
+      const direct=error?.cause?.code||error?.code||error?.name
+      const nested=error?.cause?.errors
+      const codes=[direct,...(Array.isArray(nested)?nested.map(item=>item?.code):[])]
+        .filter(code=>typeof code==='string'&&/^[A-Za-z0-9_]{1,50}$/.test(code))
+      reason=[...new Set(codes)].join(', ')||'네트워크 오류'
+      retryable=codes.some(code=>transient.has(code))
+    }
+    if(!retryable||attempt===3)throw Error('현재 운영 Worker 헬스 조회 실패 ('+url+' · '+reason+')')
+    console.warn('○ 운영 Worker 헬스 조회 지연 ('+reason+') · 재확인 '+attempt+'/2')
+    await delay(attempt*1000)
+  }
+}
 async function main(){
   ensure(existsSync('worker/wrangler.jsonc'),'저장소 루트에서 실행해야 합니다.')
   console.log('1/7 운영 버전·KB 바인딩 사전 검증')
-  const preflight=await fetch(domain+'/api/health',{cache:'no-store',signal:AbortSignal.timeout(15000)})
-  ensure(preflight.ok,'현재 운영 Worker가 정상 응답하지 않아 안전 배포를 중단합니다.')
+  const preflight=await readProductionHealth()
   const health=await preflight.json()
   ensure(health?.success===true&&health?.service==='kb-ai-trader-api','현재 운영 Worker 헬스체크에 실패했습니다.')
   console.log('✓ 기존 운영 Worker 응답 정상 (KB 실계좌 연결은 배포 후 별도 검사)')
