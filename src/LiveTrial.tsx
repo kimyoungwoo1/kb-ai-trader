@@ -13,6 +13,9 @@ type LiveProgress={
 }
 type TrialStatus={enabled:boolean;armed?:boolean;hardEnabled?:boolean;mode:string;message:string;limits:{budget:number;maxDailyBuys:number;maxSymbols:number;orderType:string};orders?:LiveOrder[];progress?:LiveProgress|null}
 type AutoDiagnostic={decision:string;checkedAt:string;sample?:{name:string;code:string;price:number;scanAt?:string}}
+type OrderResolution=
+  | {orderId:string;stage:'confirm'|'checking'}
+  | {orderId:string;stage:'success'|'error';message:string}
 const API='/api/live/trial'
 const decisionLabels:Record<string,string>={
  accepted_not_filled:'KB 주문 접수 · 체결 확인 대기', rejected:'KB 주문 거부',
@@ -65,6 +68,7 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
   const [diagnosticError,setDiagnosticError]=useState('')
   const [checkingDiagnostic,setCheckingDiagnostic]=useState(false)
   const [confirmation,setConfirmation]=useState('')
+  const [resolution,setResolution]=useState<OrderResolution|null>(null)
   // Account data is centrally loaded once by App after login.
   // Switching to this menu must never start a second brokerage lookup.
   // The existing explicit Refresh button still calls App's shared refresh.
@@ -102,22 +106,22 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
     }catch(e){setError(e instanceof Error?e.message:'잠금 실패')}finally{setBusy(false)}
   }
   const resolveMissingOrder=async(order:LiveOrder)=>{
-    const confirmed=window.confirm(
-      `${order.trading_day} ${order.code} 매수 ${order.quantity}주 × ${order.limit_price.toLocaleString('ko-KR')}원\n`+
-      '같은 계좌의 M-able 전체 주문내역에 이 주문이 없음을 확인하셨나요? '+
-      'KB 조회도 통과하면 이 기록이 종료됩니다. 자동매매 승인 상태라면 이후 새 주문이 발생할 수 있습니다.')
-    if(!confirmed)return
-    setBusy(true);setError('');setFeedback('')
+    const orderId=order.id
+    setResolution({orderId,stage:'checking'})
     try{
       const response=await fetch(API,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},
-        body:JSON.stringify({action:'resolveMissingOrder',orderId:order.id,confirmation:'KB 주문내역 없음 확인'}),
+        body:JSON.stringify({action:'resolveMissingOrder',orderId,confirmation:'KB 주문내역 없음 확인'}),
         signal:AbortSignal.timeout(100_000)})
-      const data=await response.json()
-      if(!response.ok||!data.success)throw Error(data.message||'미확정 주문 대조 실패')
-      await load()
-      setFeedback(data.message)
-    }catch(e){setError(e instanceof Error?e.message:'미확정 주문 대조 실패')}
-    finally{setBusy(false)}
+      const data=await response.json().catch(()=>null)
+      if(!response.ok||data?.success!==true){
+        setResolution({orderId,stage:'error',message:data?.message||`종결 결과를 확인하지 못했습니다 (HTTP ${response.status}). 새로고침 후 원장을 확인해 주세요.`})
+      }else{
+        setResolution({orderId,stage:'success',message:data.message||'미확정 주문 기록을 종결했습니다.'})
+      }
+    }catch(e){
+      const reason=e instanceof Error&&e.name==='TimeoutError'?'대조 응답 시간 초과':'대조 요청 연결 오류'
+      setResolution({orderId,stage:'error',message:reason+' · 새로고침 후 원장의 상태를 확인해 주세요.'})
+    }finally{void load()}
   }
   async function runDiagnostic(){
     setCheckingDiagnostic(true);setDiagnostic(null);setDiagnosticError('')
@@ -195,10 +199,21 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
           <p className="notification-hint">{order.quantity}주 × {order.limit_price.toLocaleString('ko-KR')}원 · 체결 {order.filled_quantity}주 · KB 원주문번호 {order.broker_order_id||'확인 불가'} · 갱신 {new Date(order.updated_at).toLocaleString('ko-KR')}</p>
           {order.cancel_order_no&&<p className="notification-hint">KB 취소 주문번호 {order.cancel_order_no} · {order.state==='CANCELED'?'증권사 취소 완료 증빙 확인':'취소 요청 접수 확인 · 최종 완료 미확정'}</p>}
           {(order.state==='UNKNOWN'||order.state==='SENDING'||order.cancel_status==='UNKNOWN')&&<p className="live-trial-inline-error">증권사 처리 여부를 확인하기 전까지 동일 주문을 자동으로 다시 보내지 않아.</p>}
-          {order.state==='UNKNOWN'&&order.side==='BUY'&&!order.broker_order_id&&order.filled_quantity===0&&
-            order.trading_day<today&&
-            <button type="button" className="outline-button" disabled={busy}
-              onClick={()=>void resolveMissingOrder(order)}>KB 내역 대조 후 종결</button>}
+          {order.state==='UNKNOWN'&&order.side==='BUY'&&!order.broker_order_id&&order.filled_quantity===0&&order.trading_day<today&&
+            (resolution?.orderId===order.id&&resolution.stage==='confirm'?
+              <div className="notification-actions">
+                <p className="notification-hint">{order.trading_day} {order.code} 주문이 같은 계좌의 M-able 전체 주문내역에 없는지 확인해 주세요. KB 조회까지 통과하면 이 기록이 종결되며, 자동매매가 승인된 상태에서는 이후 새 주문이 발생할 수 있습니다.</p>
+                <button type="button" className="outline-button" onClick={()=>void resolveMissingOrder(order)}>내역 없음 확인 · 대조 시작</button>
+                <button type="button" className="outline-button" onClick={()=>setResolution(null)}>취소</button>
+              </div>:
+              <button type="button" className="outline-button" disabled={busy||resolution?.stage==='checking'}
+                onClick={()=>setResolution({orderId:order.id,stage:'confirm'})}>
+                {resolution?.orderId===order.id&&resolution.stage==='checking'?'KB 주문내역 대조 중…':'KB 내역 대조 후 종결'}
+              </button>)}
+          {resolution?.orderId===order.id&&resolution.stage==='checking'&&<p role="status">KB에서 {order.trading_day} 주문내역을 조회 중입니다.</p>}
+          {resolution?.orderId===order.id&&(resolution.stage==='success'||resolution.stage==='error')&&
+            <p role={resolution.stage==='error'?'alert':'status'}
+              className={resolution.stage==='error'?'live-trial-inline-error':'live-trial-inline-success'}>{resolution.message}</p>}
         </article>)}</div>:<p className="notification-hint">자동매매 주문 기록 없음</p>}
     </div>
     <LiveReadiness token={token}/>
