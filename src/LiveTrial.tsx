@@ -1,4 +1,5 @@
 import {LIVE_BUY_CONFIRMATION} from './livePilotLimits'
+import {kstTradingDay} from './marketSession'
 import { useCallback, useEffect, useState } from 'react'
 import { AlertTriangle, CheckCircle2, Lock, RefreshCw } from 'lucide-react'
 import LiveOrderLookup from './LiveOrderLookup'
@@ -46,7 +47,7 @@ export function orderStatusLabel(order:LiveOrder):string{
  if(order.state==='PARTIAL')return '부분체결 · 잔여 주문 진행'
  if(order.state==='ACCEPTED')return '주문 접수 · 체결 확인 중'
  if(order.state==='SENDING'||order.state==='UNKNOWN')return '주문 응답 불명 · 중복 주문 차단'
- if(order.state==='REJECTED')return '주문 거부'
+ if(order.state==='REJECTED')return '주문 종료 · 체결 없음'
  return order.state
 }
 type Props={
@@ -100,6 +101,24 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
       setFeedback('✓ '+(data.message||'실주문 잠금 상태를 확인했습니다.')+' · '+new Date().toLocaleTimeString('ko-KR'))
     }catch(e){setError(e instanceof Error?e.message:'잠금 실패')}finally{setBusy(false)}
   }
+  const resolveMissingOrder=async(order:LiveOrder)=>{
+    const confirmed=window.confirm(
+      `${order.trading_day} ${order.code} 매수 ${order.quantity}주 × ${order.limit_price.toLocaleString('ko-KR')}원\n`+
+      '같은 계좌의 M-able 전체 주문내역에 이 주문이 없음을 확인하셨나요? '+
+      'KB 조회도 통과하면 이 기록이 종료됩니다. 자동매매 승인 상태라면 이후 새 주문이 발생할 수 있습니다.')
+    if(!confirmed)return
+    setBusy(true);setError('');setFeedback('')
+    try{
+      const response=await fetch(API,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},
+        body:JSON.stringify({action:'resolveMissingOrder',orderId:order.id,confirmation:'KB 주문내역 없음 확인'}),
+        signal:AbortSignal.timeout(100_000)})
+      const data=await response.json()
+      if(!response.ok||!data.success)throw Error(data.message||'미확정 주문 대조 실패')
+      await load()
+      setFeedback(data.message)
+    }catch(e){setError(e instanceof Error?e.message:'미확정 주문 대조 실패')}
+    finally{setBusy(false)}
+  }
   async function runDiagnostic(){
     setCheckingDiagnostic(true);setDiagnostic(null);setDiagnosticError('')
     try{
@@ -113,6 +132,7 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
     finally{setCheckingDiagnostic(false)}
   }
   const armed=status?.armed??status?.enabled??false
+  const today=kstTradingDay()
   const autoOrders=status?.orders?.filter(order=>!order.id.startsWith('manual-buy-'))??[]
   return <section className="notification-page">
     <div className="page-heading"><div><div className="eyebrow">LIVE TRADING · CONTROLLED PILOT</div>
@@ -175,6 +195,10 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
           <p className="notification-hint">{order.quantity}주 × {order.limit_price.toLocaleString('ko-KR')}원 · 체결 {order.filled_quantity}주 · KB 원주문번호 {order.broker_order_id||'확인 불가'} · 갱신 {new Date(order.updated_at).toLocaleString('ko-KR')}</p>
           {order.cancel_order_no&&<p className="notification-hint">KB 취소 주문번호 {order.cancel_order_no} · {order.state==='CANCELED'?'증권사 취소 완료 증빙 확인':'취소 요청 접수 확인 · 최종 완료 미확정'}</p>}
           {(order.state==='UNKNOWN'||order.state==='SENDING'||order.cancel_status==='UNKNOWN')&&<p className="live-trial-inline-error">증권사 처리 여부를 확인하기 전까지 동일 주문을 자동으로 다시 보내지 않아.</p>}
+          {order.state==='UNKNOWN'&&order.side==='BUY'&&!order.broker_order_id&&order.filled_quantity===0&&
+            order.trading_day<today&&
+            <button type="button" className="outline-button" disabled={busy}
+              onClick={()=>void resolveMissingOrder(order)}>KB 내역 대조 후 종결</button>}
         </article>)}</div>:<p className="notification-hint">자동매매 주문 기록 없음</p>}
     </div>
     <LiveReadiness token={token}/>

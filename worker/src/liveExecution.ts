@@ -10,7 +10,7 @@ import {readKbBuyingPower,evaluateBuyPreview} from './liveRiskPreflight'
 import {lookupKbOrder,lookupKbCancelEvidence,listKbRecentOrders} from './kbOrderContract'
 import {submitKbLimitOnce,submitKbCancelOnce} from './kbOrderSubmit'
 import {getKbAccessToken,kbBaseUrl,type KbCredentials} from './kbToken'
-import {readLiveBuyJournalSummary,transitionOrder,type OrderRecord} from './liveOrderJournal'
+import {readLiveBuyJournalSummary,transitionOrder,validateOrderIntent,type OrderRecord} from './liveOrderJournal'
 
 type Db=any
 export type LiveEnv=KbCredentials&KbAccountEgress&{LIVE_TRADING_HARD_ENABLE?:string}
@@ -406,6 +406,30 @@ export async function cancelStaleLiveOrders(
  * independent SSQM2341 completion row linked by both order numbers, plus
  * quantity conservation. Ambiguous results remain CANCEL_REQUESTED.
  */
+export async function resolveMissingLiveOrder(db:Db,env:LiveEnv,id:string,now=new Date()){
+ if(!/^[A-Za-z0-9:_.-]{1,120}$/.test(id))return 'ineligible'
+ const raw=await db.prepare('SELECT * FROM live_order_journal WHERE id=?').bind(id).first()
+ if(!raw)return 'ineligible'
+ const row=rowFromDb(raw)
+ const date=new Date(row.tradingDay+'T03:00:00.000Z')
+ if(row.state!=='UNKNOWN'||row.brokerOrderId!==null||row.filledQuantity!==0||
+    row.side!=='BUY'||validateOrderIntent(row)||!Number.isFinite(date.getTime())||
+    tradingDay(date)!==row.tradingDay||row.tradingDay>=tradingDay(now))return 'ineligible'
+ const day=dateToKb(row.tradingDay)
+ try{
+  const history=await listKbRecentOrders(env,1,date)
+  if(history.partial||history.checkedDates.length!==1||history.checkedDates[0]!==day)return 'history_unavailable'
+  if(history.orders.some(order=>order.code===row.code))return 'broker_record_found'
+ }catch{return 'history_unavailable'}
+ const resolved=transitionOrder(row,'REJECTED',0,null,now)
+ const update=await db.prepare(
+  "UPDATE live_order_journal SET state=?,updated_at=? WHERE id=? AND trading_day=? AND code=? "+
+  "AND side='BUY' AND quantity=? AND limit_price=? AND state='UNKNOWN' AND broker_order_id IS NULL "+
+  "AND filled_quantity=0 AND updated_at=? AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE order_id=?)"
+ ).bind(resolved.state,resolved.updatedAt,id,row.tradingDay,row.code,row.quantity,row.limitPrice,row.updatedAt,id).run()
+ return changed(update)?'resolved':'ineligible'
+}
+
 export async function reconcileLiveOrders(db:Db|undefined,env:LiveEnv):Promise<{checked:number;updated:number;unresolved:number}>{
  if(!db)return {checked:0,updated:0,unresolved:0}
  const result=await db.prepare("SELECT * FROM live_order_journal WHERE state IN ('SENDING','UNKNOWN','ACCEPTED','PARTIAL','CANCEL_REQUESTED') ORDER BY created_at LIMIT 10").all()

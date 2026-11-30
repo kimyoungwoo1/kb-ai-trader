@@ -2,7 +2,7 @@ import {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/m
 export {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/marketSession'
 import {readLiveBuyJournalSummary} from './liveOrderJournal'
 import {LIVE_BUY_LIMIT_WON,LIVE_BUY_CONFIRMATION,liveBuyRequiredCash} from '../../src/livePilotLimits'
-import { getLiveGate, disarmLiveTrading, armLiveTrading, submitManualLimitBuy, diagnoseAutoBuy, type LiveEnv } from './liveExecution'
+import { getLiveGate, disarmLiveTrading, armLiveTrading, submitManualLimitBuy, diagnoseAutoBuy, resolveMissingLiveOrder, type LiveEnv } from './liveExecution'
 import { evaluateBuyPreview, readKbBuyingPower } from './liveRiskPreflight'
 import { lookupKbOrder, listKbRecentOrders, listKbRecentOrdersForView } from './kbOrderContract'
 import {KbAuthError} from './kbToken'
@@ -65,6 +65,18 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
     }
     if(action==='autoDiagnostic'){
       return reply({success:true,...await diagnoseAutoBuy(db,env||{}),checkedAt:new Date().toISOString()})
+    }
+    if(action==='resolveMissingOrder'){
+      if(body.confirmation!=='KB 주문내역 없음 확인'||!env?.KB_APP_KEY||!env.KB_APP_SECRET)
+        return reply({success:false,message:'동일 계좌의 KB 주문내역 확인이 필요합니다.'},400)
+      const decision=await resolveMissingLiveOrder(db,env,typeof body.orderId==='string'?body.orderId:'')
+      const messages={
+        resolved:'해당 주문일 KB 조회에서 일치 종목의 주문이 없어 미확정 기록을 종결했습니다.',
+        history_unavailable:'해당 날짜의 KB 주문내역 전체를 확인하지 못했습니다.',
+        broker_record_found:'해당 날짜에 같은 종목의 KB 주문이 있습니다. 주문번호와 상태를 대조해 주세요.',
+        ineligible:'종결할 수 없는 주문이거나 처리 중 상태가 변경됐습니다.',
+      }
+      return reply({success:decision==='resolved',message:messages[decision]},decision==='resolved'?200:409)
     }
     if(action==='readiness'){
       // Read-only D1/KB checks; never runs a broker order or changes the gate.

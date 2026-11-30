@@ -1,8 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {build} from 'esbuild'
+import {DatabaseSync} from 'node:sqlite'
+import {readFileSync} from 'node:fs'
 const bundle=await build({entryPoints:['worker/src/liveExecution.ts'],bundle:true,platform:'node',format:'esm',write:false})
-const {getLiveGate,armLiveTrading,disarmLiveTrading,processLiveFill,reconcileLiveOrders,submitManualLimitBuy,diagnoseAutoBuy}=
+const {getLiveGate,armLiveTrading,disarmLiveTrading,processLiveFill,reconcileLiveOrders,submitManualLimitBuy,diagnoseAutoBuy,resolveMissingLiveOrder}=
   await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].contents).toString('base64'))
 const REAL_DATE=globalThis.Date
 const monday=new REAL_DATE('2026-11-09T00:30:00.000Z')
@@ -18,6 +20,48 @@ const env=(key)=>({KB_APP_KEY:key,KB_APP_SECRET:'mock-only',LIVE_TRADING_HARD_EN
 const stamp='2026-11-09T00:30:00.000Z'
 const fill={id:'2026-11-09T00:30:00.000Z-buy-005930',at:stamp,code:'005930',side:'BUY',price:9000,quantity:1}
 const activeStates=new Set(['RESERVED','SENDING','UNKNOWN','ACCEPTED','PARTIAL','CANCEL_REQUESTED'])
+
+test('past unknown buy closes only after a complete KB day with no matching symbol',async()=>{
+ const sql=new DatabaseSync(':memory:')
+ sql.exec(readFileSync('worker/schema-paper.sql','utf8'))
+ const insert=sql.prepare("INSERT INTO live_order_journal VALUES(?,?,?,?,?,?,?,'UNKNOWN',NULL,0,?,?)")
+ insert.run('target','2026-11-18','028670','BUY',1,5130,5130,'2026-11-18T05:18:44Z','2026-11-18T05:18:44Z')
+ insert.run('other','2026-11-17','023530','BUY',1,5130,5130,'2026-11-17T05:18:44Z','2026-11-17T05:18:44Z')
+ const db={prepare(query){
+  const stmt=sql.prepare(query)
+  return {bind(...args){return {first:async()=>stmt.get(...args),run:async()=>({meta:stmt.run(...args)})}}}
+ }}
+ const old=globalThis.fetch
+ let response
+ const calls=[]
+ globalThis.fetch=async(url,init)=>{
+  const path=new URL(url).pathname
+  calls.push(path)
+  if(path==='/oauth2/token')return Response.json({dataBody:{access_token:'mock-token',expires_in:3600}})
+  assert.equal(path,'/api/v1/ssqm2341')
+  assert.equal(JSON.parse(init.body).dataBody.ordr_dt,'20261118')
+  return response()
+ }
+ const ctx=env('resolve-unknown-test')
+ const now=new Date('2026-11-30T01:30:00Z')
+ const states=()=>sql.prepare('SELECT state FROM live_order_journal ORDER BY id').all().map(row=>row.state)
+ try{
+  response=()=>new Response(null,{status:502})
+  assert.equal(await resolveMissingLiveOrder(db,ctx,'target',now),'history_unavailable')
+  assert.deepEqual(states(),['UNKNOWN','UNKNOWN'])
+  response=()=>Response.json({dataHeader:{resultCode:'200',processFlag:'A'},dataBody:{Record1:[{
+   ordr_no:'12345',stnd_is_no:'A028670',trd_dl_ccd_nm:'매수',ordr_q:'1',ordr_uprc:'5130',tl_ccls_q:'0',nccls_q:'1'
+  }]}})
+  const found=await resolveMissingLiveOrder(db,ctx,'target',now)
+  assert.equal(found,'broker_record_found')
+  assert.deepEqual(states(),['UNKNOWN','UNKNOWN'])
+  response=()=>Response.json({dataHeader:{resultCode:'200',processFlag:'B',processCode:'1861',processMessage:'조회할 자료가 없습니다.'}})
+  assert.equal(await resolveMissingLiveOrder(db,ctx,'target',now),'resolved')
+  assert.deepEqual(states(),['UNKNOWN','REJECTED'])
+  assert.equal(await resolveMissingLiveOrder(db,ctx,'target',now),'ineligible')
+  assert.ok(calls.every(path=>['/oauth2/token','/api/v1/ssqm2341'].includes(path)))
+ }finally{globalThis.fetch=old;sql.close()}
+})
 class Db {
   constructor(){this.gate={enabled:1,trading_day:'PERSISTENT_50000'};this.rows=[];this.actions=[]}
   prepare(sql){
