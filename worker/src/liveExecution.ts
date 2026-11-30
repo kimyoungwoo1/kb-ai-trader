@@ -10,7 +10,7 @@ import {readKbBuyingPower,evaluateBuyPreview} from './liveRiskPreflight'
 import {lookupKbOrder,lookupKbCancelEvidence,listKbRecentOrders} from './kbOrderContract'
 import {submitKbLimitOnce,submitKbCancelOnce} from './kbOrderSubmit'
 import {getKbAccessToken,kbBaseUrl,type KbCredentials} from './kbToken'
-import {readLiveBuyJournalSummary,transitionOrder,validateOrderIntent,type OrderRecord} from './liveOrderJournal'
+import {readLiveBuyJournalSummary,transitionOrder,type OrderRecord} from './liveOrderJournal'
 
 type Db=any
 export type LiveEnv=KbCredentials&KbAccountEgress&{LIVE_TRADING_HARD_ENABLE?:string}
@@ -412,8 +412,12 @@ export async function resolveMissingLiveOrder(db:Db,env:LiveEnv,id:string,now=ne
  if(!raw)return 'ineligible'
  const row=rowFromDb(raw)
  const date=new Date(row.tradingDay+'T03:00:00.000Z')
+ // Live buys can reserve a fee buffer above the order's notional.
  if(row.state!=='UNKNOWN'||row.brokerOrderId!==null||row.filledQuantity!==0||
-    row.side!=='BUY'||validateOrderIntent(row)||!Number.isFinite(date.getTime())||
+    row.side!=='BUY'||row.quantity!==1||!/^\d{6}$/.test(row.code)||
+    !Number.isSafeInteger(row.limitPrice)||row.limitPrice<1||
+    !Number.isSafeInteger(row.reservedWon)||row.reservedWon<row.limitPrice||row.reservedWon>MAX_PILOT_WON||
+    !Number.isFinite(date.getTime())||
     tradingDay(date)!==row.tradingDay||row.tradingDay>=tradingDay(now))return 'ineligible'
  const day=dateToKb(row.tradingDay)
  try{
@@ -424,9 +428,9 @@ export async function resolveMissingLiveOrder(db:Db,env:LiveEnv,id:string,now=ne
  const resolved=transitionOrder(row,'REJECTED',0,null,now)
  const update=await db.prepare(
   "UPDATE live_order_journal SET state=?,updated_at=? WHERE id=? AND trading_day=? AND code=? "+
-  "AND side='BUY' AND quantity=? AND limit_price=? AND state='UNKNOWN' AND broker_order_id IS NULL "+
+  "AND side='BUY' AND quantity=? AND limit_price=? AND reserved_won=? AND state='UNKNOWN' AND broker_order_id IS NULL "+
   "AND filled_quantity=0 AND updated_at=? AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE order_id=?)"
- ).bind(resolved.state,resolved.updatedAt,id,row.tradingDay,row.code,row.quantity,row.limitPrice,row.updatedAt,id).run()
+ ).bind(resolved.state,resolved.updatedAt,id,row.tradingDay,row.code,row.quantity,row.limitPrice,row.reservedWon,row.updatedAt,id).run()
  return changed(update)?'resolved':'ineligible'
 }
 

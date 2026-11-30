@@ -21,11 +21,11 @@ const stamp='2026-11-09T00:30:00.000Z'
 const fill={id:'2026-11-09T00:30:00.000Z-buy-005930',at:stamp,code:'005930',side:'BUY',price:9000,quantity:1}
 const activeStates=new Set(['RESERVED','SENDING','UNKNOWN','ACCEPTED','PARTIAL','CANCEL_REQUESTED'])
 
-test('past unknown buy closes only after a complete KB day with no matching symbol',async()=>{
+test('past unknown buy with a fee-buffer reservation closes only after a complete KB day with no matching symbol',async()=>{
  const sql=new DatabaseSync(':memory:')
  sql.exec(readFileSync('worker/schema-paper.sql','utf8'))
  const insert=sql.prepare("INSERT INTO live_order_journal VALUES(?,?,?,?,?,?,?,'UNKNOWN',NULL,0,?,?)")
- insert.run('target','2026-11-18','028670','BUY',1,5130,5130,'2026-11-18T05:18:44Z','2026-11-18T05:18:44Z')
+ insert.run('target','2026-11-18','028670','BUY',1,5130,5182,'2026-11-18T05:18:44Z','2026-11-18T05:18:44Z')
  insert.run('other','2026-11-17','023530','BUY',1,5130,5130,'2026-11-17T05:18:44Z','2026-11-17T05:18:44Z')
  const db={prepare(query){
   const stmt=sql.prepare(query)
