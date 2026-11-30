@@ -421,7 +421,7 @@ export async function resolveMissingLiveOrder(db:Db,env:LiveEnv,id:string,now=ne
     tradingDay(date)!==row.tradingDay||row.tradingDay>=tradingDay(now))return {decision:'ineligible'} as const
  const day=dateToKb(row.tradingDay)
  try{
-  const history=await listKbRecentOrders(env,1,date)
+  const history=await listKbRecentOrders(env,1,date,env.KB_MARKET_EGRESS)
   if(history.partial||history.checkedDates.length!==1||history.checkedDates[0]!==day){
    const status=history.failedBusinessCodes[day]
    return {decision:'history_unavailable',day:row.tradingDay,

@@ -60,8 +60,23 @@ test('past unknown buy with a fee-buffer reservation closes only after a complet
   const found=await resolveMissingLiveOrder(db,ctx,'target',now)
   assert.equal(found.decision,'broker_record_found')
   assert.deepEqual(states(),['UNKNOWN','UNKNOWN'])
+  const privateCalls=[]
+  let privateResponse=()=>new Response(null,{status:502,headers:{'X-KB-Egress-Error':'timeout'}})
+  ctx.KB_MARKET_EGRESS={async fetch(request){
+   assert.equal(new URL(request.url).pathname,'/api/v1/ssqm2341')
+   assert.equal((await request.json()).dataBody.ordr_dt,'20261118')
+   privateCalls.push(request.headers.get('X-KB-Attempt'))
+   return privateResponse()
+  }}
+  response=()=>{throw new DOMException('mock timeout','TimeoutError')}
+  assert.equal((await resolveMissingLiveOrder(db,ctx,'target',now)).reason,'TIMEOUT')
+  assert.deepEqual(states(),['UNKNOWN','UNKNOWN'])
   response=()=>Response.json({dataHeader:{resultCode:'200',processFlag:'B',processCode:'1861',processMessage:'조회할 자료가 없습니다.'}})
+  privateResponse=response
+  const directCalls=calls.length
   assert.equal((await resolveMissingLiveOrder(db,ctx,'target',now)).decision,'resolved')
+  assert.equal(calls.length,directCalls)
+  assert.deepEqual(privateCalls,['1','1'])
   assert.deepEqual(states(),['UNKNOWN','REJECTED'])
   assert.equal((await resolveMissingLiveOrder(db,ctx,'target',now)).decision,'ineligible')
   assert.ok(calls.every(path=>['/oauth2/token','/api/v1/ssqm2341'].includes(path)))

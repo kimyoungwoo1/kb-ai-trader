@@ -68,7 +68,7 @@ export async function fetchKbObserved(
  }
 }
 
-const accountReadPaths = new Set(['/api/v1/ssqm1801','/api/v1/ssqm2952','/api/v1/ssqm0004','/api/v1/ssqm1802'])
+const accountReadPaths = new Set(['/api/v1/ssqm1801','/api/v1/ssqm2952','/api/v1/ssqm0004','/api/v1/ssqm1802','/api/v1/ssqm2341'])
 export const isKbAccountReadPath = (path: string) => accountReadPaths.has(path)
 export type KbAccountEgress = {KB_MARKET_EGRESS?: MarketEgress}
 

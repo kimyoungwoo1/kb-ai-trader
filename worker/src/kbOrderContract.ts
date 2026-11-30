@@ -7,7 +7,7 @@ import {LIVE_BUY_LIMIT_WON,isLiveOrderTick,liveBuyRequiredCash} from '../../src/
  * Read-only order lookup is supported and never retries a write.
  */
 import {getKbAccessToken,kbBaseUrl,KbAuthError,type KbCredentials} from './kbToken'
-import {fetchKbObserved,isKbGatewayFailure,isKbReadTransportFailure} from './kbAccountRead'
+import {fetchKbObserved,isKbGatewayFailure,isKbReadTransportFailure,marketRead,type MarketEgress} from './kbAccountRead'
 
 type Input = {code:string;quantity:number;price:number}
 export type OrderLine = {
@@ -250,7 +250,7 @@ export const classifyKbOrderHistoryError=(error:unknown):RecentKbIssue=>{
  return 'UNKNOWN_ERROR'
 }
 export type RecentKbOrder=OrderLine&{orderDate:string}
-export async function listKbRecentOrders(env:KbCredentials,days:1|3|5=3,now=new Date()):Promise<{
+export async function listKbRecentOrders(env:KbCredentials,days:1|3|5=3,now=new Date(),egress?:MarketEgress):Promise<{
  orders:RecentKbOrder[];checkedDates:string[];failedDates:string[];partial:boolean;
  failedReasons:Record<string,RecentKbIssue>;failedBusinessCodes:Record<string,{resultCode:string;processCode:string;processFlag:string;processMessage?:string}>
 }>{
@@ -276,15 +276,20 @@ export async function listKbRecentOrders(env:KbCredentials,days:1|3|5=3,now=new 
     let response:Response|undefined
     for(let attempt=1;attempt<=2;attempt++){
      try{
-      response=await fetchKbObserved(kbBaseUrl(env)+path,{
+      const endpoint=kbBaseUrl(env)+path
+      const init:RequestInit={
        method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
-       body:JSON.stringify(body),signal:AbortSignal.timeout(attempt===1?20000:10000)
-      },{requestId,attempt})
+       body:JSON.stringify(body),
+      }
+      const trace={requestId,attempt}
+      response=egress
+       ? await marketRead(endpoint,{...init,redirect:'manual'},trace,attempt===1?10_000:20_000,egress,750)
+       : await fetchKbObserved(endpoint,{...init,signal:AbortSignal.timeout(attempt===1?20_000:10_000)},trace)
      }catch(error){
       if(attempt===2||!isKbReadTransportFailure(error))throw error
       continue
      }
-     if(attempt===2||!isKbGatewayFailure(response.status))break
+     if(attempt===2||(!isKbGatewayFailure(response.status)&&!(egress&&response.status===404)))break
      await response.body?.cancel().catch(()=>{})
     }
     if(!response)throw Error('KB_ORDER_NO_RESPONSE')
