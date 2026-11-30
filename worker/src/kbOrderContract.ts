@@ -228,7 +228,7 @@ export type RecentKbIssue='AUTH_FAILED'|'AUTH_RATE_LIMITED'|'HTTP_401'|'HTTP_403
  'HTTP_429'|'HTTP_5XX'|'HTTP_OTHER'|'RESPONSE_NOT_JSON'|'BUSINESS_REJECTED'|
  'RECORD1_MISSING'|'RECORD_ROW_INVALID'|'NEXT_KEY_REPEATED'|'PAGE_LIMIT'|
  'TIMEOUT'|'NETWORK_FAILURE'|'UNKNOWN_ERROR'
-const safeIssue=(error:unknown):RecentKbIssue=>{
+export const classifyKbOrderHistoryError=(error:unknown):RecentKbIssue=>{
  if(error instanceof KbAuthError)
   return error.rateLimited?'AUTH_RATE_LIMITED':'AUTH_FAILED'
  const message=error instanceof Error?error.message:''
@@ -334,7 +334,7 @@ export async function listKbRecentOrders(env:KbCredentials,days:1|3|5=3,now=new 
    }
   }catch(error){
    failedDates.push(day)
-   failedReasons[day]=safeIssue(error)
+   failedReasons[day]=classifyKbOrderHistoryError(error)
    partial=true
    continue
   }

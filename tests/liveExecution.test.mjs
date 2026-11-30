@@ -47,18 +47,23 @@ test('past unknown buy with a fee-buffer reservation closes only after a complet
  const states=()=>sql.prepare('SELECT state FROM live_order_journal ORDER BY id').all().map(row=>row.state)
  try{
   response=()=>new Response(null,{status:502})
-  assert.equal(await resolveMissingLiveOrder(db,ctx,'target',now),'history_unavailable')
+  assert.deepEqual(await resolveMissingLiveOrder(db,ctx,'target',now),
+   {decision:'history_unavailable',day:'2026-11-18',reason:'HTTP_5XX',businessCode:undefined})
+  assert.deepEqual(states(),['UNKNOWN','UNKNOWN'])
+  response=()=>Response.json({dataHeader:{resultCode:'200',processFlag:'B',processCode:'1861',processMessage:'조회 실패'}})
+  assert.deepEqual(await resolveMissingLiveOrder(db,ctx,'target',now),
+   {decision:'history_unavailable',day:'2026-11-18',reason:'BUSINESS_REJECTED',businessCode:'200/1861/B'})
   assert.deepEqual(states(),['UNKNOWN','UNKNOWN'])
   response=()=>Response.json({dataHeader:{resultCode:'200',processFlag:'A'},dataBody:{Record1:[{
    ordr_no:'12345',stnd_is_no:'A028670',trd_dl_ccd_nm:'매수',ordr_q:'1',ordr_uprc:'5130',tl_ccls_q:'0',nccls_q:'1'
   }]}})
   const found=await resolveMissingLiveOrder(db,ctx,'target',now)
-  assert.equal(found,'broker_record_found')
+  assert.equal(found.decision,'broker_record_found')
   assert.deepEqual(states(),['UNKNOWN','UNKNOWN'])
   response=()=>Response.json({dataHeader:{resultCode:'200',processFlag:'B',processCode:'1861',processMessage:'조회할 자료가 없습니다.'}})
-  assert.equal(await resolveMissingLiveOrder(db,ctx,'target',now),'resolved')
+  assert.equal((await resolveMissingLiveOrder(db,ctx,'target',now)).decision,'resolved')
   assert.deepEqual(states(),['UNKNOWN','REJECTED'])
-  assert.equal(await resolveMissingLiveOrder(db,ctx,'target',now),'ineligible')
+  assert.equal((await resolveMissingLiveOrder(db,ctx,'target',now)).decision,'ineligible')
   assert.ok(calls.every(path=>['/oauth2/token','/api/v1/ssqm2341'].includes(path)))
  }finally{globalThis.fetch=old;sql.close()}
 })

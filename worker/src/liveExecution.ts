@@ -7,7 +7,7 @@ import {LIVE_BUY_LIMIT_WON,LIVE_BUY_CONFIRMATION,isLiveOrderTick,liveBuyRequired
  */
 import {accountRead,fetchKbObserved,type KbAccountEgress} from './kbAccountRead'
 import {readKbBuyingPower,evaluateBuyPreview} from './liveRiskPreflight'
-import {lookupKbOrder,lookupKbCancelEvidence,listKbRecentOrders} from './kbOrderContract'
+import {lookupKbOrder,lookupKbCancelEvidence,listKbRecentOrders,classifyKbOrderHistoryError} from './kbOrderContract'
 import {submitKbLimitOnce,submitKbCancelOnce} from './kbOrderSubmit'
 import {getKbAccessToken,kbBaseUrl,type KbCredentials} from './kbToken'
 import {readLiveBuyJournalSummary,transitionOrder,type OrderRecord} from './liveOrderJournal'
@@ -407,9 +407,9 @@ export async function cancelStaleLiveOrders(
  * quantity conservation. Ambiguous results remain CANCEL_REQUESTED.
  */
 export async function resolveMissingLiveOrder(db:Db,env:LiveEnv,id:string,now=new Date()){
- if(!/^[A-Za-z0-9:_.-]{1,120}$/.test(id))return 'ineligible'
+ if(!/^[A-Za-z0-9:_.-]{1,120}$/.test(id))return {decision:'ineligible'} as const
  const raw=await db.prepare('SELECT * FROM live_order_journal WHERE id=?').bind(id).first()
- if(!raw)return 'ineligible'
+ if(!raw)return {decision:'ineligible'} as const
  const row=rowFromDb(raw)
  const date=new Date(row.tradingDay+'T03:00:00.000Z')
  // Live buys can reserve a fee buffer above the order's notional.
@@ -418,20 +418,28 @@ export async function resolveMissingLiveOrder(db:Db,env:LiveEnv,id:string,now=ne
     !Number.isSafeInteger(row.limitPrice)||row.limitPrice<1||
     !Number.isSafeInteger(row.reservedWon)||row.reservedWon<row.limitPrice||row.reservedWon>MAX_PILOT_WON||
     !Number.isFinite(date.getTime())||
-    tradingDay(date)!==row.tradingDay||row.tradingDay>=tradingDay(now))return 'ineligible'
+    tradingDay(date)!==row.tradingDay||row.tradingDay>=tradingDay(now))return {decision:'ineligible'} as const
  const day=dateToKb(row.tradingDay)
  try{
   const history=await listKbRecentOrders(env,1,date)
-  if(history.partial||history.checkedDates.length!==1||history.checkedDates[0]!==day)return 'history_unavailable'
-  if(history.orders.some(order=>order.code===row.code))return 'broker_record_found'
- }catch{return 'history_unavailable'}
+  if(history.partial||history.checkedDates.length!==1||history.checkedDates[0]!==day){
+   const status=history.failedBusinessCodes[day]
+   return {decision:'history_unavailable',day:row.tradingDay,
+    reason:history.failedReasons[day]??'INCOMPLETE',
+    businessCode:status?[status.resultCode,status.processCode,status.processFlag].join('/'):undefined} as const
+  }
+  if(history.orders.some(order=>order.code===row.code))return {decision:'broker_record_found'} as const
+ }catch(error){
+  return {decision:'history_unavailable',day:row.tradingDay,
+   reason:classifyKbOrderHistoryError(error),businessCode:undefined} as const
+ }
  const resolved=transitionOrder(row,'REJECTED',0,null,now)
  const update=await db.prepare(
   "UPDATE live_order_journal SET state=?,updated_at=? WHERE id=? AND trading_day=? AND code=? "+
   "AND side='BUY' AND quantity=? AND limit_price=? AND reserved_won=? AND state='UNKNOWN' AND broker_order_id IS NULL "+
   "AND filled_quantity=0 AND updated_at=? AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE order_id=?)"
  ).bind(resolved.state,resolved.updatedAt,id,row.tradingDay,row.code,row.quantity,row.limitPrice,row.reservedWon,row.updatedAt,id).run()
- return changed(update)?'resolved':'ineligible'
+ return {decision:changed(update)?'resolved':'ineligible'} as const
 }
 
 export async function reconcileLiveOrders(db:Db|undefined,env:LiveEnv):Promise<{checked:number;updated:number;unresolved:number}>{

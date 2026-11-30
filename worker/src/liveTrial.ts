@@ -69,10 +69,14 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
     if(action==='resolveMissingOrder'){
       if(body.confirmation!=='KB 주문내역 없음 확인'||!env?.KB_APP_KEY||!env.KB_APP_SECRET)
         return reply({success:false,message:'동일 계좌의 KB 주문내역 확인이 필요합니다.'},400)
-      const decision=await resolveMissingLiveOrder(db,env,typeof body.orderId==='string'?body.orderId:'')
+      const result=await resolveMissingLiveOrder(db,env,typeof body.orderId==='string'?body.orderId:'')
+      const {decision}=result
+      if(result.decision==='history_unavailable'){
+        const business=result.businessCode?' · KB 업무코드 '+result.businessCode:''
+        return reply({success:false,message:result.day+' KB 주문내역 조회 미완료 ('+result.reason+')'+business},409)
+      }
       const messages={
         resolved:'해당 주문일 KB 조회에서 일치 종목의 주문이 없어 미확정 기록을 종결했습니다.',
-        history_unavailable:'해당 날짜의 KB 주문내역 전체를 확인하지 못했습니다.',
         broker_record_found:'해당 날짜에 같은 종목의 KB 주문이 있습니다. 주문번호와 상태를 대조해 주세요.',
         ineligible:'종결할 수 없는 주문이거나 처리 중 상태가 변경됐습니다.',
       }
