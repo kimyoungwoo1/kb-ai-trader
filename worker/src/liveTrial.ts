@@ -88,11 +88,14 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
         return reply({success:false,message:result.day+' KB 주문내역 조회 미완료 ('+result.reason+')'+business},409)
       }
       const messages={
-        resolved:'해당 주문일 KB 조회에서 일치 종목의 주문이 없어 미확정 기록을 종결했습니다.',
+        resolved:'해당 주문일 KB 전체 조회에서 일치 종목의 주문이 없어 미확정 기록을 종결했습니다. 당일 매수 1회 제한은 유지됩니다.',
+        no_record_today:'KB 전체 주문내역에도 해당 종목 없음 · 15:40 KST 이후 다시 대조하여 종결할 수 있습니다. 현재 미확정 상태 및 당일 매수 제한 유지.',
+        too_recent:'주문 갱신 후 5분이 지나면 내역 대조를 할 수 있습니다.',
+        locked:'실계좌 자동매매를 잠근 뒤 대조해 주세요.',
         broker_record_found:'해당 날짜에 같은 종목의 KB 주문이 있습니다. 주문번호와 상태를 대조해 주세요.',
         ineligible:'종결할 수 없는 주문이거나 처리 중 상태가 변경됐습니다.',
       }
-      return reply({success:decision==='resolved',message:messages[decision]},decision==='resolved'?200:409)
+      return reply({success:decision==='resolved'||decision==='no_record_today',decision,message:messages[decision]},decision==='resolved'||decision==='no_record_today'?200:409)
     }
     if(action==='readiness'){
       // Read-only D1/KB checks; never runs a broker order or changes the gate.
