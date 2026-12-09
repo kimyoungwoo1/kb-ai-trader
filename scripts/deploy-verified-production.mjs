@@ -205,12 +205,31 @@ async function main(){
   console.log('✓ 기존 운영 Worker 응답 정상 (KB 실계좌 연결은 배포 후 별도 검사)')
   // A rollback or an automatic deployment can change the currently active version.
   // The source version only needs to exist with the expected bindings.
-  const auth=parseJson(await cliRead(['wrangler','auth','token','--json'],'Wrangler 인증 토큰 조회'),'Wrangler auth token')
-  ensure(['oauth','api_token'].includes(auth.type)&&auth.token,'Wrangler 인증 조회 실패')
-  token=auth.token
-  const ids=[...new Set((await cliRead(['wrangler','whoami'],'Wrangler 계정 조회')).match(/\b[a-f0-9]{32}\b/gi)||[])]
-  ensure(ids.length===1||process.env.CLOUDFLARE_ACCOUNT_ID,'Cloudflare 계정이 하나로 식별되지 않았습니다.')
-  accountId=process.env.CLOUDFLARE_ACCOUNT_ID||ids[0]
+  // A deployment API token and explicit account ID avoid the interactive
+  // Wrangler OAuth lookup/refresh entirely. All actual API/binding checks
+  // below still run; invalid/under-scoped credentials fail before switching.
+  const providedToken=(process.env.CLOUDFLARE_API_TOKEN||'').trim()
+  const providedAccount=(process.env.CLOUDFLARE_ACCOUNT_ID||'').trim()
+  if(providedAccount)ensure(/^[a-f0-9]{32}$/i.test(providedAccount),'Cloudflare 계정 ID 형식 오류')
+  if(providedToken){
+    ensure(!!providedAccount,'API 토큰 방식은 CLOUDFLARE_ACCOUNT_ID도 필요합니다.')
+    ensure(!/\s/.test(providedToken),'Cloudflare API 토큰 형식 오류')
+    token=providedToken
+    accountId=providedAccount
+    console.log('✓ 배포용 API 토큰 사용 · Wrangler OAuth 토큰/계정 조회 생략 (토큰 비출력)')
+  }else{
+    const auth=parseJson(await cliRead(['wrangler','auth','token','--json'],'Wrangler 인증 토큰 조회'),'Wrangler auth token')
+    ensure(['oauth','api_token'].includes(auth.type)&&auth.token,'Wrangler 인증 조회 실패')
+    token=auth.token
+    if(providedAccount){
+      accountId=providedAccount
+      console.log('✓ 지정된 Cloudflare 계정 ID 사용 · whoami 생략')
+    }else{
+      const ids=[...new Set((await cliRead(['wrangler','whoami'],'Wrangler 계정 조회')).match(/\b[a-f0-9]{32}\b/gi)||[])]
+      ensure(ids.length===1,'Cloudflare 계정이 하나로 식별되지 않았습니다.')
+      accountId=ids[0]
+    }
+  }
   const root='https://api.cloudflare.com/client/v4/accounts/'+accountId
   async function api(url,{method='GET',body,authToken=token,headers={}}={}){
     // Only retry idempotent GET requests. Retrying D1 writes, asset uploads,
@@ -637,7 +656,7 @@ async function main(){
       catch{console.error('⚠ 기존 Cron 스케줄 복구 실패 · 운영 설정 확인 필요')}
       throw error
     }
-    console.log('✓ 단일 Cron 등록 확인 · 평일 08:55·08:57·08:59 KB 인증 준비 · 정규장 1분 감시 · 15:35 마감 작업')
+    console.log('✓ 단일 Cron 등록 확인 · 평일 08:50·08:52·08:54·08:56·08:58 KB 인증 준비 · 정규장 1분 감시 · 15:35 마감 작업')
   }
   console.log('✅ 운영 반영 성공: '+domain)
 }
