@@ -6,7 +6,7 @@ const bundle=await build({entryPoints:['worker/src/index.ts'],bundle:true,platfo
 const worker=(await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].contents).toString('base64'))).default
 
 test('Korean weekday pre-open Cron warms OAuth once and writes only the encrypted cache',async ctx=>{
-  const monday=new Date('2026-11-22T23:55:00Z')
+  const monday=new Date('2026-11-22T23:50:00Z')
   ctx.mock.timers.enable({apis:['Date'],now:monday})
   const original=globalThis.fetch
   let grants=0
@@ -28,16 +28,16 @@ test('Korean weekday pre-open Cron warms OAuth once and writes only the encrypte
       await worker.scheduled({scheduledTime},env,{waitUntil:promise=>running.push(promise)})
       await Promise.all(running.splice(0))
     }
-    await invoke('2026-11-21T23:55:00Z') // Sunday KST
+    await invoke('2026-11-21T23:50:00Z') // Sunday KST
     await invoke('2026-11-22T00:01:00Z') // Inclusive UTC weekday filter fires on Sunday.
-    await invoke('2026-11-22T23:54:00Z') // Minute outside the warmup window.
+    await invoke('2026-11-22T23:49:00Z') // Minute outside the warmup window.
     assert.equal(grants,0)
     await invoke(monday.toISOString())
     assert.equal(grants,1)
     assert.ok(stored)
     assert.ok(!stored.includes('mock-open-secret'))
-    await invoke('2026-11-22T23:57:00Z')
-    await invoke('2026-11-22T23:59:00Z')
+    for(const minute of [52,54,56,58])
+      await invoke('2026-11-22T23:'+minute+':00Z')
     assert.equal(grants,1)
   }finally{globalThis.fetch=original}
 })
