@@ -102,19 +102,21 @@ export async function revokeKbAccessToken(env: KbCredentials, token: string): Pr
 export function isKbOpeningWarmup(scheduledAt:Date,now:Date):boolean {
   const scheduled=scheduledAt.getTime(), actual=now.getTime()
   return scheduledAt.getUTCDay()<=4 && scheduledAt.getUTCHours()===23 &&
-    [55,57,59].includes(scheduledAt.getUTCMinutes()) &&
+    [50,52,54,56,58].includes(scheduledAt.getUTCMinutes()) &&
     actual>=scheduled && actual-scheduled<120_000 &&
     now.getUTCHours()===23
 }
 
-export async function getKbAccessToken(env: KbCredentials): Promise<string> {
+// Opening warmup needs a token that covers the close reconciliation at 15:35 KST.
+// Normal quote/account/order callers keep the original expiry and reuse policy.
+export async function getKbAccessToken(env: KbCredentials, minimumValidUntil=0): Promise<string> {
   if (!env.KB_APP_KEY || !env.KB_APP_SECRET) throw new KbAuthError('KB 인증키가 없습니다.', 503)
   const key = env.KB_APP_KEY + '\n' + kbBaseUrl(env)
-  if (cached?.key === key && Date.now() < cached.expiresAt) return cached.token
+  if (cached?.key === key && Date.now() < cached.expiresAt && cached.expiresAt >= minimumValidUntil) return cached.token
   if (inflight?.then && inflightKey === key) return inflight
   const load = async (): Promise<string> => {
     const shared=await loadSharedToken(env,key)
-    if(shared)return shared
+    if(shared && cached?.key===key && cached.expiresAt>=minimumValidUntil)return shared
     const requestId=crypto.randomUUID()
     let response: Response | undefined
     // Retry an explicit gateway 522 or transport failure once. The whole
@@ -175,4 +177,23 @@ export async function getKbAccessToken(env: KbCredentials): Promise<string> {
   } finally {
     if (inflight === promise) { inflight = null; inflightKey = '' }
   }
+}
+
+// Return metadata only; a warmup is ready only if its token covers the session
+// and is available in the encrypted shared cache for a different Worker isolate.
+export async function prepareKbOpeningToken(env:KbCredentials, now=new Date()) {
+  const closeKst=new Date(now.getTime()+9*3600_000)
+  closeKst.setUTCHours(15,35,0,0)
+  const minimumValidUntil=closeKst.getTime()-9*3600_000
+  const token=await getKbAccessToken(env,minimumValidUntil)
+  const entry=cached
+  if(!entry || entry.token!==token || entry.key!==env.KB_APP_KEY+'\n'+kbBaseUrl(env))
+    throw new KbAuthError('장 시작 전 토큰 상태 확인 실패',502)
+  // Do not discard a still-valid token if an early renewal failed. A token
+  // returned by KB with a genuinely short lifetime may still serve normal reads.
+  if(entry.expiresAt<minimumValidUntil)
+    return {ready:false,reason:'short_lifetime',expiresAt:entry.expiresAt}
+  if(!entry.shared && env.PAPER_DB)
+    entry.shared=await saveSharedToken(env,entry.token,entry.expiresAt)
+  return {ready:!!entry.shared,reason:entry.shared?'ready':'shared_cache_unavailable',expiresAt:entry.expiresAt}
 }
