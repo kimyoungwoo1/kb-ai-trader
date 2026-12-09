@@ -4,7 +4,7 @@
  * daily budget/position checks; otherwise it must never call this adapter.
  * Never retry a submitted order when HTTP response was lost.
  */
-import {getKbAccessToken,kbBaseUrl,type KbCredentials} from './kbToken'
+import {getKbAccessToken,kbBaseUrl,KbAuthError,type KbCredentials} from './kbToken'
 import {makeLimitOrder,makeCancelOrder,parseOrderAck,parseCancelAck} from './kbOrderContract'
 
 export type BrokerWriteResult =
@@ -60,8 +60,9 @@ async function once(env:KbCredentials,path:string,body:unknown,side:'BUY'|'SELL'
  // with a lost order response. Retain the journal/daily reservation.
  let token:string
  try{token=await getKbAccessToken(env)}
- catch{
-  report('authentication','token_unavailable',false)
+ catch(error){
+  report('authentication','token_unavailable',false,
+   error instanceof KbAuthError&&error.upstreamStatus?{http_status:error.upstreamStatus}:{})
   return {state:'REJECTED',reason:'KB 인증 실패 · 주문 미전송',notSent:'authentication'}
  }
  // OAuth recovery may have taken time. Recheck the existing D1 order gate
