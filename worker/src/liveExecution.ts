@@ -8,7 +8,7 @@ import {LIVE_BUY_LIMIT_WON,LIVE_BUY_CONFIRMATION,isLiveOrderTick,liveBuyRequired
 import {accountRead,fetchKbObserved,type KbAccountEgress} from './kbAccountRead'
 import {readKbBuyingPower,evaluateBuyPreview} from './liveRiskPreflight'
 import {lookupKbOrder,lookupKbCancelEvidence,listKbRecentOrders,classifyKbOrderHistoryError,confirmKbCancelLines} from './kbOrderContract'
-import {submitKbLimitOnce,submitKbCancelOnce} from './kbOrderSubmit'
+import {submitKbLimitOnce,submitKbCancelOnce,type BrokerWriteDiagnostic,type BrokerWriteObserver} from './kbOrderSubmit'
 import {getKbAccessToken,kbBaseUrl,type KbCredentials} from './kbToken'
 import {readLiveBuyJournalSummary,transitionOrder,type OrderRecord} from './liveOrderJournal'
 
@@ -33,7 +33,7 @@ async function manualGateOpen(db:Db,env:LiveEnv,now:Date){
  const row=await db.prepare('SELECT enabled,trading_day FROM live_execution_gate WHERE id=1').first()
  return row?.enabled===0
 }
-export async function submitManualLimitBuy(db:Db,env:LiveEnv,input:{id:string;code:string;price:number;quantity:number},now=new Date()){
+export async function submitManualLimitBuy(db:Db,env:LiveEnv,input:{id:string;code:string;price:number;quantity:number},now=new Date(),observe?:BrokerWriteObserver){
  if(!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(input.id)||
     !/^\d{6}$/.test(input.code)||!Number.isSafeInteger(input.price)||input.price<1||
     input.quantity!==1)return 'invalid_signal'
@@ -45,7 +45,7 @@ export async function submitManualLimitBuy(db:Db,env:LiveEnv,input:{id:string;co
   if(history.partial||history.checkedDates.length!==1)return 'history_unavailable'
   if(history.orders.some(order=>order.code===input.code&&order.remainingQuantity>0))return 'duplicate_or_blocked'
  }catch{return 'history_unavailable'}
- return submitLiveBuy(db,env,{...input,at:now.toISOString(),side:'BUY'},now,'manual')
+ return submitLiveBuy(db,env,{...input,at:now.toISOString(),side:'BUY'},now,'manual',observe)
 }
 export async function getLiveGate(db:Db|undefined,env:LiveEnv,now=new Date()){
  if(!db)return {enabled:false,armed:false,persistent:false,hardEnabled:hardSwitch(env),reason:'D1 연결 없음'}
@@ -256,7 +256,7 @@ export async function diagnoseAutoBuy(db:Db,env:LiveEnv,now=new Date()){
  const check=await inspectLiveBuy(db,env,sample,now,false,gate.persistent)
  return {sample,decision:typeof check==='string'?check:'prechecks_passed'}
 }
-async function submitLiveBuy(db:Db,env:LiveEnv,fill:LiveFill,now:Date,mode:'persistent'|'manual'):Promise<string>{
+async function submitLiveBuy(db:Db,env:LiveEnv,fill:LiveFill,now:Date,mode:'persistent'|'manual',observe?:BrokerWriteObserver):Promise<string>{
  const manual=mode==='manual'
  const check=await inspectLiveBuy(db,env,fill,now,manual,mode==='persistent')
  if(typeof check==='string')return check
@@ -281,7 +281,7 @@ async function submitLiveBuy(db:Db,env:LiveEnv,fill:LiveFill,now:Date,mode:'pers
    "AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE state NOT IN ('REJECTED','CANCELED'))"+cancelGuard
  const saved=await db.prepare(sql).bind(id,day,fill.code,quantity,fill.price,requiredCash,stamp,stamp,...(manual?[]:[persistentApproval]),day).run()
  if(!changed(saved))return 'duplicate_or_blocked'
- return claimAndSubmit(db,env,id,fill.code,'BUY',quantity,fill.price,now,manual)
+ return claimAndSubmit(db,env,id,fill.code,'BUY',quantity,fill.price,now,manual,observe)
 }
 async function submitLiveSell(db:Db,env:LiveEnv,fill:LiveFill,now:Date):Promise<string>{
  const owned=await db.prepare("SELECT COALESCE(SUM(CASE WHEN side='BUY' THEN filled_quantity ELSE -filled_quantity END),0) AS shares FROM live_order_journal WHERE code=? AND id NOT LIKE 'manual-buy-%'").bind(fill.code).first()
@@ -304,7 +304,7 @@ async function submitLiveSell(db:Db,env:LiveEnv,fill:LiveFill,now:Date):Promise<
  if(!changed(saved))return 'duplicate_or_blocked'
  return claimAndSubmit(db,env,id,fill.code,'SELL',shares,fill.price,now)
 }
-async function claimAndSubmit(db:Db,env:LiveEnv,id:string,code:string,side:'BUY'|'SELL',quantity:number,price:number,now:Date,manual=false):Promise<string>{
+async function claimAndSubmit(db:Db,env:LiveEnv,id:string,code:string,side:'BUY'|'SELL',quantity:number,price:number,now:Date,manual=false,observe?:BrokerWriteObserver):Promise<string>{
  const claimed=await db.prepare("UPDATE live_order_journal SET state='SENDING',updated_at=? WHERE id=? AND state='RESERVED' AND "+
   (manual?manualGateSql:automaticGateSql))
   .bind(new Date().toISOString(),id,...(manual?[]:[persistentApproval])).run()
@@ -318,16 +318,31 @@ async function claimAndSubmit(db:Db,env:LiveEnv,id:string,code:string,side:'BUY'
    .bind(checkAt.toISOString(),id).run()
   return 'disarmed_after_claim'
  }
+ let diagnostic:BrokerWriteDiagnostic|undefined
  let result
- try{result=await submitKbLimitOnce(env,side,{code,quantity,price})}
- catch{return 'unknown_order_result'
- }
+ try{result=await submitKbLimitOnce(env,side,{code,quantity,price},
+  value=>{diagnostic=value},
+  async()=>{
+   const at=new Date()
+   if(tradingDay(at)!==tradingDay(now)||!inSession(at))return false
+   return manual?manualGateOpen(db,env,at):(await getLiveGate(db,env,at)).enabled
+  })}
+ catch{return 'unknown_order_result'}
  const state=result.state==='ACCEPTED'?'ACCEPTED':result.state==='REJECTED'?'REJECTED':'UNKNOWN'
+ let saved=false
  try{
   const stored=await db.prepare("UPDATE live_order_journal SET state=?,broker_order_id=?,updated_at=? WHERE id=? AND state='SENDING'")
    .bind(state,result.state==='ACCEPTED'?result.brokerOrderNo:null,new Date().toISOString(),id).run()
-  if(!changed(stored))return 'unknown_order_result'
- }catch{return 'unknown_order_result'}
+  saved=changed(stored)
+ }catch{/* Never retry an order after failure to persist its result. */}
+ if(diagnostic){
+  const final={...(diagnostic as BrokerWriteDiagnostic),journal_saved:saved}
+  console.log(JSON.stringify({event:'kb_order_journal',request_id:final.request_id,saved,state}))
+  try{observe?.(final)}catch{/* Observability must not affect the order outcome. */}
+ }
+ if(!saved)return 'unknown_order_result'
+ if(result.state==='REJECTED'&&result.notSent==='authentication')return 'order_auth_not_sent'
+ if(result.state==='REJECTED'&&result.notSent==='pre_send')return 'disarmed_after_claim'
  return result.state==='ACCEPTED'?'accepted_not_filled':result.state==='REJECTED'?'rejected':'unknown_order_result'
 }
 /**
