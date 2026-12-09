@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// One-shot deployment preserving the five secrets from known-good version dafe0360.
+// One-shot deployment preserving five secrets from the verified active version.
 // Only switches traffic after the NEW version's secret bindings are verified.
 import { execFileSync } from 'node:child_process'
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto'
@@ -24,7 +24,6 @@ if(livePilot50000 && process.env.KB_LIVE_PILOT_CONFIRM!=='실계좌 5만원 시�
   throw Error('5만원 실주문 시험배포는 환경변수 KB_LIVE_PILOT_CONFIRM 승인 필요 · 실주문은 웹에서 별도로 활성화')
 const livePilotFlag = 'ALLOW_REAL_50000_TRIAL_2026'
 const name = 'kb-ai-trader'
-const knownGood = 'dafe0360-d736-4bf2-8a82-eb4ed03e48a4'
 const required = ['DASHBOARD_API_KEY','KB_APP_KEY','KB_APP_SECRET','GEMINI_API_KEY','DART_API_KEY']
 const domain = 'https://kb-ai-trader.ksmsy1.workers.dev'
 let token = '', accountId = '', switched = false, rollbackVersion = '', paperDbId = ''
@@ -311,11 +310,10 @@ async function main(){
     ]
     console.log('✓ 첫 웹 푸시 VAPID 키 생성 (키 출력 안 함)')
   }
-  // Verify the historical safety reference, but always inherit current live
-  // values. Reverting to a historical secret can silently break KB auth.
-  const old=await api(root+'/workers/workers/'+workerId+'/versions/'+knownGood)
-  verifyVersion(old,'과거 Secret 참조 버전')
-  console.log('✓ 현재 운영 버전의 최신 인증키 사용 (과거 키로 되돌리지 않음)')
+  // The active 100% deployment is the sole source of inherited secrets.
+  // Its bindings were verified above. A historical UUID may be retired by
+  // Cloudflare and is neither an inheritance source nor a rollback target.
+  console.log('✓ 검증된 현재 운영 버전에서 최신 인증키 상속 · 과거 버전 참조 없음')
   // D1 is optional until the user runs scripts/setup-paper-cloud.mjs.
   // Once enabled, never silently deploy a new Worker version that loses it.
   const liveD1=bindingEntries(live).find(b=>b.name==='PAPER_DB'&&b.type==='d1')
