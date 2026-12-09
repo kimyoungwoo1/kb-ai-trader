@@ -4,7 +4,7 @@ import {build} from 'esbuild'
 import {DatabaseSync} from 'node:sqlite'
 import {readFileSync} from 'node:fs'
 const bundle=await build({entryPoints:['worker/src/liveExecution.ts'],bundle:true,platform:'node',format:'esm',write:false})
-const {getLiveGate,armLiveTrading,disarmLiveTrading,processLiveFill,reconcileLiveOrders,submitManualLimitBuy,diagnoseAutoBuy,resolveMissingLiveOrder}=
+const {getLiveGate,armLiveTrading,disarmLiveTrading,processLiveFill,reconcileLiveOrders,submitManualLimitBuy,diagnoseAutoBuy,resolveMissingLiveOrder,recoverMissingLiveOrder}=
   await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].contents).toString('base64'))
 const REAL_DATE=globalThis.Date
 const monday=new REAL_DATE('2026-11-09T00:30:00.000Z')
@@ -354,4 +354,54 @@ test('live buy prechecks prefer private account reads and only fall back for the
   assert.ok(broker.seen.every(path=>!path.includes('/ssam')))
   assert.deepEqual(db.actions,[])
  }finally{broker.restore();restoreClock()}
+})
+
+test('operator recovery requires full matching broker evidence, a locked gate and never sends a broker write',async()=>{
+ const sql=new DatabaseSync(':memory:')
+ sql.exec(readFileSync('worker/schema-paper.sql','utf8'))
+ sql.prepare("INSERT INTO live_execution_gate(id,enabled,trading_day,updated_at) VALUES(1,0,NULL,?) ON CONFLICT(id) DO UPDATE SET enabled=0,trading_day=NULL,updated_at=excluded.updated_at").run('2026-12-09T00:50:00Z')
+ const insert=sql.prepare("INSERT INTO live_order_journal VALUES(?,?,?,?,?,?,?,'UNKNOWN',NULL,0,?,?)")
+ insert.run('recover-target','2026-12-03','047040','BUY',1,12060,12181,'2026-12-03T00:15:11Z','2026-12-03T00:15:11Z')
+ const db={prepare(query){const stmt=sql.prepare(query);return {
+  first:async()=>stmt.get(),bind(...args){return {first:async()=>stmt.get(...args),run:async()=>({meta:stmt.run(...args)})}}
+ }}}
+ const originalFetch=globalThis.fetch,calls=[]
+ const ctx=env('operator-recovery-test'),now=new Date('2026-12-09T01:00:00Z')
+ const row=()=>sql.prepare("SELECT * FROM live_order_journal WHERE id='recover-target'").get()
+ const original={ordr_no:'12345',stnd_is_no:'A047040',trd_dl_ccd_nm:'매수',ordr_q:'1',
+  tl_ccls_q:'0',nccls_q:'1',ordr_uprc:'12060',crct_cncl_ccd:'',orgn_ordr_no:''}
+ let records=[original],partial=false
+ globalThis.fetch=async(url,init)=>{
+  const path=new URL(url).pathname
+  calls.push(path)
+  if(path==='/oauth2/token')return Response.json({dataBody:{access_token:'mock-recovery',expires_in:3600}})
+  assert.equal(path,'/api/v1/ssqm2341')
+  assert.equal(JSON.parse(init.body).dataBody.ordr_dt,'20261203')
+  return partial?new Response(null,{status:503}):Response.json({dataHeader:{resultCode:'200',processFlag:'A'},dataBody:{Record1:records,nxt_key:''}})
+ }
+ try{
+  assert.equal((await recoverMissingLiveOrder(db,ctx,'recover-target','99999','',now)).decision,'ambiguous')
+  records=[original,{...original,ordr_no:'12346'}]
+  assert.equal((await recoverMissingLiveOrder(db,ctx,'recover-target','12345','',now)).decision,'ambiguous')
+  partial=true
+  assert.equal((await recoverMissingLiveOrder(db,ctx,'recover-target','12345','',now)).decision,'history_unavailable')
+  partial=false;records=[original]
+  sql.exec("UPDATE live_execution_gate SET enabled=1,trading_day='PERSISTENT_50000' WHERE id=1")
+  assert.equal((await recoverMissingLiveOrder(db,ctx,'recover-target','12345','',now)).decision,'locked')
+  assert.equal(row().state,'UNKNOWN')
+  sql.exec('UPDATE live_execution_gate SET enabled=0 WHERE id=1')
+  assert.equal((await recoverMissingLiveOrder(db,ctx,'recover-target','12345','',now)).decision,'recovered')
+  assert.equal(row().state,'ACCEPTED')
+  assert.equal(row().broker_order_id,'12345')
+  const later=new Date(now.getTime()+180000)
+  records=[{...original,nccls_q:'0'}]
+  assert.equal((await recoverMissingLiveOrder(db,ctx,'recover-target','12345','12346',later)).decision,'cancel_unverified')
+  records.push({ordr_no:'12346',orgn_ordr_no:'12345',stnd_is_no:'A047040',
+   trd_dl_ccd_nm:'매수',ordr_q:'1',tl_ccls_q:'0',nccls_q:'0',ordr_uprc:'0',crct_cncl_ccd:'1주취완'})
+  assert.equal((await recoverMissingLiveOrder(db,ctx,'recover-target','12345','12346',later)).decision,'recovered')
+  assert.equal(row().state,'CANCELED')
+  assert.equal(row().filled_quantity,0)
+  assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM live_order_journal').get().n,1)
+  assert.ok(calls.every(path=>['/oauth2/token','/api/v1/ssqm2341'].includes(path)))
+ }finally{globalThis.fetch=originalFetch;sql.close()}
 })
