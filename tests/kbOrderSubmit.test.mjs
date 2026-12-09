@@ -170,3 +170,15 @@ test('HTML 522 and unexpected business acknowledgments retain UNKNOWN and expose
   assert.ok(!JSON.stringify(diagnostics).includes('sensitive'))
  }finally{globalThis.fetch=orig}
 })
+
+test('contradictory rejection with a broker order number cannot release a retry slot',async()=>{
+ const previous=globalThis.fetch
+ globalThis.fetch=async(url)=>{
+  if(String(url).endsWith('/oauth2/token'))return Response.json({dataBody:{access_token:'mock-contradiction',expires_in:3600}})
+  return Response.json({dataHeader:{resultCode:'401',processCode:'0021',processFlag:'E'},dataBody:{ordr_no:'0060000705'}})
+ }
+ try{
+  const result=await submitKbLimitOnce({...env,KB_APP_KEY:'contradictory-reject'},'BUY',{code:'005930',quantity:1,price:9000})
+  assert.equal(result.state,'UNKNOWN')
+ }finally{globalThis.fetch=previous}
+})

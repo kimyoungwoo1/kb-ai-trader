@@ -100,6 +100,7 @@ class Db {
         throw Error('Unhandled SQL first: '+sql)
       },
       async all(){
+        if(sql.includes('SELECT code FROM live_order_journal')&&sql.includes('retry_exempt=1'))return {results:self.rows.filter(x=>x.trading_day===this.params[0]&&x.side==='BUY'&&x.retry_exempt===1).map(x=>({code:x.code}))}
         if(sql.includes('SELECT * FROM live_order_journal'))return {results:self.rows.filter(x=>activeStates.has(x.state))}
         throw Error('Unhandled SQL all: '+sql)
       },
@@ -522,4 +523,81 @@ test('only proven unsent or reviewed explicit rejection releases a manual daily 
   assert.throws(()=>create.run('duplicate',day,'025750','RESERVED',at,at,null,0),/UNIQUE/)
   assert.throws(()=>sql.exec("UPDATE live_order_journal SET retry_exempt=1 WHERE id='unknown'"),/CHECK/)
  }finally{globalThis.fetch=old;sql.close()}
+})
+
+test('manual retry preserves original failure and rechecks broker history; only one accepted order may follow',async()=>{
+ const sql=new DatabaseSync(':memory:'),restoreClock=holdClock()
+ sql.exec(readFileSync('worker/schema-paper.sql','utf8'))
+ sql.exec("INSERT INTO live_execution_gate(id,enabled,trading_day,updated_at) VALUES(1,0,NULL,'2026-11-09T00:00:00Z')")
+ const db={prepare(query){const stmt=sql.prepare(query);return {
+  first:async()=>stmt.get(),all:async()=>({results:stmt.all()}),bind(...args){return {first:async()=>stmt.get(...args),all:async()=>({results:stmt.all(...args)}),run:async()=>({meta:stmt.run(...args)})}}
+ }}}
+ const network=mockBroker(),baseFetch=globalThis.fetch
+ let posts=0,lateRecord=false
+ globalThis.fetch=async(url,options)=>{
+  const path=new URL(String(url)).pathname
+  if(path==='/api/v1/ssqm2341'&&!lateRecord)return Response.json({dataHeader:{resultCode:'200',processCode:'1861',processFlag:'B',processMessage:'조회할 자료가 없습니다.'}})
+  if(path==='/api/v1/ssam1802'){
+   posts++
+   if(posts===1)return Response.json({dataHeader:{resultCode:'401',processCode:'0021',processFlag:'E'}})
+  }
+  return baseFetch(url,options)
+ }
+ const ctx=env('manual-retry-end-to-end'),first={id:'4f835176-818a-4b7c-8f10-1b55beaa00ab',code:'005930',price:9000,quantity:1}
+ const next={...first,id:'4f835176-818a-4b7c-8f10-1b55beaa00ac'}
+ const row=id=>sql.prepare('SELECT * FROM live_order_journal WHERE id=?').get('manual-buy-'+id)
+ try{
+  assert.equal(await submitManualLimitBuy(db,ctx,first,monday),'rejected')
+  assert.equal(row(first.id).retry_exempt,0)
+  assert.equal(JSON.parse(row(first.id).write_diagnostic).outcome,'broker_rejected')
+  assert.equal(await submitManualLimitBuy(db,ctx,next,monday),'risk_blocked')
+  assert.equal(posts,1)
+  // Advance only the fixture's persisted timestamp; no real-world time wait.
+  sql.prepare('UPDATE live_order_journal SET updated_at=? WHERE id=?').run('2026-11-09T00:20:00Z','manual-buy-'+first.id)
+  assert.equal((await resolveMissingLiveOrder(db,ctx,'manual-buy-'+first.id,monday)).decision,'retry_verified')
+  lateRecord=true
+  assert.equal(await submitManualLimitBuy(db,ctx,{...next,code:'000660'},monday),'duplicate_or_blocked')
+  assert.equal(posts,1)
+  lateRecord=false
+  const results=await Promise.all([submitManualLimitBuy(db,ctx,next,monday),submitManualLimitBuy(db,ctx,{...next,id:'4f835176-818a-4b7c-8f10-1b55beaa00ad'},monday)])
+  assert.equal(results.filter(x=>x==='accepted_not_filled').length,1)
+  assert.equal(posts,2)
+  assert.equal(row(first.id).state,'REJECTED')
+  assert.equal(row(first.id).retry_exempt,1)
+  assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM live_order_journal').get().n,2)
+  assert.equal(await submitManualLimitBuy(db,ctx,{...next,id:'4f835176-818a-4b7c-8f10-1b55beaa00ae'},monday),'risk_blocked')
+  assert.equal(posts,2)
+ }finally{network.restore();restoreClock();sql.close()}
+})
+test('proven unsent manual attempts retain audit; daily three-attempt ceiling stops further reservations',async()=>{
+ const sql=new DatabaseSync(':memory:'),restoreClock=holdClock(),network=mockBroker(),baseFetch=globalThis.fetch
+ sql.exec(readFileSync('worker/schema-paper.sql','utf8'))
+ sql.exec("INSERT INTO live_execution_gate(id,enabled,trading_day,updated_at) VALUES(1,0,NULL,'2026-11-09T00:00:00Z')")
+ globalThis.fetch=async(url,options)=>{
+  if(new URL(String(url)).pathname==='/api/v1/ssqm2341')return Response.json({dataHeader:{resultCode:'200',processCode:'1861',processFlag:'B',processMessage:'조회할 자료가 없습니다.'}})
+  return baseFetch(url,options)
+ }
+ const db={prepare(query){const stmt=sql.prepare(query);return {
+  first:async()=>stmt.get(),all:async()=>({results:stmt.all()}),bind(...args){return {first:async()=>stmt.get(...args),all:async()=>({results:stmt.all(...args)}),run:async()=>{
+   const meta=stmt.run(...args)
+   if(query.includes("SET state='SENDING'")&&meta.changes===1)sql.exec("UPDATE live_execution_gate SET enabled=1,trading_day='PERSISTENT_50000' WHERE id=1")
+   return {meta}
+  }}}
+ }}}
+ const ctx=env('manual-retry-unsent'),input={code:'005930',price:9000,quantity:1}
+ try{
+  for(let i=0;i<3;i++){
+   const id='4f835176-818a-4b7c-8f10-1b55beaa000'+i
+   assert.equal(await submitManualLimitBuy(db,ctx,{...input,id},monday),'disarmed_after_claim')
+   const stored=sql.prepare('SELECT state,retry_exempt,write_diagnostic FROM live_order_journal WHERE id=?').get('manual-buy-'+id)
+   assert.equal(stored.state,'REJECTED')
+   assert.equal(stored.retry_exempt,1)
+   assert.equal(JSON.parse(stored.write_diagnostic).post_started,false)
+   if(i===0)assert.equal(await processLiveFill(db,ctx,fill,monday),'risk_blocked')
+   sql.exec("UPDATE live_execution_gate SET enabled=0,trading_day=NULL WHERE id=1")
+  }
+  assert.equal(await submitManualLimitBuy(db,ctx,{...input,id:'4f835176-818a-4b7c-8f10-1b55beaa0003'},monday),'risk_blocked')
+  assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM live_order_journal').get().n,3)
+  assert.ok(network.seen.every(url=>!url.includes('/ssam')))
+ }finally{network.restore();restoreClock();sql.close()}
 })

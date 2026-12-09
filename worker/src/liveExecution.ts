@@ -42,8 +42,14 @@ export async function submitManualLimitBuy(db:Db,env:LiveEnv,input:{id:string;co
  if(!isLiveOrderTick(input.price))return 'invalid_signal'
  try{
   const history=await listKbRecentOrders(env,1,now)
-  if(history.partial||history.checkedDates.length!==1)return 'history_unavailable'
+  if(history.partial||history.checkedDates.length!==1||history.checkedDates[0]!==dateToKb(tradingDay(now)))return 'history_unavailable'
   if(history.orders.some(order=>order.code===input.code&&order.remainingQuantity>0))return 'duplicate_or_blocked'
+  // Re-use the fresh broker history to check every previous exempt attempt,
+  // including a different symbol from the proposed new order.
+  const exempt=await db.prepare("SELECT code FROM live_order_journal WHERE trading_day=? AND side='BUY' AND retry_exempt=1").bind(tradingDay(now)).all()
+  if(!Array.isArray(exempt?.results)||exempt.results.some((r:any)=>!/^\\d{6}$/.test(String(r.code))))return 'history_unavailable'
+  const previous=new Set(exempt.results.map((r:any)=>String(r.code)))
+  if(history.orders.some(order=>previous.has(order.code)))return 'duplicate_or_blocked'
  }catch{return 'history_unavailable'}
  return submitLiveBuy(db,env,{...input,at:now.toISOString(),side:'BUY'},now,'manual',observe)
 }
