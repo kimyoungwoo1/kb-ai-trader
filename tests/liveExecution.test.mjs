@@ -4,7 +4,7 @@ import {build} from 'esbuild'
 import {DatabaseSync} from 'node:sqlite'
 import {readFileSync} from 'node:fs'
 const bundle=await build({entryPoints:['worker/src/liveExecution.ts'],bundle:true,platform:'node',format:'esm',write:false})
-const {getLiveGate,armLiveTrading,disarmLiveTrading,processLiveFill,reconcileLiveOrders,submitManualLimitBuy,diagnoseAutoBuy,resolveMissingLiveOrder,recoverMissingLiveOrder}=
+const {getLiveGate,armLiveTrading,disarmLiveTrading,processLiveFill,reconcileLiveOrders,submitManualLimitBuy,diagnoseManualBuy,diagnoseAutoBuy,resolveMissingLiveOrder,recoverMissingLiveOrder}=
   await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].contents).toString('base64'))
 const REAL_DATE=globalThis.Date
 const monday=new REAL_DATE('2026-11-09T00:30:00.000Z')
@@ -119,13 +119,20 @@ class Db {
           return {meta:{changes:1}}
         }
         if(sql.includes("SET state='SENDING'")){
-          const [,id,day]=this.params
+          const [,proof,id,day]=this.params
           const row=self.rows.find(x=>x.id===id&&x.state==='RESERVED')
           const gateOk=sql.includes('enabled=0')?self.gate.enabled===0:self.gate.enabled===1&&day===self.gate.trading_day
           if(!row||!gateOk)return {meta:{changes:0}}
-          row.state='SENDING'
+          row.state='SENDING';row.write_diagnostic=proof
           self.onClaim?.()
           return {meta:{changes:1}}
+        }
+        if(sql.startsWith('UPDATE live_order_journal SET write_diagnostic=')){
+          const [proof,,id,pending,day]=this.params
+          const row=self.rows.find(x=>x.id===id&&x.state==='SENDING'&&x.write_diagnostic===pending)
+          const gateOk=sql.includes('enabled=0')?self.gate.enabled===0:self.gate.enabled===1&&day===self.gate.trading_day
+          if(!row||!gateOk)return {meta:{changes:0}}
+          row.write_diagnostic=proof;return {meta:{changes:1}}
         }
         if(sql.includes("SET state='REJECTED'")){
           const row=self.rows.find(x=>x.id===this.params[3]&&x.state==='SENDING'&&x.broker_order_id===null)
@@ -600,4 +607,48 @@ test('proven unsent manual attempts retain audit; daily three-attempt ceiling st
   assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM live_order_journal').get().n,3)
   assert.ok(network.seen.every(url=>!url.includes('/ssam')))
  }finally{network.restore();restoreClock();sql.close()}
+})
+
+test('manual rehearsal uses the actual read-only checks and never reserves or sends an order',async()=>{
+ const db=new Db(),network=mockBroker(),restoreClock=holdClock()
+ db.gate={enabled:0,trading_day:null}
+ try{
+  const report=await diagnoseManualBuy(db,env('rehearsal-only'),{code:'005930',price:9000,quantity:1},monday)
+  assert.equal(report.preview.permitted,true)
+  assert.equal(report.brokerWritesVerified,false)
+  assert.equal(report.checks.at(-1).status,'UNVERIFIED')
+  assert.deepEqual(db.actions,[])
+  assert.deepEqual(db.rows,[])
+  assert.ok(network.seen.some(url=>url.endsWith('/ssqm2341')))
+  assert.ok(network.seen.some(url=>url.endsWith('/ssqm1801')))
+  assert.ok(network.seen.every(url=>!url.includes('/ssam')))
+ }finally{network.restore();restoreClock()}
+})
+test('recover only a pending pre-POST claim, never an already committed fence or historical SENDING',async()=>{
+ const sql=new DatabaseSync(':memory:')
+ sql.exec(readFileSync('worker/schema-paper.sql','utf8'))
+ sql.exec("INSERT INTO live_execution_gate(id,enabled,trading_day,updated_at) VALUES(1,0,NULL,'2026-11-09T00:00:00Z')")
+ const db={prepare(query){const stmt=sql.prepare(query);return {first:async()=>stmt.get(),bind(...args){return {first:async()=>stmt.get(...args),run:async()=>({meta:stmt.run(...args)})}}}}}
+ const pending={request_id:'test',tr:'SSAM1802',side:'BUY',stage:'pre_send',outcome:'awaiting_post_fence',duration_ms:0,post_started:false,journal_saved:true}
+ const at='2026-11-09T00:15:00Z'
+ sql.prepare("INSERT INTO live_order_journal(id,trading_day,code,side,quantity,limit_price,reserved_won,state,broker_order_id,filled_quantity,created_at,updated_at,write_diagnostic) VALUES('pending','2026-11-09','025750','BUY',1,890,899,'SENDING',NULL,0,?,?,?)").run(at,at,JSON.stringify(pending))
+ const old=globalThis.fetch
+ globalThis.fetch=async(url)=>{
+  if(String(url).endsWith('/oauth2/token'))return Response.json({dataBody:{access_token:'mock-fence',expires_in:3600}})
+  assert.ok(String(url).endsWith('/ssqm2341'))
+  return Response.json({dataHeader:{resultCode:'200',processCode:'1861',processFlag:'B',processMessage:'조회할 자료가 없습니다.'}})
+ }
+ try{
+  const ctx=env('fence-recovery-test')
+  const set=proof=>sql.prepare("UPDATE live_order_journal SET write_diagnostic=? WHERE id='pending'").run(proof)
+  set(null)
+  assert.equal((await resolveMissingLiveOrder(db,ctx,'pending',monday)).decision,'ineligible')
+  set(JSON.stringify({...pending,outcome:'post_fence_committed',post_started:true}))
+  assert.equal((await resolveMissingLiveOrder(db,ctx,'pending',monday)).decision,'ineligible')
+  set(JSON.stringify(pending))
+  assert.equal((await resolveMissingLiveOrder(db,ctx,'pending',monday)).decision,'retry_verified')
+  const result=sql.prepare("SELECT state,retry_exempt FROM live_order_journal WHERE id='pending'").get()
+  assert.equal(result.state,'REJECTED');assert.equal(result.retry_exempt,1)
+  assert.equal(sql.prepare("UPDATE live_order_journal SET write_diagnostic=? WHERE id='pending' AND state='SENDING' AND write_diagnostic=?").run('late fence',JSON.stringify(pending)).changes,0)
+ }finally{globalThis.fetch=old;sql.close()}
 })

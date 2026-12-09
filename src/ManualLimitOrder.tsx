@@ -6,6 +6,7 @@ type Status = { enabled: boolean; armed?: boolean; hardEnabled: boolean; orders?
 type Stock = { code: string; name: string; market?: string }
 type StockQuote = { code: string; price: number; checkedAt: string } | { code: string; error: string }
 type Preview = { permitted: boolean; reasons: string[]; requiredCash: number }
+type DiagnosticCheck={label:string;status:'PASS'|'BLOCKED'|'UNVERIFIED';detail:string}
 const results: Record<string, string> = {
   accepted_not_filled: 'KB 주문 접수 · 체결은 주문 기록에서 확인하세요.',
   manual_locked: '정규장에 자동매매를 잠근 상태에서만 지정가 주문을 보낼 수 있습니다.',
@@ -39,6 +40,7 @@ export default function ManualLimitOrder({ token }: { token: string }) {
   const [quantity, setQuantity] = useState('1')
   const [price, setPrice] = useState('')
   const [preview, setPreview] = useState<Preview | null>(null)
+  const [checks,setChecks]=useState<DiagnosticCheck[]>([])
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const request = useCallback(async (body: object, timeout = 15_000) => {
@@ -125,6 +127,7 @@ export default function ManualLimitOrder({ token }: { token: string }) {
   const edit = (set: (value: string) => void, value: string) => {
     set(value)
     setPreview(null)
+    setChecks([])
     setMessage('')
   }
   function changeSearch(value: string) {
@@ -149,10 +152,12 @@ export default function ManualLimitOrder({ token }: { token: string }) {
     setBusy(true)
     setMessage('')
     setPreview(null)
+    setChecks([])
     try {
-      const data = await request({ action: 'preflight', manual: true, ...fields }, 35_000)
+      const data = await request({ action: 'manualDiagnostic', ...fields }, 110_000)
       if (!data.success) throw Error(data.message || '주문 점검 실패')
       setPreview(data.preview)
+      setChecks(Array.isArray(data.checks)?data.checks:[])
     } catch (error) {
       setMessage(error instanceof Error ? error.message : '주문 점검 실패')
     } finally { setBusy(false) }
@@ -226,8 +231,15 @@ export default function ManualLimitOrder({ token }: { token: string }) {
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
         <label>수량 <input className="live-trial-field" inputMode="numeric" value={quantity} disabled={busy} onChange={e => edit(setQuantity, e.target.value)} /></label>
         <label>지정가(원) <input className="live-trial-field" inputMode="numeric" value={price} disabled={busy} onChange={e => edit(setPrice, e.target.value)} /></label>
-        <button className="outline-button" type="button" disabled={busy || !allowed || !stock} onClick={() => void inspect()}>주문 점검</button>
+        <button className="outline-button" type="button" disabled={busy || !stock} onClick={() => void inspect()}>실주문 전 종합 점검</button>
       </div>
+      {checks.length>0&&<div className="notification-list" aria-live="polite">
+        {checks.map(check=><div className="notification-item" key={check.label}>
+          <div className="notification-item-heading"><strong>{check.label}</strong><span>{check.status==='PASS'?'통과':check.status==='BLOCKED'?'차단':'미검증'}</span></div>
+          <p>{check.detail}</p>
+        </div>)}
+        <p className="notification-hint">실제 주문 POST 및 원장 예약 없이 실행한 검사입니다. 실제 주문 시 모든 안전 조건을 다시 확인합니다.</p>
+      </div>}
       {preview && stock && <div>
         {preview.permitted ? <>
           <p>실계좌 매수 <strong>{stock.name}</strong> ({stock.code}) · {quantity}주 × {Number(price).toLocaleString('ko-KR')}원 · 예상 필요 현금 {preview.requiredCash.toLocaleString('ko-KR')}원</p>

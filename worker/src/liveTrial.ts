@@ -2,7 +2,7 @@ import {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/m
 export {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/marketSession'
 import {readLiveBuyJournalSummary} from './liveOrderJournal'
 import {LIVE_BUY_LIMIT_WON,LIVE_BUY_CONFIRMATION,liveBuyRequiredCash} from '../../src/livePilotLimits'
-import { getLiveGate, disarmLiveTrading, armLiveTrading, submitManualLimitBuy, diagnoseAutoBuy, resolveMissingLiveOrder, recoverMissingLiveOrder, type LiveEnv } from './liveExecution'
+import { getLiveGate, disarmLiveTrading, armLiveTrading, submitManualLimitBuy, diagnoseManualBuy, diagnoseAutoBuy, resolveMissingLiveOrder, recoverMissingLiveOrder, type LiveEnv } from './liveExecution'
 import { evaluateBuyPreview, readKbBuyingPower } from './liveRiskPreflight'
 import { lookupKbOrder, listKbRecentOrders, listKbRecentOrdersForView } from './kbOrderContract'
 import {KbAuthError} from './kbToken'
@@ -66,6 +66,10 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
       return reply({success:decision==='accepted_not_filled',decision,
         ...(diagnostic?{diagnostic}:{})},decision==='accepted_not_filled'?200:409)
     }
+    if(action==='manualDiagnostic'){
+      if(!env?.KB_APP_KEY||!env.KB_APP_SECRET)return reply({success:false,message:'KB 인증 설정 없음'},503)
+      return reply(await diagnoseManualBuy(db,env,{code:typeof body.code==='string'?body.code:'',quantity:typeof body.quantity==='number'?body.quantity:NaN,price:typeof body.limitPrice==='number'?body.limitPrice:NaN}))
+    }
     if(action==='autoDiagnostic'){
       return reply({success:true,...await diagnoseAutoBuy(db,env||{}),checkedAt:new Date().toISOString()})
     }
@@ -88,7 +92,7 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
         return reply({success:false,message:result.day+' KB 주문내역 조회 미완료 ('+result.reason+')'+business},409)
       }
       const messages={
-        retry_verified:'명시적 KB 거부 및 전체 내역 대조 완료 · 수동 재시험 가능 (당일 최대 3회 시도, 접수 1회, 자동매매 제한 유지).',
+        retry_verified:'미전송 또는 명시적 KB 거부 증빙 및 전체 내역 대조 완료 · 수동 재시험 가능 (당일 최대 3회 시도, 접수 1회, 자동매매 제한 유지).',
         resolved:'해당 주문일 KB 전체 조회에서 일치 종목의 주문이 없어 미확정 기록을 종결했습니다. 당일 매수 1회 제한은 유지됩니다.',
         no_record_today:'KB 전체 주문내역에도 해당 종목 없음 · 15:40 KST 이후 다시 대조하여 종결할 수 있습니다. 현재 미확정 상태 및 당일 매수 제한 유지.',
         too_recent:'주문 갱신 후 5분이 지나면 내역 대조를 할 수 있습니다.',

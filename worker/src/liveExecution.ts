@@ -7,7 +7,7 @@ import {LIVE_BUY_LIMIT_WON,LIVE_BUY_CONFIRMATION,isLiveOrderTick,liveBuyRequired
  */
 import {accountRead,fetchKbObserved,type KbAccountEgress} from './kbAccountRead'
 import {readKbBuyingPower,evaluateBuyPreview} from './liveRiskPreflight'
-import {lookupKbOrder,lookupKbCancelEvidence,listKbRecentOrders,classifyKbOrderHistoryError,confirmKbCancelLines} from './kbOrderContract'
+import {lookupKbOrder,lookupKbCancelEvidence,listKbRecentOrders,classifyKbOrderHistoryError,confirmKbCancelLines,makeLimitOrder} from './kbOrderContract'
 import {submitKbLimitOnce,submitKbCancelOnce,type BrokerWriteDiagnostic,type BrokerWriteObserver} from './kbOrderSubmit'
 import {getKbAccessToken,kbBaseUrl,type KbCredentials} from './kbToken'
 import {readLiveBuyJournalSummary,transitionOrder,MAX_MANUAL_BUY_ATTEMPTS,type OrderRecord} from './liveOrderJournal'
@@ -40,18 +40,72 @@ export async function submitManualLimitBuy(db:Db,env:LiveEnv,input:{id:string;co
  if(!(await manualGateOpen(db,env,now)))return 'manual_locked'
  if(liveBuyRequiredCash(input.price)>MAX_PILOT_WON)return 'budget_exceeded'
  if(!isLiveOrderTick(input.price))return 'invalid_signal'
+ const history=await inspectManualHistory(db,env,input.code,now)
+ if(history.decision!=='pass')return history.decision
+ return submitLiveBuy(db,env,{...input,at:now.toISOString(),side:'BUY'},now,'manual',observe)
+}
+// Shared by the actual manual submission and the read-only rehearsal.
+async function inspectManualHistory(db:Db,env:LiveEnv,code:string,now:Date){
  try{
   const history=await listKbRecentOrders(env,1,now)
-  if(history.partial||history.checkedDates.length!==1||history.checkedDates[0]!==dateToKb(tradingDay(now)))return 'history_unavailable'
-  if(history.orders.some(order=>order.code===input.code&&order.remainingQuantity>0))return 'duplicate_or_blocked'
+  if(history.partial||history.checkedDates.length!==1||history.checkedDates[0]!==dateToKb(tradingDay(now)))return {decision:'history_unavailable',reason:history.failedReasons[dateToKb(tradingDay(now))]||'INCOMPLETE'} as const
+  if(history.orders.some(order=>order.code===code&&order.remainingQuantity>0))return {decision:'duplicate_or_blocked'} as const
   // Re-use the fresh broker history to check every previous exempt attempt,
   // including a different symbol from the proposed new order.
   const exempt=await db.prepare("SELECT code FROM live_order_journal WHERE trading_day=? AND side='BUY' AND retry_exempt=1").bind(tradingDay(now)).all()
-  if(!Array.isArray(exempt?.results)||exempt.results.some((r:any)=>!/^\d{6}$/.test(String(r.code))))return 'history_unavailable'
+  if(!Array.isArray(exempt?.results)||exempt.results.some((r:any)=>!/^\d{6}$/.test(String(r.code))))return {decision:'journal_unavailable'} as const
   const previous=new Set(exempt.results.map((r:any)=>String(r.code)))
-  if(history.orders.some(order=>previous.has(order.code)))return 'duplicate_or_blocked'
- }catch{return 'history_unavailable'}
- return submitLiveBuy(db,env,{...input,at:now.toISOString(),side:'BUY'},now,'manual',observe)
+  if(history.orders.some(order=>previous.has(order.code)))return {decision:'duplicate_or_blocked'} as const
+ }catch(error){return {decision:'history_unavailable',reason:classifyKbOrderHistoryError(error)} as const}
+ return {decision:'pass'} as const
+}
+export async function diagnoseManualBuy(db:Db,env:LiveEnv,input:{code:string;price:number;quantity:number},now=new Date()){
+ const checks:{label:string;status:'PASS'|'BLOCKED'|'UNVERIFIED';detail:string}[]=[]
+ const add=(label:string,status:'PASS'|'BLOCKED'|'UNVERIFIED',detail:string)=>checks.push({label,status,detail})
+ const {code,price,quantity}=input
+ let payloadValid=false
+ try{
+  const built=makeLimitOrder('BUY',input)
+  payloadValid=true
+  add('SSAM1802 요청 구조','PASS',built.path+' · 지정가 / 수량 1 / 거래소 호가 검증 · 전송하지 않음')
+ }catch{add('SSAM1802 요청 구조','BLOCKED','종목코드, 수량, 호가, 수수료 포함 5만 원 한도 확인 필요')}
+ const gate=await getLiveGate(db,env,now)
+ let rawGate:any
+ try{rawGate=await db.prepare('SELECT enabled,trading_day FROM live_execution_gate WHERE id=1').first()}catch{}
+ add('수동 주문 게이트',gate.hardEnabled&&rawGate?.enabled===0?'PASS':'BLOCKED','실계좌 서버 플래그 및 자동매매 OFF 확인')
+ add('정규장',inSession(now)?'PASS':'UNVERIFIED',inSession(now)?'현재 정규장':'정규장에 다시 점검 필요')
+ let journal:Awaited<ReturnType<typeof readLiveBuyJournalSummary>>|undefined
+ try{
+  journal=await readLiveBuyJournalSummary(db,tradingDay(now),true)
+  const cancel=await db.prepare("SELECT COUNT(*) AS n FROM live_cancel_journal WHERE status IN ('CLAIMED','UNKNOWN','REJECTED')").first()
+  const remaining=journal.dailyBuys===0&&journal.active===0&&journal.symbols===0&&num(cancel?.n)===0
+  add('D1 원장 및 재시험 제한',remaining?'PASS':'BLOCKED', '당일 차단 건수 '+journal.dailyBuys+' · 진행 주문 '+journal.active+' · 시험 종목 '+journal.symbols+' · 미확정 취소 '+String(cancel?.n??'미확인'))
+ }catch{add('D1 원장 및 재시험 제한','BLOCKED','원장 또는 취소 상태 읽기 실패')}
+ let auth=false
+ if(payloadValid){
+  try{const started=Date.now();await getKbAccessToken(env);auth=true;add('KB OAuth','PASS','유효 토큰 확보 · '+(Date.now()-started)+'ms')}
+  catch(error){add('KB OAuth','BLOCKED',classifyKbOrderHistoryError(error))}
+ }
+ let balances:Awaited<ReturnType<typeof readKbBuyingPower>>|null=null
+ if(payloadValid&&auth){
+  // Direct history is the same origin/transport as writes, but not proof of
+  // the write endpoint or write permissions. No SSAM request is issued.
+  const start=Date.now()
+  const [history,cash,holding]=await Promise.allSettled([
+   inspectManualHistory(db,env,code,now),readKbBuyingPower(env,code),readKbHeldQuantity(env,code)
+  ])
+  const h=history.status==='fulfilled'?history.value:null
+  add('KB 직접 통신 · 전체 주문내역',h?.decision==='pass'?'PASS':'BLOCKED',
+   (h?.decision==='pass'?'SSQM2341 직접 조회 및 기존 주문 검사 통과':(h?.decision||'조회 실패')+(h&&'reason' in h?' · '+h.reason:''))+' · 병렬 점검 '+(Date.now()-start)+'ms')
+  if(cash.status==='fulfilled')balances=cash.value
+  add('KB 주문가능금액',balances&&balances.orderableCash>=liveBuyRequiredCash(price)&&balances.buyingPower>=liveBuyRequiredCash(price)?'PASS':'BLOCKED',balances?'주문가능금액 실조회 완료':'SSQM1802 조회 실패')
+  add('KB 보유수량 교차 확인',holding.status==='fulfilled'&&holding.value===0?'PASS':'BLOCKED',holding.status==='fulfilled'?'해당 종목 보유 '+holding.value+'주':'SSQM2952/SSQM1801 교차 조회 실패')
+ }
+ const preview=evaluateBuyPreview(code,price,quantity,balances,{now,dailyBuys:journal?.dailyBuys,activeTrialOrders:journal?.active,otherTrialSymbols:journal?.symbols})
+ if(!journal||journal.principal+preview.requiredCash>MAX_PILOT_WON){preview.permitted=false;preview.reasons.push('원장 예약금 포함 한도 검증 필요')}
+ for(const check of checks)if(check.status!=='PASS'){preview.permitted=false;if(!preview.reasons.includes(check.label+' · '+check.detail))preview.reasons.push(check.label+' · '+check.detail)}
+ add('실제 매수 API 접수·체결','UNVERIFIED','실제 SSAM1802 POST는 보내지 않았습니다. 통과해도 접수/체결 보장은 아닙니다.')
+ return {success:true,mode:'READ_ONLY_MANUAL_DIAGNOSTIC',brokerWritesVerified:false,preview,checks,checkedAt:now.toISOString()}
 }
 export async function getLiveGate(db:Db|undefined,env:LiveEnv,now=new Date()){
  if(!db)return {enabled:false,armed:false,persistent:false,hardEnabled:hardSwitch(env),reason:'D1 연결 없음'}
@@ -313,9 +367,14 @@ async function submitLiveSell(db:Db,env:LiveEnv,fill:LiveFill,now:Date):Promise<
  return claimAndSubmit(db,env,id,fill.code,'SELL',shares,fill.price,now)
 }
 async function claimAndSubmit(db:Db,env:LiveEnv,id:string,code:string,side:'BUY'|'SELL',quantity:number,price:number,now:Date,manual=false,observe?:BrokerWriteObserver):Promise<string>{
- const claimed=await db.prepare("UPDATE live_order_journal SET state='SENDING',updated_at=? WHERE id=? AND state='RESERVED' AND "+
+ // A durable pre-send marker is installed atomically with the claim.
+ // The subsequent POST fence must be won before the adapter may send.
+ const pending:BrokerWriteDiagnostic={request_id:crypto.randomUUID(),tr:side==='BUY'?'SSAM1802':'SSAM1801',
+  side,stage:'pre_send',outcome:'awaiting_post_fence',duration_ms:0,post_started:false,journal_saved:true}
+ const pendingJson=JSON.stringify(pending)
+ const claimed=await db.prepare("UPDATE live_order_journal SET state='SENDING',updated_at=?,write_diagnostic=? WHERE id=? AND state='RESERVED' AND "+
   (manual?manualGateSql:automaticGateSql))
-  .bind(new Date().toISOString(),id,...(manual?[]:[persistentApproval])).run()
+  .bind(new Date().toISOString(),pendingJson,id,...(manual?[]:[persistentApproval])).run()
  if(!changed(claimed))return 'not_claimed'
  // A crash AFTER claiming cannot lead to another submission. That row remains SENDING.
  const checkAt=new Date()
@@ -337,7 +396,14 @@ async function claimAndSubmit(db:Db,env:LiveEnv,id:string,code:string,side:'BUY'
   async()=>{
    const at=new Date()
    if(tradingDay(at)!==tradingDay(now)||!inSession(at))return false
-   return manual?manualGateOpen(db,env,at):(await getLiveGate(db,env,at)).enabled
+   const open=manual?await manualGateOpen(db,env,at):(await getLiveGate(db,env,at)).enabled
+   if(!open)return false
+   // CAS against the original pending marker. A recovery or lost claim
+   // prevents POST. Once this fence is persisted, absence is NOT proof.
+   const authorized=JSON.stringify({...pending,outcome:'post_fence_committed',post_started:true})
+   const fence=await db.prepare("UPDATE live_order_journal SET write_diagnostic=?,updated_at=? WHERE id=? AND state='SENDING' AND write_diagnostic=? AND broker_order_id IS NULL AND filled_quantity=0 AND "+
+    (manual?manualGateSql:automaticGateSql)).bind(authorized,at.toISOString(),id,pendingJson,...(manual?[]:[persistentApproval])).run()
+   return changed(fence)
   })}
  catch{return 'unknown_order_result'}
  const state=result.state==='ACCEPTED'?'ACCEPTED':result.state==='REJECTED'?'REJECTED':'UNKNOWN'
@@ -450,8 +516,11 @@ export async function resolveMissingLiveOrder(db:Db,env:LiveEnv,id:string,now=ne
   proof.journal_saved===true&&proof.order_number_absent===true&&proof.process_flag==='E'&&
   /^\d{3}$/.test(proof.result_code||'')&&proof.result_code!=='200'&&/^\d{4}$/.test(proof.process_code||'')&&
   Number.isInteger(proof.http_status)&&((proof.http_status!>=200&&proof.http_status!<300)||(proof.http_status!>=400&&proof.http_status!<500))
- // Live buys can reserve a fee buffer above the order's notional.
- if((row.state!=='UNKNOWN'&&!rejected)||row.brokerOrderId!==null||row.filledQuantity!==0||
+ const unsentPending=(row.state==='RESERVED'||(row.state==='SENDING'&&proof?.side==='BUY'&&proof.tr==='SSAM1802'&&
+  proof.stage==='pre_send'&&proof.outcome==='awaiting_post_fence'&&proof.post_started===false&&proof.journal_saved===true))
+ // Only RESERVED or a new fenced pre-POST claim can prove no order was sent.
+ // Legacy SENDING and POST-fenced rows must remain uncertain.
+ if((row.state!=='UNKNOWN'&&!rejected&&!unsentPending)||row.brokerOrderId!==null||row.filledQuantity!==0||
     row.side!=='BUY'||row.quantity!==1||!/^\d{6}$/.test(row.code)||
     !Number.isSafeInteger(row.limitPrice)||row.limitPrice<1||
     !Number.isSafeInteger(row.reservedWon)||row.reservedWon<row.limitPrice||row.reservedWon>MAX_PILOT_WON||
@@ -459,7 +528,7 @@ export async function resolveMissingLiveOrder(db:Db,env:LiveEnv,id:string,now=ne
     tradingDay(date)!==row.tradingDay||row.tradingDay>tradingDay(now))return {decision:'ineligible'} as const
  const sameDay=row.tradingDay===tradingDay(now)
  const age=now.getTime()-Date.parse(row.updatedAt)
- if((sameDay||rejected)&&(!Number.isFinite(age)||age<300_000))return {decision:'too_recent'} as const
+ if((sameDay||rejected||unsentPending)&&(!Number.isFinite(age)||age<300_000))return {decision:'too_recent'} as const
  const gate=await db.prepare('SELECT enabled,trading_day FROM live_execution_gate WHERE id=1').first()
  if(gate?.enabled!==0)return {decision:'locked'} as const
  const day=dateToKb(row.tradingDay)
@@ -475,6 +544,18 @@ export async function resolveMissingLiveOrder(db:Db,env:LiveEnv,id:string,now=ne
  }catch(error){
   return {decision:'history_unavailable',day:row.tradingDay,
    reason:classifyKbOrderHistoryError(error),businessCode:undefined} as const
+ }
+ if(unsentPending){
+  // Atomic competition with the claim and the pre-POST fence. Neither an
+  // old worker nor the fenced worker can send after this CAS wins.
+  const evidence:BrokerWriteDiagnostic={request_id:proof?.request_id||crypto.randomUUID(),tr:'SSAM1802',side:'BUY',
+   stage:'pre_send',outcome:'unsent_recovered',duration_ms:0,post_started:false,journal_saved:true}
+  const update=await db.prepare(
+   "UPDATE live_order_journal SET state='REJECTED',retry_exempt=1,updated_at=?,write_diagnostic=? WHERE id=? AND state=? AND retry_exempt=0 "+
+   "AND side='BUY' AND broker_order_id IS NULL AND filled_quantity=0 AND updated_at=? AND write_diagnostic IS ? "+
+   "AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE order_id=?) AND "+manualGateSql
+  ).bind(now.toISOString(),JSON.stringify(evidence),id,row.state,row.updatedAt,raw.write_diagnostic??null,id).run()
+  return {decision:changed(update)?'retry_verified':'ineligible'} as const
  }
  if(rejected){
   // Rejection + full history + explicit operator confirmation. Preserve audit.
