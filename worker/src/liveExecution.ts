@@ -47,7 +47,7 @@ export async function submitManualLimitBuy(db:Db,env:LiveEnv,input:{id:string;co
   // Re-use the fresh broker history to check every previous exempt attempt,
   // including a different symbol from the proposed new order.
   const exempt=await db.prepare("SELECT code FROM live_order_journal WHERE trading_day=? AND side='BUY' AND retry_exempt=1").bind(tradingDay(now)).all()
-  if(!Array.isArray(exempt?.results)||exempt.results.some((r:any)=>!/^\\d{6}$/.test(String(r.code))))return 'history_unavailable'
+  if(!Array.isArray(exempt?.results)||exempt.results.some((r:any)=>!/^\d{6}$/.test(String(r.code))))return 'history_unavailable'
   const previous=new Set(exempt.results.map((r:any)=>String(r.code)))
   if(history.orders.some(order=>previous.has(order.code)))return 'duplicate_or_blocked'
  }catch{return 'history_unavailable'}
