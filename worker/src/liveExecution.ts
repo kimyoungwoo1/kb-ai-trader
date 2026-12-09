@@ -460,13 +460,15 @@ export async function recoverMissingLiveOrder(
  const row=rowFromDb(raw)
  const date=new Date(row.tradingDay+'T03:00:00.000Z')
  const age=now.getTime()-Date.parse(row.updatedAt)
- if(!['UNKNOWN','SENDING'].includes(row.state)||row.brokerOrderId!==null||row.filledQuantity!==0||
+ const missing=['UNKNOWN','SENDING'].includes(row.state)&&row.brokerOrderId===null&&row.filledQuantity===0
+ const known=['ACCEPTED','PARTIAL'].includes(row.state)&&row.brokerOrderId===brokerOrderNo&&!!cancelOrderNo
+ if((!missing&&!known)||
     !['BUY','SELL'].includes(row.side)||!/^\d{6}$/.test(row.code)||
     !Number.isSafeInteger(row.quantity)||row.quantity<1||
     !Number.isSafeInteger(row.limitPrice)||row.limitPrice<1||
     !Number.isFinite(date.getTime())||tradingDay(date)!==row.tradingDay||
-    row.tradingDay>=tradingDay(now)||!Number.isFinite(age)||age<120_000)
-  return fail('ineligible','이전 거래일의 미확정 주문만 복구할 수 있습니다.')
+    row.tradingDay>tradingDay(now)||(missing&&row.tradingDay===tradingDay(now))||!Number.isFinite(age)||age<120_000)
+  return fail('ineligible','이전 거래일의 미확정 주문 또는 기존 접수 주문의 취소 증빙만 확인할 수 있습니다.')
  // Explicit operator recovery is not permitted while automatic ordering is armed.
  const gate=await db.prepare('SELECT enabled,trading_day FROM live_execution_gate WHERE id=1').first()
  if(gate?.enabled!==0)return fail('locked','실계좌 자동매매를 잠근 뒤 복구해 주세요.')
@@ -505,12 +507,12 @@ export async function recoverMissingLiveOrder(
  const update=await db.prepare(
   "UPDATE live_order_journal SET state=?,broker_order_id=?,filled_quantity=?,updated_at=? "+
   "WHERE id=? AND trading_day=? AND code=? AND side=? AND quantity=? AND limit_price=? "+
-  "AND state=? AND broker_order_id IS NULL AND filled_quantity=0 AND updated_at=? "+
+  "AND state=? AND broker_order_id IS ? AND filled_quantity=? AND updated_at=? "+
   "AND EXISTS (SELECT 1 FROM live_execution_gate WHERE id=1 AND enabled=0) "+
   "AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE order_id=?) "+
-  "AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE broker_order_id=?)"
+  "AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE broker_order_id=? AND id<>?)"
  ).bind(next,brokerOrderNo,filled,now.toISOString(),id,row.tradingDay,row.code,row.side,row.quantity,
-  row.limitPrice,row.state,row.updatedAt,id,brokerOrderNo).run()
+  row.limitPrice,row.state,row.brokerOrderId,row.filledQuantity,row.updatedAt,id,brokerOrderNo,id).run()
  if(!changed(update))return fail('ineligible','주문 상태 또는 잠금이 변경됐거나 이미 연결된 주문번호입니다.')
  return {decision:'recovered',state:next,message:next==='CANCELED'?'KB 취소 완료 증빙 확인 · 원장 종결':
   next==='FILLED'?'KB 원주문번호 및 체결 수량 복구 완료':'KB 원주문번호 복구 완료 · 기존 체결 감시로 이어집니다.'}
