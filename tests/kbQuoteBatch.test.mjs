@@ -315,3 +315,61 @@ test('scheduled scans start the next symbol while an earlier flow request is pen
   globalThis.fetch=saved
  }
 })
+
+test('partial Cron watch retries two failed symbols concurrently, without re-reading successful prices',async()=>{
+ const old=globalThis.fetch
+ const sample=stocks.slice(0,3)
+ let releaseFirst
+ const held=new Promise(resolve=>{releaseFirst=resolve})
+ let concurrentRecovery=false,firstFinished=false
+ const retries=[]
+ const egress={async fetch(request){
+  const code=(await request.json()).dataBody.shrt_cd
+  return code===sample[2].code?Response.json({dataBody:{now_prc:'12300'}}):
+   new Response(null,{status:502,headers:{'X-KB-Egress-Error':'timeout'}})
+ }}
+ globalThis.fetch=async(url,init)=>{
+  if(String(url).endsWith('/oauth2/token'))return Response.json({dataBody:{access_token:'mock',expires_in:3600}})
+  const code=JSON.parse(init.body).dataBody.shrt_cd;retries.push(code)
+  if(code===sample[0].code){await held;firstFinished=true}
+  if(code===sample[1].code){concurrentRecovery=!firstFinished;releaseFirst()}
+  return Response.json({dataBody:{now_prc:'12400'}})
+ }
+ let watchdog
+ const pending=service.fetch(req(sample),mkEnv('watch-parallel-recovery'),egress,new Map())
+ try{
+  const result=await (await Promise.race([pending,new Promise((_,reject)=>{watchdog=setTimeout(()=>reject(Error('retry unnecessarily serialized')),1000)})])).json()
+  assert.equal(result.received,3)
+  assert.equal(concurrentRecovery,true)
+  assert.deepEqual(retries,[sample[0].code,sample[1].code])
+ }finally{clearTimeout(watchdog);releaseFirst();await pending.catch(()=>{});globalThis.fetch=old}
+})
+test('scheduled scan keeps a second bounded recovery opportunity after a usable read',async()=>{
+ const old=globalThis.fetch
+ const direct=[]
+ const sample=stocks.slice(0,2)
+ const egress={async fetch(request){
+  const path=new URL(request.url).pathname
+  const data=(await request.json()).dataBody
+  if(path.endsWith('/ivu10140')&&data.shrt_cd===sample[0].code)return Response.json({dataBody:{now_prc:'12300'}})
+  if(path.endsWith('/ivu10430')&&data.is_cd===sample[1].code)return Response.json({dataBody:{out:[]}})
+  return new Response(null,{status:502,headers:{'X-KB-Egress-Error':'timeout'}})
+ }}
+ globalThis.fetch=async(url)=>{
+  const path=new URL(String(url)).pathname
+  if(path.endsWith('/oauth2/token'))return Response.json({dataBody:{access_token:'mock',expires_in:3600}})
+  direct.push(path)
+  return Response.json({dataBody:path.endsWith('/ivu10140')?{now_prc:'12300'}:{out:[]}})
+ }
+ try{
+  const response=await service.fetch(new Request(base.replace('/kb/quotes','/market/investor-flow'),{
+   method:'POST',headers:{Authorization:'Bearer dashboard-pass','Content-Type':'application/json'},
+   body:JSON.stringify({stocks:sample,stopOnUpstream:true})
+  }),mkEnv('scan-second-recovery'),egress,new Map())
+  const result=await response.json()
+  assert.equal(result.success,true)
+  assert.notEqual(result.partial,true)
+  assert.equal(result.results.length,2)
+  assert.equal(direct.length,2)
+ }finally{globalThis.fetch=old}
+})

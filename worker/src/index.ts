@@ -510,7 +510,7 @@ const service = {
           limited ? 429 : 502);
       }
       const baseUrl = kbBaseUrl(env);
-      const retryDeadline = Date.now() + 40_000;
+      const retryDeadline = Date.now() + (cronQuotes ? 45_000 : 40_000);
       const quoteTimeout = cronQuotes ? 8_000 : 20_000;
       const requestIds = stocks.map(() => crypto.randomUUID());
       const readQuote = async (index: number, attempt = 1, timeoutMs = quoteTimeout) => {
@@ -579,7 +579,7 @@ const service = {
         await Promise.all(Array.from({length: Math.min(indices.length, parallel)}, readRemaining));
       };
       await readInOrder(stocks.map((_, index) => index), readQuote);
-      const failed = results.flatMap((item,index) => isKbGatewayFailure(item.upstream_status) || item.transport_error ? [index] : []);
+      const failed = results.flatMap((item,index) => isKbGatewayFailure(item.upstream_status) || item.transport_error || (marketEgress && item.upstream_status === 404) ? [index] : []);
       if (failed.length && !results.some(item => item.rate_limited || item.token_expired)) {
         // Retry a single failed symbol first, to avoid a second burst during an outage.
         // Do not use stale quotes or re-request any successful symbol.
@@ -587,13 +587,19 @@ const service = {
         const retry = (index: number) => {
           const timeLeft = retryDeadline - Date.now();
           if (timeLeft < 2_000) return Promise.resolve(results[index]);
-          return readQuote(index, 2, Math.min(timeLeft, quoteTimeout));
+          if (results.some(item => item.rate_limited || item.token_expired)) return Promise.resolve(results[index]);
+          return readQuote(index, 2, Math.min(timeLeft, cronQuotes ? 10_000 : quoteTimeout));
         };
         const partialServerSuccess=!!cronQuotes && results.some(item=>item.price!==null);
-        results[probe] = await retry(probe);
-        if (!results[probe].rate_limited && !results[probe].token_expired &&
-            (results[probe].price !== null || partialServerSuccess)) {
-          await readInOrder(remaining, retry);
+        if (partialServerSuccess) {
+          // An upstream success already proves this is not a complete outage.
+          // Keep the same two in-flight slots, without serially waiting for
+          // the first failed symbol before starting another recovery.
+          await readInOrder(failed, retry);
+        } else {
+          results[probe] = await retry(probe);
+          if (!results[probe].rate_limited && !results[probe].token_expired && results[probe].price !== null)
+            await readInOrder(remaining, retry);
         }
       }
       if (results.some(item => item.token_expired || item.rate_limited)) cronQuotes?.clear();
@@ -785,13 +791,22 @@ const service = {
         return json({ success: false, stage: "kb_upstream", message }, 502);
       };
       const scanDeadline = Date.now() + 45_000;
-      // One recovery attempt per read batch. A persistent outage still stops the scan.
-      let retryAvailable = input.stopOnUpstream === true;
+      // Interactive reads retain the single recovery attempt. A scheduled
+      // batch may recover one more failed read only after a successful read,
+      // so a slow quote cannot consume all recovery capacity for investor flow.
+      let retriesLeft = input.stopOnUpstream === true ? 1 : 0;
+      let extraRetryGranted = false;
+      const noteScanSuccess = () => {
+        if (scheduledScan && !extraRetryGranted) {
+          extraRetryGranted = true;
+          retriesLeft++;
+        }
+      };
       const firstReadLimit = marketEgress ? 8_000 : 15_000;
       const retryLimit = 8_000;
       const canRetry = () => {
         const retryBudget = scheduledScan ? retryLimit + 1_000 : retryLimit + firstReadLimit;
-        return !abortScan && retryAvailable && scanDeadline - Date.now() >= retryBudget;
+        return !abortScan && retriesLeft > 0 && scanDeadline - Date.now() >= retryBudget;
       };
       class KbScanDeadlineReached extends Error {}
       class KbScanResponseFormatError extends Error {}
@@ -817,7 +832,11 @@ const service = {
           const response = await marketRead(endpoint, init, {requestId,attempt}, kbTimeout, marketEgress, bindingGrace);
           if (!response.ok || input.stopOnUpstream !== true) return {response};
           try {
-            return {response, data: await response.json() as any};
+            const data = await response.json() as any;
+            if (scheduledScan && data?.dataBody && typeof data.dataBody === 'object' &&
+                ["", "0", "0000", "200"].includes(String(data?.dataHeader?.resultCode ?? "")))
+              noteScanSuccess();
+            return {response, data};
           } catch (error) {
             if (error instanceof SyntaxError) {
               console.log(JSON.stringify({event:'kb_scan_invalid_json',request_id:requestId,
@@ -829,13 +848,13 @@ const service = {
         };
         try {
           const result = await read(1, firstReadLimit);
-          if (!canRetry() || !isKbGatewayFailure(result.response.status)) return result;
-          retryAvailable = false;
+          if (!canRetry() || !(isKbGatewayFailure(result.response.status) || (marketEgress && result.response.status===404))) return result;
+          retriesLeft--;
           await result.response.body?.cancel().catch(()=>{});
           if (abortScan) return result;
         } catch (error) {
           if (!canRetry() || !recoverableRead(error)) throw error;
-          retryAvailable = false;
+          retriesLeft--;
         }
         return read(2, retryLimit);
       };

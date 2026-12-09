@@ -120,7 +120,12 @@ export async function serverPaperTick(db: Db | undefined, post: Post, date = new
   catch { /* Invalid snapshots are handled below. */ }
   const scanInProgress = (savedSnapshot?.scanLease?.expiresAt ?? 0)>date.getTime();
   const scanCoolingDown = scanFailed && slot < (savedSnapshot?.scanRetryAfterSlot ?? row.cycle_slot+2);
-  const watchDuringCooldown = (scanCoolingDown || scanInProgress) && !!savedSnapshot?.account?.positions?.length;
+  const hasHeld = !!savedSnapshot?.account?.positions?.length;
+  const quoteCoolingDown = quoteFailed && slot-row.cycle_slot<2 && !scheduledScan;
+  // A transient price outage must not skip the next minute's exit checks.
+  // Only held symbols bypass this cooldown; pending entries still wait.
+  const heldQuoteRecovery = !!quoteCoolingDown && hasHeld;
+  const watchDuringCooldown = (scanCoolingDown || scanInProgress || heldQuoteRecovery) && hasHeld;
   if (scanInProgress && !watchDuringCooldown)
     return {result:'no_symbols',message:'정밀검사 진행 중 · 보유 감시 대상 없음',filled:0,scanned:0};
   // A quote-watch failure does not consume the next scheduled scan.
@@ -148,7 +153,7 @@ export async function serverPaperTick(db: Db | undefined, post: Post, date = new
   const doScan = !scanInProgress && !scanCoolingDown && (scheduledScan || retryScan);
   if (scanCoolingDown && watchDuringCooldown) snapshot.scanRetryAfterSlot ??= row.cycle_slot+2;
   let message = '';
-  let scanError: string | null = watchDuringCooldown ? row.last_error : null;
+  let scanError: string | null = watchDuringCooldown && !heldQuoteRecovery ? row.last_error : null;
   let watchFills:AutoFill[] = [];
   let watchCount = 0;
   let watchIncomplete = false;
@@ -380,6 +385,9 @@ export async function serverPaperTick(db: Db | undefined, post: Post, date = new
           transport==='network'?'현재가 연결 실패':'유효한 최신 현재가 없음');
       }
       partialRun = validQuotes.length !== symbols.length;
+      // Preserve scan errors independently, but clear a prior quote-only
+      // failure once a full fresh held-symbol check recovers.
+      if (heldQuoteRecovery && partialRun) scanError = kbQuoteFailurePrefix+'일부 보유 현재가 미확인';
       // Fast path: sell-side risk checks remain active, new entries are gated to
       // the next comprehensive market/news scan.
       const allowed = snapshot.account.pending.filter(item =>

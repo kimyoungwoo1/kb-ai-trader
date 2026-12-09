@@ -388,3 +388,31 @@ test('a resumed scan preserves the successful half of each stock read',async ctx
   assert.equal(outcome.partial,false)
   assert.equal(JSON.parse(db.server.snapshot_json).screening.signals.length,2)
 })
+
+test('held positions are checked on the very next minute after a total quote timeout, while entries wait',async ctx=>{
+ const date=new Date('2026-11-06T01:22:00Z')
+ ctx.mock.timers.enable({apis:['Date'],now:date})
+ const db=makeDb()
+ await serverPaperApi(db,'migrate','0::0:')
+ await serverPaperApi(db,'start')
+ const held={code:'100000',name:'Held',quantity:1,entry:5000,stop:4500,buyCost:0,openedAt:date.toISOString()}
+ const snapshot=JSON.parse(db.server.snapshot_json)
+ snapshot.account.positions=[held];snapshot.ledger.positions=[held]
+ snapshot.account.pending=[{code:'100001',name:'Pending'}]
+ db.server.snapshot_json=JSON.stringify(snapshot)
+ let calls=0
+ const post=async(path,body)=>{
+  assert.equal(path,'/api/kb/quotes')
+  if(++calls===1)return {success:true,results:body.stocks.map(item=>({...item,price:null,transport_error:'timeout'}))}
+  assert.deepEqual(body.stocks.map(item=>item.code),[held.code])
+  return {success:true,results:[{...held,price:4400,checked_at:new Date().toISOString()}]}
+ }
+ assert.equal((await serverPaperTick(db,post,date)).result,'error')
+ const next=new Date(date.getTime()+60_000);ctx.mock.timers.setTime(next.getTime())
+ const result=await serverPaperTick(db,post,next)
+ assert.equal(result.result,'watched')
+ assert.equal(result.filled,1)
+ assert.equal(result.fills[0].side,'SELL')
+ assert.equal(calls,2)
+ assert.equal(db.server.last_error,null)
+})
