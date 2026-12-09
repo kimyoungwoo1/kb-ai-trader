@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { orderStatusLabel, type LiveOrder } from './LiveTrial'
+import { orderStatusLabel, LiveOrderRecovery, type LiveOrder } from './LiveTrial'
 import { validateLiveBuyInput } from './liveBuyValidation'
 
 type Status = { enabled: boolean; armed?: boolean; hardEnabled: boolean; orders?: LiveOrder[] }
@@ -229,6 +229,7 @@ export default function ManualLimitOrder({ token }: { token: string }) {
         <article key={order.id} className="notification-item">
           <strong>{order.code} · {orderStatusLabel(order)}</strong>
           <p>{order.quantity}주 × {order.limit_price.toLocaleString('ko-KR')}원 · 체결 {order.filled_quantity}주 · KB 주문번호 {order.broker_order_id ?? '미확인'}</p>
+          <LiveOrderRecovery order={order} token={token} locked={!!status&&!statusError&&!autoArmed} onRefresh={refresh}/>
         </article>)}</div> : <p>{statusError || !status ? '주문 기록 확인 필요' : '수동 주문 기록 없음'}</p>}
     </div>
   </section>
