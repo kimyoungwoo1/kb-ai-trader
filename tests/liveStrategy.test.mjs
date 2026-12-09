@@ -10,6 +10,7 @@ const bundle=await build({
   build.onResolve({filter:/\.\/liveTrial$/},()=>({path:'audit',namespace:'test'}))
   build.onLoad({filter:/.*/,namespace:'test'},args=>({contents:args.path==='execution'?
    `export const getLiveGate=async(db)=>({enabled:db.enabled});
+    export const inspectBuyJournal=async(db)=>db.blockBuys?'risk_blocked':({dailyBuys:0});
     export const processLiveFill=async(db,env,fill)=>{globalThis.liveStrategyCalls.push(fill);return 'accepted'}`:
    'export const observePaperFill=async()=>{};export const recordLiveDecision=async()=>{}'}))
  }}],
@@ -55,4 +56,18 @@ test('an unapproved gate performs no market reads or broker submission',async()=
  db.enabled=false
  await runLiveStrategy(db,{},async()=>{assert.fail('market read while locked')},now)
  assert.equal(calls.length,0)
+})
+
+test('blocked daily buy does not query entry quotes but retains exit monitoring',async()=>{
+ calls.length=0
+ db.enabled=true;db.blockBuys=true;db.row.snapshot_json=JSON.stringify(snapshot)
+ db.owned=[{code:'028670',limit_price:5000,filled_quantity:1,created_at:scanAt}]
+ let reads=0
+ try{
+  await runLiveStrategy(db,{},async()=>{reads++;return {results:[{code:'028670',price:5260,checked_at:new Date().toISOString()}]}},now)
+  assert.equal(reads,1)
+  assert.deepEqual(calls.map(x=>x.side),['SELL'])
+  db.owned=[]
+  await runLiveStrategy(db,{},async()=>{assert.fail('blocked entry quote')},now)
+ }finally{db.blockBuys=false;db.owned=[]}
 })

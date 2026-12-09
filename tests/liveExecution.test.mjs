@@ -653,3 +653,14 @@ test('recover only a pending pre-POST claim, never an already committed fence or
   assert.equal(sql.prepare("UPDATE live_order_journal SET write_diagnostic=? WHERE id='pending' AND state='SENDING' AND write_diagnostic=?").run('late fence',JSON.stringify(pending)).changes,0)
  }finally{globalThis.fetch=old;sql.close()}
 })
+
+test('daily journal block avoids every KB read for both manual and automatic buy',async()=>{
+ const db=new Db(),restoreClock=holdClock(),originalFetch=globalThis.fetch
+ db.rows=[{id:'prior',trading_day:'2026-11-09',code:'005930',side:'BUY',state:'UNKNOWN',reserved_won:9000}]
+ globalThis.fetch=async()=>{assert.fail('blocked buy called KB')}
+ try{
+  assert.equal(await processLiveFill(db,env('early-block-auto'),fill,monday),'risk_blocked')
+  db.gate={enabled:0,trading_day:null}
+  assert.equal(await submitManualLimitBuy(db,env('early-block-manual'),{id:'4f835176-818a-4b7c-8f10-1b55beaa00af',code:'005930',price:9000,quantity:1},monday),'risk_blocked')
+ }finally{globalThis.fetch=originalFetch;restoreClock()}
+})

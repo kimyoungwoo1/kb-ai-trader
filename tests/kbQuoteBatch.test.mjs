@@ -373,3 +373,31 @@ test('scheduled scan keeps a second bounded recovery opportunity after a usable 
   assert.equal(direct.length,2)
  }finally{globalThis.fetch=old}
 })
+
+test('Cron watch and scan reuse only fresh completed prices without changing original quote time',async()=>{
+ const old=globalThis.fetch,quotes=new Map()
+ const code=stocks[0].code
+ let priceCalls=0,flowCalls=0
+ globalThis.fetch=async(url)=>{
+  const path=new URL(String(url)).pathname
+  if(path.endsWith('/oauth2/token'))return Response.json({dataBody:{access_token:'mock',expires_in:3600}})
+  if(path.endsWith('/ivu10140')){priceCalls++;return Response.json({dataBody:{now_prc:'12300'}})}
+  if(path.endsWith('/ivu10430')){flowCalls++;return Response.json({dataBody:{out:[]}})}
+  assert.fail(path)
+ }
+ try{
+  const env=mkEnv('same-cron-cache')
+  const scan=await service.fetch(new Request(base.replace('/kb/quotes','/market/investor-flow'),{
+   method:'POST',headers:{Authorization:'Bearer dashboard-pass','Content-Type':'application/json'},
+   body:JSON.stringify({stocks:[stocks[0]],stopOnUpstream:true})
+  }),env,undefined,quotes)
+  assert.equal((await scan.json()).success,true)
+  const first=await (await service.fetch(req([stocks[0]]),env,undefined,quotes)).json()
+  assert.equal(first.cache_hits,1)
+  assert.equal(first.results[0].checked_at,new Date(quotes.get(code).receivedAt).toISOString())
+  assert.equal(priceCalls,1);assert.equal(flowCalls,1)
+  quotes.get(code).receivedAt-=21_000
+  assert.equal((await (await service.fetch(req([stocks[0]]),env,undefined,quotes)).json()).cache_hits,0)
+  assert.equal(priceCalls,2)
+ }finally{globalThis.fetch=old}
+})

@@ -1,4 +1,4 @@
-import {getLiveGate,processLiveFill,type LiveEnv,type LiveFill} from './liveExecution'
+import {getLiveGate,processLiveFill,inspectBuyJournal,type LiveEnv,type LiveFill} from './liveExecution'
 import {observePaperFill,recordLiveDecision} from './liveTrial'
 import {liveEntry,type Pending,type Quote} from './liveCandidates'
 type Post = (path:string,body:unknown)=>Promise<any>
@@ -32,6 +32,8 @@ export async function runLiveStrategy(db:any,env:LiveEnv,post:Post,now=new Date(
   const decision=await processLiveFill(db,env,fill)
   await recordLiveDecision(db,fill,decision)
  }
+ // Exit monitoring above must always run, even if new buys are blocked.
+ if(typeof await inspectBuyJournal(db,new Date())==='string')return
  const scan=snapshot.liveScreening
  if(!scan||!Array.isArray(scan.candidates))return
  const created=Date.parse(scan.checkedAt)

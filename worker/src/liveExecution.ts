@@ -40,8 +40,6 @@ export async function submitManualLimitBuy(db:Db,env:LiveEnv,input:{id:string;co
  if(!(await manualGateOpen(db,env,now)))return 'manual_locked'
  if(liveBuyRequiredCash(input.price)>MAX_PILOT_WON)return 'budget_exceeded'
  if(!isLiveOrderTick(input.price))return 'invalid_signal'
- const history=await inspectManualHistory(db,env,input.code,now)
- if(history.decision!=='pass')return history.decision
  return submitLiveBuy(db,env,{...input,at:now.toISOString(),side:'BUY'},now,'manual',observe)
 }
 // Shared by the actual manual submission and the read-only rehearsal.
@@ -269,9 +267,29 @@ export async function processLiveFill(db:Db|undefined,env:LiveEnv,fill:LiveFill,
  const orderFill={...fill,price}
  return fill.side==='BUY'?submitLiveBuy(db,env,orderFill,now,'persistent'):submitLiveSell(db,env,orderFill,now)
 }
+// Local fail-closed guards precede expensive broker reads. This does not
+// replace the atomic reservation, the final fresh account reads or the gate.
+export async function inspectBuyJournal(db:Db,now:Date,manual=false,requiredCash=0){
+ try{
+  const summary=await readLiveBuyJournalSummary(db,tradingDay(now),manual)
+  if(summary.dailyBuys>0||summary.active>0||summary.symbols>0||summary.principal+requiredCash>MAX_PILOT_WON)
+   return 'risk_blocked' as const
+  if(manual){
+   const cancel=await db.prepare("SELECT COUNT(*) AS n FROM live_cancel_journal WHERE status IN ('CLAIMED','UNKNOWN','REJECTED')").first()
+   if(num(cancel?.n)!==0)return 'risk_blocked' as const
+  }
+  return summary
+ }catch{return 'journal_unavailable' as const}
+}
 async function inspectLiveBuy(db:Db,env:LiveEnv,fill:Pick<LiveFill,'code'|'price'|'quantity'>,now:Date,manual:boolean,checkHistory:boolean){
  const quantity=manual?fill.quantity:1
  if(quantity!==1||liveBuyRequiredCash(fill.price)>MAX_PILOT_WON)return 'budget_exceeded'
+ const early=await inspectBuyJournal(db,now,manual,liveBuyRequiredCash(fill.price))
+ if(typeof early==='string')return early
+ if(manual){
+  const history=await inspectManualHistory(db,env,fill.code,now)
+  if(history.decision!=='pass')return history.decision
+ }
  const [buyingPower,holdings]=await Promise.allSettled([
   readKbBuyingPower(env,fill.code),readKbHeldQuantity(env,fill.code),
  ])

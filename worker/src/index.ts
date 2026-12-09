@@ -513,8 +513,21 @@ const service = {
       const retryDeadline = Date.now() + (cronQuotes ? 45_000 : 40_000);
       const quoteTimeout = cronQuotes ? 8_000 : 20_000;
       const requestIds = stocks.map(() => crypto.randomUUID());
+      let cacheHits = 0;
       const readQuote = async (index: number, attempt = 1, timeoutMs = quoteTimeout) => {
         const stock = stocks[index];
+        // Scope is this Cron invocation only. Never refresh the observation
+        // timestamp on a hit, or use a quote past the live-entry freshness limit.
+        const saved=attempt===1?cronQuotes?.get(stock.code):undefined;
+        const age=saved?Date.now()-saved.receivedAt:-1;
+        if(saved&&age>=0&&age<20_000){
+          const price=Number(String(kbQuotePrice(saved.payload)??'').replace(/,/g,''));
+          if(Number.isFinite(price)&&price>0){
+            cacheHits++;
+            return {code:stock.code,name:stock.name,price,checked_at:new Date(saved.receivedAt).toISOString(),
+              error:"",rate_limited:false,token_expired:false};
+          }
+        }
         try {
           const response = await marketRead(baseUrl + "/api/v1/ivu10140", {
             method: "POST",
@@ -602,12 +615,14 @@ const service = {
             await readInOrder(remaining, retry);
         }
       }
+      if(cronQuotes)console.log(JSON.stringify({event:'kb_quote_cache',requested:stocks.length,cache_hits:cacheHits,received:results.filter(item=>item.price!==null).length}));
       if (results.some(item => item.token_expired || item.rate_limited)) cronQuotes?.clear();
       if (results.some(item => item.upstream_status === 401)) await revokeKbAccessToken(env,accessToken);
       else if (results.some(item => item.token_expired)) clearKbAccessToken(accessToken);
       return Response.json({
         success: true, requested: stocks.length, checked_at: new Date().toISOString(),
         received: results.filter(item => item.price !== null).length,
+        cache_hits: cacheHits,
         rate_limited: results.some(item => item.rate_limited),
         token_expired: results.some(item => item.token_expired), results,
       }, { headers: { ...corsHeaders, "Cache-Control": "no-store" } });
@@ -860,6 +875,7 @@ const service = {
       };
       let skippedMessage = "";
       const canSkip = () => scheduledScan || (!!marketEgress && !skippedMessage && Date.now() < scanDeadline);
+      let reusedScanReads=0;
       const fresh = (time?: number): time is number =>
         typeof time === "number" && Date.now() - time >= 0 && Date.now() - time < 180_000;
       let abortScan: { message: string; status: number } | undefined;
@@ -877,9 +893,11 @@ const service = {
         if (stock.prior?.quote && Number(String(kbQuotePrice(stock.prior.quote) ?? "").replaceAll(",", "")) > 0 && fresh(stock.prior.quoteReceivedAt)) {
           quote = stock.prior.quote;
           quoteReceivedAt = stock.prior.quoteReceivedAt;
+          reusedScanReads++;
         } else if (priorQuote && quoteAge >= 0 && quoteAge < 60_000) {
           quote = priorQuote.payload;
           quoteReceivedAt = priorQuote.receivedAt;
+          reusedScanReads++;
         } else try {
           const {response, data: parsed} = await readFlow(`${baseUrl}/api/v1/ivu10140`, {
             method: "POST", headers,
@@ -902,6 +920,8 @@ const service = {
             if (response.ok && ["", "0", "0000", "200"].includes(String(data?.dataHeader?.resultCode ?? ""))) {
               quote = data?.dataBody || {};
               quoteReceivedAt = Date.now();
+              const price=Number(String(kbQuotePrice(quote)??'').replace(/,/g,''));
+              if(Number.isFinite(price)&&price>0)cronQuotes?.set(stock.code,{payload:quote,receivedAt:quoteReceivedAt});
             } else quoteError = getKbErrorMessage(data);
           }
         } catch (error) {
@@ -918,6 +938,7 @@ const service = {
         if (stock.prior?.investor && fresh(stock.prior.investorReceivedAt)) {
           investor = stock.prior.investor;
           investorReceivedAt = stock.prior.investorReceivedAt;
+          reusedScanReads++;
         } else try {
           const today = new Date(Date.now() + 9 * 60 * 60 * 1000);
           const endDate = today.toISOString().slice(0, 10).replace(/-/g, "");
@@ -1033,11 +1054,13 @@ const service = {
         }
       }
       if (abortScan) {
+        cronQuotes?.clear();
         const { message, status } = abortScan;
         if (status === 401) await revokeKbAccessToken(env,accessToken);
         else if (status === 403) clearKbAccessToken(accessToken);
         return unavailable(message, status);
       }
+      if(scheduledScan)console.log(JSON.stringify({event:'kb_scan_cache',requested:stocks.length,reused_reads:reusedScanReads}));
       if (skippedMessage) return unavailable(skippedMessage);
       return json({ success: true, api: ["IVU10140", "IVU10430"], requested: stocks.length, results, checked_at: new Date().toISOString(), period: "최근 7일" });
     }
