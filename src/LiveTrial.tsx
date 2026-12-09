@@ -53,6 +53,52 @@ export function orderStatusLabel(order:LiveOrder):string{
  if(order.state==='REJECTED')return '주문 종료 · 체결 없음'
  return order.state
 }
+// Shared by the automatic and manual order ledgers. This only reads KB history
+// and reconciles a verified D1 record; it does not send a broker order.
+export function LiveOrderRecovery({order,token,locked,onRefresh}:{order:LiveOrder;token:string;locked:boolean;onRefresh:()=>void|Promise<void>}){
+ const [open,setOpen]=useState(false)
+ const [original,setOriginal]=useState(order.broker_order_id??'')
+ const [cancel,setCancel]=useState('')
+ const [confirmed,setConfirmed]=useState(false)
+ const [pending,setPending]=useState(false)
+ const [feedback,setFeedback]=useState('')
+ const missing=(order.state==='UNKNOWN'||order.state==='SENDING')&&!order.broker_order_id&&
+  order.filled_quantity===0&&order.trading_day<kstTradingDay()
+ const known=(order.state==='ACCEPTED'||order.state==='PARTIAL')&&!!order.broker_order_id&&!order.cancel_status
+ if(!missing&&!known&&!pending&&!feedback)return null
+ const ready=locked&&confirmed&&/^\d{1,15}$/.test(original.trim())&&
+  (!cancel.trim()||(/^\d{1,15}$/.test(cancel.trim())&&cancel.trim()!==original.trim()))&&(!known||!!cancel.trim())
+ const recover=async()=>{
+  if(!ready||pending)return
+  setPending(true);setFeedback('')
+  try{
+   const response=await fetch(API,{method:'POST',cache:'no-store',signal:AbortSignal.timeout(110_000),
+    headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},
+    body:JSON.stringify({action:'recoverOrder',orderId:order.id,brokerOrderNo:original.trim(),
+      cancelOrderNo:cancel.trim(),confirmation:'M-able 원주문 일치 확인'})})
+   const data=await response.json().catch(()=>null)
+   setFeedback(data?.message||'KB 대조 결과 확인 실패 · 기존 원장 유지')
+   if(response.ok&&data?.success===true)setOpen(false)
+  }catch{setFeedback('KB 대조 응답 미확인 · 새로고침 후 원장을 확인해 주세요.')}
+  finally{setPending(false);setConfirmed(false);void onRefresh()}
+ }
+ return <div style={{display:'grid',gap:8,marginTop:10}}>
+  {(missing||known)&&<button type="button" className="outline-button" disabled={!locked||pending}
+   onClick={()=>{setOpen(value=>!value);setFeedback('')}}>{missing?'KB 주문번호 복구 / 취소 확인':'KB 취소 완료 대조'}</button>}
+  {(missing||known)&&!locked&&<p className="notification-hint">실계좌 자동매매를 잠근 뒤 복구할 수 있습니다.</p>}
+  {open&&(missing||known)&&<div style={{display:'grid',gap:8}}>
+   <p className="notification-hint">{order.trading_day} · 동일 계좌의 M-able 원주문을 확인해 주세요. 실제 취소는 M-able에서 진행하고, 완료된 취소 주문번호를 입력하세요. 이 기능은 신규 주문이나 취소 요청을 전송하지 않습니다.</p>
+   <label>KB 원주문번호 <input className="live-trial-field" inputMode="numeric" maxLength={15}
+     disabled={pending||known} value={original} onChange={e=>{setOriginal(e.target.value);setConfirmed(false)}} /></label>
+   <label>KB 취소 주문번호 {missing?'(취소된 경우만)':''} <input className="live-trial-field" inputMode="numeric" maxLength={15}
+     disabled={pending} value={cancel} onChange={e=>{setCancel(e.target.value);setConfirmed(false)}} /></label>
+   <label><input type="checkbox" checked={confirmed} disabled={pending} onChange={e=>setConfirmed(e.target.checked)}/> M-able에서 동일 주문임을 확인했습니다.</label>
+   <button type="button" className="outline-button" disabled={!ready||pending} onClick={()=>void recover()}>
+    {pending?'KB 주문·취소 증빙 대조 중…':'KB 내역 검증 및 원장 복구'}</button>
+  </div>}
+  {feedback&&<p role="status" aria-live="polite">{feedback}</p>}
+ </div>
+}
 type Props={
   token:string;holdings:AccountHolding[];accountSummary:AccountValuation|null;
   deposit:Record<string,unknown>|null;depositMessage:string;accountMessage:string;
@@ -208,7 +254,8 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
               </div>:
               <button type="button" className="outline-button" disabled={busy||resolution?.stage==='checking'}
                 onClick={()=>setResolution({orderId:order.id,stage:'confirm'})}>
-                {resolution?.orderId===order.id&&resolution.stage==='checking'?'KB 주문내역 대조 중…':'KB 내역 대조 후 종결'}
+                <LiveOrderRecovery order={order} token={token} locked={!!status&&!statusError&&!armed} onRefresh={load}/>
+          {resolution?.orderId===order.id&&resolution.stage==='checking'?'KB 주문내역 대조 중…':'KB 내역 대조 후 종결'}
               </button>)}
           {resolution?.orderId===order.id&&resolution.stage==='checking'&&<p role="status">KB에서 {order.trading_day} 주문내역을 조회 중입니다.</p>}
           {resolution?.orderId===order.id&&(resolution.stage==='success'||resolution.stage==='error')&&
