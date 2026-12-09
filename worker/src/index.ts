@@ -517,6 +517,8 @@ const service = {
       const quoteTimeout = cronQuotes ? 8_000 : 20_000;
       const requestIds = stocks.map(() => crypto.randomUUID());
       let cacheHits = 0;
+      const quoteAttempts = stocks.map(()=>0);
+      const quoteStarted = Date.now();
       const readQuote = async (index: number, attempt = 1, timeoutMs = quoteTimeout) => {
         const stock = stocks[index];
         // Scope is this Cron invocation only. Never refresh the observation
@@ -531,6 +533,7 @@ const service = {
               error:"",rate_limited:false,token_expired:false};
           }
         }
+        quoteAttempts[index]++;
         try {
           const response = await marketRead(baseUrl + "/api/v1/ivu10140", {
             method: "POST",
@@ -618,7 +621,14 @@ const service = {
             await readInOrder(remaining, retry);
         }
       }
-      if(cronQuotes)console.log(JSON.stringify({event:'kb_quote_cache',requested:stocks.length,cache_hits:cacheHits,received:results.filter(item=>item.price!==null).length}));
+      if(cronQuotes){
+        console.log(JSON.stringify({event:'kb_quote_cache',requested:stocks.length,cache_hits:cacheHits,received:results.filter(item=>item.price!==null).length}));
+        const failures=results.flatMap((item,index)=>item.price!==null?[]:[{code:stocks[index].code,
+          request_id:requestIds[index],attempts:quoteAttempts[index],
+          status:item.upstream_status??null,transport:item.transport_error??null,
+          rate_limited:!!item.rate_limited,token_expired:!!item.token_expired}]);
+        if(failures.length)console.log(JSON.stringify({event:'kb_quote_incomplete',duration_ms:Date.now()-quoteStarted,failures}));
+      }
       if (results.some(item => item.token_expired || item.rate_limited)) cronQuotes?.clear();
       if (results.some(item => item.upstream_status === 401)) await revokeKbAccessToken(env,accessToken);
       else if (results.some(item => item.token_expired)) clearKbAccessToken(accessToken);

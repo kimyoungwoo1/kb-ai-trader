@@ -416,3 +416,26 @@ test('held positions are checked on the very next minute after a total quote tim
  assert.equal(calls,2)
  assert.equal(db.server.last_error,null)
 })
+
+test('partial watch records the missing stock and normalized reason without marking it complete',async ctx=>{
+ const date=new Date('2026-11-06T01:22:00Z')
+ ctx.mock.timers.enable({apis:['Date'],now:date})
+ const db=makeDb()
+ await serverPaperApi(db,'migrate','0::0:')
+ await serverPaperApi(db,'start')
+ const held={code:'100000',name:'Held',quantity:1,entry:5000,stop:4500,buyCost:0,openedAt:date.toISOString()}
+ const missing={...held,code:'100001',name:'Missing'}
+ const snapshot=JSON.parse(db.server.snapshot_json)
+ snapshot.account.positions=[held,missing];snapshot.ledger.positions=[held,missing]
+ db.server.snapshot_json=JSON.stringify(snapshot)
+ const outcome=await serverPaperTick(db,async(path,body)=>{
+  assert.equal(path,'/api/kb/quotes')
+  assert.equal(body.stocks.length,2)
+  return {success:true,results:[{...held,price:4900,checked_at:date.toISOString()},
+   {code:missing.code,price:null,transport_error:'timeout',error:'raw private details'}]}
+ },date)
+ assert.equal(outcome.partial,true)
+ assert.equal(outcome.result,'watched')
+ assert.match(outcome.message,/보유·감시 종목 1\/2건 · 미확인 100001 시간초과/)
+ assert.doesNotMatch(outcome.message,/raw private/)
+})

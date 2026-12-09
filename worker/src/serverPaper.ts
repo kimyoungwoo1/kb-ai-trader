@@ -24,6 +24,32 @@ const candidatePoolLimit = 50;
 const kbFailurePrefix = 'KB 조회 실패 · ';
 const kbQuoteFailurePrefix = kbFailurePrefix + '현재가 감시 · ';
 const kbScanFailurePrefix = kbFailurePrefix + '정밀검사 재시도 · ';
+// Only normalized error labels and public security codes reach the monitor.
+// Never place a raw brokerage response, URL or credentials in D1 diagnostics.
+function quoteFailureLabel(item:any,field='error'){
+ if(!item)return '미조회'
+ if(item.rate_limited||item.upstream_status===429)return '호출제한'
+ if(item.token_expired||[401,403].includes(item.upstream_status))return '인증'
+ const detail=String(item[field]||'')
+ const status=Number(item.upstream_status)
+ if(Number.isInteger(status)&&status>=400&&status<=599)return 'HTTP '+status
+ const explicit=/HTTP ([45][0-9]{2})/.exec(detail)
+ if(explicit)return 'HTTP '+explicit[1]
+ if(item.transport_error==='timeout'||/타임아웃|시간 초과|timeout/i.test(detail))return '시간초과'
+ if(/시간 한도/.test(detail))return '검사한도'
+ if(item.transport_error==='network'||/연결|network/i.test(detail))return '연결오류'
+ if(/JSON|형식/.test(detail))return '응답형식'
+ if(detail)return '응답오류'
+ return '값·시각 미확인'
+}
+function watchFailureDetail(symbols:ScanSymbol[],valid:any[],reply:any){
+ const confirmed=new Set(valid.map(item=>item.code))
+ const missing=symbols.filter(item=>!confirmed.has(item.code))
+ if(!missing.length)return ''
+ const rows=Array.isArray(reply?.results)?reply.results:[]
+ const labels=missing.map(item=>item.code+' '+quoteFailureLabel(rows.find((row:any)=>row.code===item.code)))
+ return ' · 미확인 '+labels.join(', ')
+}
 export class KbWatchUnavailable extends Error {}
 class KbQuoteUnavailable extends KbWatchUnavailable {}
 const ok = (data: unknown, status = 200) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -198,8 +224,8 @@ export async function serverPaperTick(db: Db | undefined, post: Post, date = new
               {read:()=>ledger,write:value=>{ledger=value}},held.length);
             watchedSnapshot={...snapshot,account:{...account,pending:snapshot.account.pending},ledger,savedAt:now.toISOString()};
             watchCount=quotes.length;
-            watchDetail='보유 감시 '+watchCount+'/'+held.length+'건';
-          } else watchDetail='보유 감시 시세 미확인';
+            watchDetail='보유 감시 '+watchCount+'/'+held.length+'건'+watchFailureDetail(held,quotes,reply);
+          } else watchDetail='보유 감시 시세 미확인'+watchFailureDetail(held,[],reply);
         } catch {
           watchDetail='보유 감시 조회 실패';
         }
@@ -341,7 +367,18 @@ export async function serverPaperTick(db: Db | undefined, post: Post, date = new
         const phaseError = partial ? reply.message || 'KB 시세·수급 일부 미확인' :
           disclosuresResult?.complete!==true || disclosuresResult?.success!==true ? '공시 검증 미완료' + (dartDetail ? ' (' + dartDetail + ')' : '') : '뉴스 검증 미완료';
         const coverage = partial ? ' · 정밀검사 '+symbols.filter(symbol=>isComplete(previous.get(symbol.code))).length+'/'+symbols.length+'종목 완료' : '';
-        message = '정밀검사 일부 실패 · '+phaseError+coverage+' · 신규 매수 보류';
+        const failures=partial?symbols.filter(symbol=>!isComplete(previous.get(symbol.code))).map(symbol=>{
+          const item=reply.results.find((row:any)=>row.code===symbol.code)||previous.get(symbol.code);
+          if(!item)return symbol.code+' 미조회';
+          const parts=[];
+          if(item.quoteError||!Number.isFinite(item.price)||item.price<=0||(item.quoteReceivedAt!==undefined&&!isFresh(item.quoteReceivedAt)))
+            parts.push('시세 '+quoteFailureLabel(item,'quoteError'));
+          if(item.investorError||(item.investorReceivedAt!==undefined&&!isFresh(item.investorReceivedAt)))
+            parts.push('수급 '+quoteFailureLabel(item,'investorError'));
+          return symbol.code+' '+(parts.join('/')||'미확인');
+        }):[];
+        if(failures.length)console.log(JSON.stringify({event:'kb_scan_incomplete',slot,failures}));
+        message = '정밀검사 일부 실패 · '+phaseError+coverage+' · 신규 매수 보류'+(failures.length?' · '+failures.join(', '):'');
       }else{
         const signals = applyCatalystGate(generateTradeSignals(quotes,200_000,now),catalyst,now).signals;
         snapshot.screening = { checkedAt, signals };
@@ -400,7 +437,7 @@ export async function serverPaperTick(db: Db | undefined, post: Post, date = new
         code:x.code,name:x.name,price:x.price,
       })),checkedAt,now,store,symbols.length);
       nextAccount.pending = [...nextAccount.pending,...paused];
-      message = '보유·감시 종목 '+validQuotes.length+'/'+symbols.length+'건';
+      message = '보유·감시 종목 '+validQuotes.length+'/'+symbols.length+'건'+watchFailureDetail(symbols,validQuotes,reply);
     }
     const oldFills = new Set(snapshot.account.fills.map(f=>f.id));
     const newFills=[...watchFills,...nextAccount.fills.filter(f=>!oldFills.has(f.id))];

@@ -360,8 +360,6 @@ export async function listKbRecentOrders(env:KbCredentials,days:1|3|5=3,now=new 
  return {orders,checkedDates,failedDates,failedReasons,failedBusinessCodes,partial}
 }
 
-// Share only simultaneous UI reads within this isolate. Arming and order
-// reconciliation still make their own brokerage checks.
 // UI-only completed results. Do not share a Promise owning another request's
 // network I/O across Cloudflare invocations; actual trade checks never use this.
 const completedOrderViews = new Map<string,{at:number;result:Awaited<ReturnType<typeof listKbRecentOrders>>}>()
@@ -373,13 +371,14 @@ export async function listKbRecentOrdersForView(env:KbCredentials,days:1|3|5,now
  const cached=completedOrderViews.get(key)
  if(cached){
   console.log(JSON.stringify({event:'kb_order_view_cache',hit:true,days}))
-  return cached.result
+  return {...cached.result,view_checked_at:new Date(cached.at).toISOString(),view_cache_age_ms:at-cached.at}
  }
  const result=await listKbRecentOrders(env,days,now)
+ const checkedAt=Date.now()
  if(!result.partial&&result.checkedDates.length===days){
   if(completedOrderViews.size>=8)completedOrderViews.delete(completedOrderViews.keys().next().value!)
-  completedOrderViews.set(key,{at:Date.now(),result})
+  completedOrderViews.set(key,{at:checkedAt,result})
  }
  console.log(JSON.stringify({event:'kb_order_view_cache',hit:false,days}))
- return result
+ return {...result,view_checked_at:new Date(checkedAt).toISOString(),view_cache_age_ms:0}
 }

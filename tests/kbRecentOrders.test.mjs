@@ -181,9 +181,10 @@ test('read-only SSQM2341 retries a transient timeout only once and reports succe
  }finally{globalThis.fetch=oldFetch}
 })
 
-test('concurrent matching UI queries share an in-flight read, with no cached result for later reads',async()=>{
+test('UI reads own their network calls, reuse only a completed ten-second display cache, and never cache safety queries',async ctx=>{
  const before=globalThis.fetch
  let calls=0
+ ctx.mock.timers.enable({apis:['Date'],now:saturday})
  globalThis.fetch=async(url)=>{
   if(String(url).endsWith('/oauth2/token'))return Response.json({dataBody:{access_token:'mock-token'}})
   assert.ok(String(url).endsWith('/api/v1/ssqm2341'))
@@ -197,11 +198,18 @@ test('concurrent matching UI queries share an in-flight read, with no cached res
    listKbRecentOrdersForView(viewEnv,1,saturday)
   ])
   assert.deepEqual(a.checkedDates,['20261106'])
-  assert.equal(a,b)
-  assert.equal(calls,1)
+  assert.deepEqual(a,b)
+  assert.equal(calls,2)
+  ctx.mock.timers.setTime(saturday.getTime()+1000)
+  const cached=await listKbRecentOrdersForView(viewEnv,1,saturday)
+  assert.equal(cached.view_cache_age_ms,1000)
+  assert.equal(cached.view_checked_at,a.view_checked_at)
+  assert.equal(calls,2)
   await listKbRecentOrders(viewEnv,1,saturday)
-  await listKbRecentOrdersForView(viewEnv,1,saturday)
   assert.equal(calls,3)
+  ctx.mock.timers.setTime(saturday.getTime()+11000)
+  await listKbRecentOrdersForView(viewEnv,1,saturday)
+  assert.equal(calls,4)
  }finally{globalThis.fetch=before}
 })
 
