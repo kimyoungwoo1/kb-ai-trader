@@ -2,7 +2,7 @@ import {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/m
 export {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/marketSession'
 import {readLiveBuyJournalSummary} from './liveOrderJournal'
 import {LIVE_BUY_LIMIT_WON,LIVE_BUY_CONFIRMATION,liveBuyRequiredCash} from '../../src/livePilotLimits'
-import { getLiveGate, disarmLiveTrading, armLiveTrading, submitManualLimitBuy, diagnoseAutoBuy, resolveMissingLiveOrder, type LiveEnv } from './liveExecution'
+import { getLiveGate, disarmLiveTrading, armLiveTrading, submitManualLimitBuy, diagnoseAutoBuy, resolveMissingLiveOrder, recoverMissingLiveOrder, type LiveEnv } from './liveExecution'
 import { evaluateBuyPreview, readKbBuyingPower } from './liveRiskPreflight'
 import { lookupKbOrder, listKbRecentOrders, listKbRecentOrdersForView } from './kbOrderContract'
 import {KbAuthError} from './kbToken'
@@ -65,6 +65,15 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
     }
     if(action==='autoDiagnostic'){
       return reply({success:true,...await diagnoseAutoBuy(db,env||{}),checkedAt:new Date().toISOString()})
+    }
+    if(action==='recoverOrder'){
+      if(body.confirmation!=='M-able 원주문 일치 확인'||!env?.KB_APP_KEY||!env.KB_APP_SECRET)
+        return reply({success:false,message:'동일 계좌의 원주문번호와 실제 주문 내역 확인이 필요합니다.'},400)
+      const result=await recoverMissingLiveOrder(db,env,
+        typeof body.orderId==='string'?body.orderId:'',
+        typeof body.brokerOrderNo==='string'?body.brokerOrderNo:'',
+        typeof body.cancelOrderNo==='string'?body.cancelOrderNo:'')
+      return reply({success:result.decision==='recovered',...result},result.decision==='recovered'?200:409)
     }
     if(action==='resolveMissingOrder'){
       if(body.confirmation!=='KB 주문내역 없음 확인'||!env?.KB_APP_KEY||!env.KB_APP_SECRET)
