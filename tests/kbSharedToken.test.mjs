@@ -90,3 +90,49 @@ test('HTTP 401 eviction removes only the rejected shared token',async()=>{
   assert.equal(issued,2)
  }finally{globalThis.fetch=previous}
 })
+
+test('08:50 warmup replaces yesterday token expiring during the session and reuses it across isolates',async ctx=>{
+ const store=db(),env={...config,KB_APP_KEY:'opening-renewal-key',PAPER_DB:store}
+ const oldFetch=globalThis.fetch
+ let grants=0
+ ctx.mock.timers.enable({apis:['Date'],now:new Date('2026-11-23T01:30:00Z')})
+ globalThis.fetch=async()=>Response.json({dataBody:{access_token:'opening-token-'+(++grants),expires_in:86400}})
+ try{
+  const previous=await load('opening-yesterday')
+  assert.equal(await previous.getKbAccessToken(env),'opening-token-1')
+  ctx.mock.timers.setTime(Date.parse('2026-11-23T23:50:00Z'))
+  const morning=await load('opening-morning')
+  const ready=await morning.prepareKbOpeningToken(env)
+  assert.equal(ready.ready,true)
+  assert.equal(grants,2)
+  assert.ok(ready.expiresAt>=Date.parse('2026-11-24T06:35:00Z'))
+  assert.ok(!JSON.stringify(store.row).includes('opening-token-2'))
+  ctx.mock.timers.setTime(Date.parse('2026-11-23T23:52:00Z'))
+  const later=await load('opening-later')
+  assert.equal((await later.prepareKbOpeningToken(env)).ready,true)
+  assert.equal(await later.getKbAccessToken(env),'opening-token-2')
+  assert.equal(grants,2)
+ }finally{globalThis.fetch=oldFetch}
+})
+
+test('a failed early renewal does not erase a still-valid existing token',async ctx=>{
+ const store=db(),env={...config,KB_APP_KEY:'opening-failure-key',PAPER_DB:store}
+ const oldFetch=globalThis.fetch
+ let grants=0
+ ctx.mock.timers.enable({apis:['Date'],now:new Date('2026-11-23T01:30:00Z')})
+ globalThis.fetch=async()=>{
+  grants++
+  return grants===1?Response.json({dataBody:{access_token:'old-still-valid',expires_in:86400}}):
+   new Response('temporary unavailable',{status:503})
+ }
+ try{
+  const a=await load('opening-failure')
+  await a.getKbAccessToken(env)
+  const before={...store.row}
+  ctx.mock.timers.setTime(Date.parse('2026-11-23T23:50:00Z'))
+  await assert.rejects(a.prepareKbOpeningToken(env),/HTTP 503/)
+  assert.deepEqual(store.row,before)
+  assert.equal(await a.getKbAccessToken(env),'old-still-valid')
+  assert.equal(grants,2)
+ }finally{globalThis.fetch=oldFetch}
+})
