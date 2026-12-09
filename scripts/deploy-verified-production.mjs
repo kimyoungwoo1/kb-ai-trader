@@ -380,7 +380,6 @@ async function main(){
       "CREATE TABLE IF NOT EXISTS live_trial_activity (event_id TEXT PRIMARY KEY, code TEXT NOT NULL, side TEXT NOT NULL, decision TEXT NOT NULL, checked_at TEXT NOT NULL)",
       "CREATE INDEX IF NOT EXISTS idx_live_trial_activity_checked ON live_trial_activity(checked_at DESC, event_id DESC)",
       "CREATE TABLE IF NOT EXISTS live_order_journal (id TEXT PRIMARY KEY,trading_day TEXT NOT NULL,code TEXT NOT NULL,side TEXT NOT NULL CHECK(side IN ('BUY','SELL')),quantity INTEGER NOT NULL CHECK(quantity>0),limit_price INTEGER NOT NULL CHECK(limit_price>0),reserved_won INTEGER NOT NULL CHECK(reserved_won>=0 AND reserved_won<=50000),state TEXT NOT NULL CHECK(state IN ('RESERVED','SENDING','UNKNOWN','ACCEPTED','PARTIAL','FILLED','REJECTED','CANCEL_REQUESTED','CANCELED')),broker_order_id TEXT UNIQUE,filled_quantity INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,updated_at TEXT NOT NULL)",
-      "CREATE UNIQUE INDEX IF NOT EXISTS idx_live_order_one_buy_per_day ON live_order_journal(trading_day) WHERE side='BUY'",
       "CREATE TABLE IF NOT EXISTS dart_scan_progress (slot TEXT PRIMARY KEY, window_range TEXT NOT NULL, scan_started_at INTEGER NOT NULL, payload TEXT)",
       "CREATE TABLE IF NOT EXISTS kb_account_display_snapshot (scope TEXT NOT NULL,item TEXT NOT NULL,checked_at TEXT NOT NULL,nonce TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(scope,item))",
       "CREATE TABLE IF NOT EXISTS kb_oauth_token_cache (id INTEGER PRIMARY KEY CHECK(id=1),key_fingerprint TEXT NOT NULL,nonce_b64 TEXT NOT NULL,token_b64 TEXT NOT NULL,expires_at INTEGER NOT NULL)",
@@ -392,6 +391,26 @@ async function main(){
       const results=Array.isArray(queryResult)?queryResult:[queryResult]
       ensure(results.every(x=>x?.success!==false),'D1 초기 테이블 SQL 실행 실패')
     }
+    // Add columns before replacing the original daily uniqueness index.
+    // Old code still counts ALL attempts and remains conservative on rollback.
+    const journalQuery=async sql=>{
+      const result=await api(root+'/d1/database/'+paperDbId+'/query',{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sql})})
+      const rows=Array.isArray(result)?result:[result]
+      ensure(rows.length===1&&rows[0]?.success===true,'D1 주문 원장 마이그레이션 검증 실패')
+      return rows[0].results||[]
+    }
+    const columns=await journalQuery("PRAGMA table_info('live_order_journal')")
+    ensure(columns.some(c=>c.name==='id')&&columns.some(c=>c.name==='state'),'D1 주문 원장 스키마 확인 실패')
+    if(!columns.some(c=>c.name==='write_diagnostic'))
+      await journalQuery('ALTER TABLE live_order_journal ADD COLUMN write_diagnostic TEXT')
+    if(!columns.some(c=>c.name==='retry_exempt'))
+      await journalQuery("ALTER TABLE live_order_journal ADD COLUMN retry_exempt INTEGER NOT NULL DEFAULT 0 CHECK(retry_exempt IN (0,1) AND (retry_exempt=0 OR (side='BUY' AND state='REJECTED' AND broker_order_id IS NULL AND filled_quantity=0)))")
+    await journalQuery("CREATE UNIQUE INDEX IF NOT EXISTS idx_live_order_one_blocking_buy_per_day ON live_order_journal(trading_day) WHERE side='BUY' AND retry_exempt=0")
+    const indexes=await journalQuery("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_live_order_one_blocking_buy_per_day'")
+    ensure(indexes.length===1&&indexes[0].sql.includes("WHERE side='BUY' AND retry_exempt=0")&&indexes[0].sql.includes('UNIQUE INDEX'),'D1 신규 매수 고유 제약 검증 실패')
+    await journalQuery('DROP INDEX IF EXISTS idx_live_order_one_buy_per_day')
+    console.log('✓ D1 기존 주문 보존 · 미전송 증빙 및 매수 고유 제약 검증 완료')
     console.log('✓ D1 가상매매 백업 데이터베이스 및 테이블 검증 완료')
   }else if(tlsProofOnly){
     console.log('✓ 격리 TLS 검증 모드: D1 SQL 조회·쓰기 및 마이그레이션 생략')

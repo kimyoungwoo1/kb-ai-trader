@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { orderStatusLabel, LiveOrderRecovery, type LiveOrder } from './LiveTrial'
+import { orderStatusLabel, LiveOrderRecovery, LiveOrderEvidence, type LiveOrder } from './LiveTrial'
 import { validateLiveBuyInput } from './liveBuyValidation'
 
 type Status = { enabled: boolean; armed?: boolean; hardEnabled: boolean; orders?: LiveOrder[] }
@@ -22,9 +22,9 @@ const results: Record<string, string> = {
   journal_unavailable: '주문 원장을 확인하지 못했습니다.',
   risk_blocked: '당일 주문 한도 또는 주문가능금액 조건을 충족하지 못했습니다.',
   duplicate_or_blocked: '당일 주문 기록, 미확정 주문 또는 자동매매 잠금 상태를 확인하세요.',
-  order_auth_not_sent: 'KB 인증 실패 · 실제 주문 미전송 (당일 시험 주문 제한 유지)',
+  order_auth_not_sent: 'KB 인증 실패 · 실제 주문 미전송 확인 · 수동 재시험 조건을 다시 점검하세요.',
   unknown_order_result: '접수 여부 미확정 · 같은 주문을 다시 보내기 전에 주문 기록과 M-able을 확인하세요.',
-  rejected: 'KB가 주문을 거부했습니다.',
+  rejected: 'KB가 주문을 거부했습니다. 원장의 KB 주문내역 대조에서 재시험 가능 여부를 확인하세요.',
 }
 
 export default function ManualLimitOrder({ token }: { token: string }) {
@@ -150,7 +150,7 @@ export default function ManualLimitOrder({ token }: { token: string }) {
     setMessage('')
     setPreview(null)
     try {
-      const data = await request({ action: 'preflight', ...fields }, 35_000)
+      const data = await request({ action: 'preflight', manual: true, ...fields }, 35_000)
       if (!data.success) throw Error(data.message || '주문 점검 실패')
       setPreview(data.preview)
     } catch (error) {
@@ -195,7 +195,7 @@ export default function ManualLimitOrder({ token }: { token: string }) {
   const orders = status?.orders?.filter(order => order.id.startsWith('manual-buy-')) ?? []
   return <section className="notification-page">
     <div className="page-heading"><div><div className="eyebrow">MANUAL LIMIT ORDER</div><h1>지정가 주문</h1>
-      <p>정규장 국내주식 지정가 매수 · 수수료 여유금 포함 5만 원 · 자동매매와 당일 매수 1회 한도 공유</p>
+      <p>정규장 국내주식 지정가 매수 · 수수료 여유금 포함 5만 원 · 자동매매와 당일 매수 1회 한도 공유 · 미전송/검증된 거부만 수동 최대 3회 시도</p>
     </div><button className="outline-button" onClick={() => void refresh()}>새로고침</button></div>
     <div className="panel" style={{ padding: 20, display: 'grid', gap: 12 }}>
       <p className="notification-hint">{statusError || !status ? '서버 주문 상태 확인 필요' :
@@ -244,6 +244,7 @@ export default function ManualLimitOrder({ token }: { token: string }) {
         <article key={order.id} className="notification-item">
           <strong>{order.code} · {orderStatusLabel(order)}</strong>
           <p>{order.quantity}주 × {order.limit_price.toLocaleString('ko-KR')}원 · 체결 {order.filled_quantity}주 · KB 주문번호 {order.broker_order_id ?? '미확인'}</p>
+          <LiveOrderEvidence order={order}/>
           <LiveOrderRecovery order={order} token={token} locked={!!status&&!statusError&&!autoArmed} onRefresh={refresh}/>
         </article>)}</div> : <p>{statusError || !status ? '주문 기록 확인 필요' : '수동 주문 기록 없음'}</p>}
     </div>

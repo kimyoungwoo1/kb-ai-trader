@@ -71,9 +71,15 @@ export const LIVE_ORDER_API_CONTRACT={
  verified:false,
 } as const
 
-export async function readLiveBuyJournalSummary(db:any,day:string){
+// Automatic orders still count all attempts. Manual tests can only reuse a
+// proven empty slot, up to three total attempts. The unique index is independent.
+export const MAX_MANUAL_BUY_ATTEMPTS=3
+export async function readLiveBuyJournalSummary(db:any,day:string,manual=false){
+ const daily=manual
+  ? "SELECT CASE WHEN COUNT(*)>="+MAX_MANUAL_BUY_ATTEMPTS+" THEN COUNT(*) ELSE COALESCE(SUM(CASE WHEN retry_exempt=0 THEN 1 ELSE 0 END),0) END AS n FROM live_order_journal WHERE trading_day=? AND side='BUY'"
+  : "SELECT COUNT(*) AS n FROM live_order_journal WHERE trading_day=? AND side='BUY'"
  const [buy,active,held,principal]=await Promise.all([
-  db.prepare("SELECT COUNT(*) AS n FROM live_order_journal WHERE trading_day=? AND side='BUY'").bind(day).first(),
+  db.prepare(daily).bind(day).first(),
   db.prepare("SELECT COUNT(*) AS n FROM live_order_journal WHERE state IN ('RESERVED','SENDING','UNKNOWN','ACCEPTED','PARTIAL','CANCEL_REQUESTED')").first(),
   db.prepare("SELECT COUNT(DISTINCT code) AS n FROM live_order_journal WHERE side='BUY' AND (state NOT IN ('REJECTED','CANCELED') OR (state='CANCELED' AND filled_quantity>0))").first(),
   db.prepare("SELECT COALESCE(SUM(reserved_won),0) AS n FROM live_order_journal WHERE side='BUY' AND (state NOT IN ('REJECTED','CANCELED') OR (state='CANCELED' AND filled_quantity>0))").first()

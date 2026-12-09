@@ -10,7 +10,7 @@ import {readKbBuyingPower,evaluateBuyPreview} from './liveRiskPreflight'
 import {lookupKbOrder,lookupKbCancelEvidence,listKbRecentOrders,classifyKbOrderHistoryError,confirmKbCancelLines} from './kbOrderContract'
 import {submitKbLimitOnce,submitKbCancelOnce,type BrokerWriteDiagnostic,type BrokerWriteObserver} from './kbOrderSubmit'
 import {getKbAccessToken,kbBaseUrl,type KbCredentials} from './kbToken'
-import {readLiveBuyJournalSummary,transitionOrder,type OrderRecord} from './liveOrderJournal'
+import {readLiveBuyJournalSummary,transitionOrder,MAX_MANUAL_BUY_ATTEMPTS,type OrderRecord} from './liveOrderJournal'
 
 type Db=any
 export type LiveEnv=KbCredentials&KbAccountEgress&{LIVE_TRADING_HARD_ENABLE?:string}
@@ -221,7 +221,7 @@ async function inspectLiveBuy(db:Db,env:LiveEnv,fill:Pick<LiveFill,'code'|'price
  const balances=buyingPower.value,held=holdings.value
  if(held>0)return 'already_held_in_real_account'
  let summary
- try{summary=await readLiveBuyJournalSummary(db,tradingDay(now))}catch{return 'journal_unavailable'}
+ try{summary=await readLiveBuyJournalSummary(db,tradingDay(now),manual)}catch{return 'journal_unavailable'}
  const preview=evaluateBuyPreview(fill.code,fill.price,quantity,balances,{
   now,dailyBuys:summary.dailyBuys,activeTrialOrders:summary.active,otherTrialSymbols:summary.symbols
  })
@@ -274,12 +274,14 @@ async function submitLiveBuy(db:Db,env:LiveEnv,fill:LiveFill,now:Date,mode:'pers
  const id=manual?'manual-buy-'+fill.id:identity('BUY',fill.id)
  const gate=manual?manualGateSql:automaticGateSql
  const cancelGuard=manual?" AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE status IN ('CLAIMED','UNKNOWN','REJECTED'))":''
- // Single D1 INSERT ... SELECT, protected by unique daily BUY index.
+ // Single D1 INSERT ... SELECT, protected by the unique blocking BUY index.
+ const dailyGuard=manual?" AND retry_exempt=0":''
+ const attemptGuard=manual?" AND (SELECT COUNT(*) FROM live_order_journal WHERE trading_day=? AND side='BUY')<"+MAX_MANUAL_BUY_ATTEMPTS:''
  const sql="INSERT OR IGNORE INTO live_order_journal (id,trading_day,code,side,quantity,limit_price,reserved_won,state,broker_order_id,filled_quantity,created_at,updated_at) "+
    "SELECT ?,?,?, 'BUY',?,?,?,'RESERVED',NULL,0,?,? WHERE "+gate+" "+
-   "AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE trading_day=? AND side='BUY') "+
-   "AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE state NOT IN ('REJECTED','CANCELED'))"+cancelGuard
- const saved=await db.prepare(sql).bind(id,day,fill.code,quantity,fill.price,requiredCash,stamp,stamp,...(manual?[]:[persistentApproval]),day).run()
+   "AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE trading_day=? AND side='BUY'"+dailyGuard+") "+
+   "AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE state NOT IN ('REJECTED','CANCELED'))"+cancelGuard+attemptGuard
+ const saved=await db.prepare(sql).bind(id,day,fill.code,quantity,fill.price,requiredCash,stamp,stamp,...(manual?[]:[persistentApproval]),day,...(manual?[day]:[])).run()
  if(!changed(saved))return 'duplicate_or_blocked'
  return claimAndSubmit(db,env,id,fill.code,'BUY',quantity,fill.price,now,manual,observe)
 }
@@ -314,9 +316,13 @@ async function claimAndSubmit(db:Db,env:LiveEnv,id:string,code:string,side:'BUY'
  const allowed=manual?await manualGateOpen(db,env,checkAt):(await getLiveGate(db,env,checkAt)).enabled
  if(!allowed||tradingDay(checkAt)!==tradingDay(now)){
   // Only this invocation owns the claim, and no broker call has occurred.
-  await db.prepare("UPDATE live_order_journal SET state='REJECTED',updated_at=? WHERE id=? AND state='SENDING' AND broker_order_id IS NULL")
-   .bind(checkAt.toISOString(),id).run()
-  return 'disarmed_after_claim'
+  const diagnostic:BrokerWriteDiagnostic={request_id:crypto.randomUUID(),tr:side==='BUY'?'SSAM1802':'SSAM1801',
+   side,stage:'pre_send',outcome:'gate_closed',duration_ms:0,post_started:false,journal_saved:true}
+  const closed=await db.prepare("UPDATE live_order_journal SET state='REJECTED',updated_at=?,write_diagnostic=?,retry_exempt=? WHERE id=? AND state='SENDING' AND broker_order_id IS NULL AND filled_quantity=0")
+   .bind(checkAt.toISOString(),JSON.stringify(diagnostic),side==='BUY'?1:0,id).run()
+  const saved=changed(closed)
+  try{observe?.({...diagnostic,journal_saved:saved})}catch{}
+  return saved?'disarmed_after_claim':'unknown_order_result'
  }
  let diagnostic:BrokerWriteDiagnostic|undefined
  let result
@@ -331,8 +337,11 @@ async function claimAndSubmit(db:Db,env:LiveEnv,id:string,code:string,side:'BUY'
  const state=result.state==='ACCEPTED'?'ACCEPTED':result.state==='REJECTED'?'REJECTED':'UNKNOWN'
  let saved=false
  try{
-  const stored=await db.prepare("UPDATE live_order_journal SET state=?,broker_order_id=?,updated_at=? WHERE id=? AND state='SENDING'")
-   .bind(state,result.state==='ACCEPTED'?result.brokerOrderNo:null,new Date().toISOString(),id).run()
+  // A missing diagnostic or ambiguous POST can never grant a retry.
+  const proof=diagnostic as BrokerWriteDiagnostic|undefined
+  const unsent=side==='BUY'&&result.state==='REJECTED'&&!!result.notSent&&proof?.post_started===false
+  const stored=await db.prepare("UPDATE live_order_journal SET state=?,broker_order_id=?,updated_at=?,write_diagnostic=?,retry_exempt=? WHERE id=? AND state='SENDING' AND filled_quantity=0")
+   .bind(state,result.state==='ACCEPTED'?result.brokerOrderNo:null,new Date().toISOString(),proof?JSON.stringify({...proof,journal_saved:true}):null,unsent?1:0,id).run()
   saved=changed(stored)
  }catch{/* Never retry an order after failure to persist its result. */}
  if(diagnostic){
@@ -427,8 +436,16 @@ export async function resolveMissingLiveOrder(db:Db,env:LiveEnv,id:string,now=ne
  if(!raw)return {decision:'ineligible'} as const
  const row=rowFromDb(raw)
  const date=new Date(row.tradingDay+'T03:00:00.000Z')
+ // No historic UNKNOWN or generic REJECTED row receives a retry exemption.
+ let proof:BrokerWriteDiagnostic|undefined
+ try{proof=JSON.parse(raw.write_diagnostic||'null')??undefined}catch{}
+ const rejected=row.state==='REJECTED'&&raw.retry_exempt===0&&proof?.side==='BUY'&&
+  proof.stage==='response'&&proof.outcome==='broker_rejected'&&proof.post_started===true&&
+  proof.journal_saved===true&&proof.order_number_absent===true&&proof.process_flag==='E'&&
+  /^\d{3}$/.test(proof.result_code||'')&&proof.result_code!=='200'&&/^\d{4}$/.test(proof.process_code||'')&&
+  Number.isInteger(proof.http_status)&&((proof.http_status!>=200&&proof.http_status!<300)||(proof.http_status!>=400&&proof.http_status!<500))
  // Live buys can reserve a fee buffer above the order's notional.
- if(row.state!=='UNKNOWN'||row.brokerOrderId!==null||row.filledQuantity!==0||
+ if((row.state!=='UNKNOWN'&&!rejected)||row.brokerOrderId!==null||row.filledQuantity!==0||
     row.side!=='BUY'||row.quantity!==1||!/^\d{6}$/.test(row.code)||
     !Number.isSafeInteger(row.limitPrice)||row.limitPrice<1||
     !Number.isSafeInteger(row.reservedWon)||row.reservedWon<row.limitPrice||row.reservedWon>MAX_PILOT_WON||
@@ -436,7 +453,7 @@ export async function resolveMissingLiveOrder(db:Db,env:LiveEnv,id:string,now=ne
     tradingDay(date)!==row.tradingDay||row.tradingDay>tradingDay(now))return {decision:'ineligible'} as const
  const sameDay=row.tradingDay===tradingDay(now)
  const age=now.getTime()-Date.parse(row.updatedAt)
- if(sameDay&&(!Number.isFinite(age)||age<300_000))return {decision:'too_recent'} as const
+ if((sameDay||rejected)&&(!Number.isFinite(age)||age<300_000))return {decision:'too_recent'} as const
  const gate=await db.prepare('SELECT enabled,trading_day FROM live_execution_gate WHERE id=1').first()
  if(gate?.enabled!==0)return {decision:'locked'} as const
  const day=dateToKb(row.tradingDay)
@@ -452,6 +469,15 @@ export async function resolveMissingLiveOrder(db:Db,env:LiveEnv,id:string,now=ne
  }catch(error){
   return {decision:'history_unavailable',day:row.tradingDay,
    reason:classifyKbOrderHistoryError(error),businessCode:undefined} as const
+ }
+ if(rejected){
+  // Rejection + full history + explicit operator confirmation. Preserve audit.
+  const update=await db.prepare(
+   "UPDATE live_order_journal SET retry_exempt=1,updated_at=? WHERE id=? AND state='REJECTED' AND retry_exempt=0 "+
+   "AND side='BUY' AND broker_order_id IS NULL AND filled_quantity=0 AND updated_at=? AND write_diagnostic=? "+
+   "AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE order_id=?) AND "+manualGateSql
+  ).bind(now.toISOString(),id,row.updatedAt,raw.write_diagnostic,id).run()
+  return {decision:changed(update)?'retry_verified':'ineligible'} as const
  }
  // A same-day absence is evidence of no visible order, not a definitive
  // rejection during the session. Keep UNKNOWN until 15:40 KST, then require

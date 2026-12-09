@@ -45,7 +45,7 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
       const settings=await db.prepare('SELECT enabled,updated_at FROM live_trial_settings WHERE id=1').first()
       const rows=await db.prepare('SELECT id,trading_day,event_id,code,name,side,quantity,limit_price,notional,reason,status,created_at FROM live_trial_candidates ORDER BY id DESC LIMIT 30').all()
       const gate=await getLiveGate(db,env||{})
-      const journal=await db.prepare("SELECT j.id,j.trading_day,j.code,j.side,j.quantity,j.limit_price,j.reserved_won,j.state,j.broker_order_id,j.filled_quantity,j.created_at,j.updated_at,c.status AS cancel_status,c.cancel_order_no FROM live_order_journal j LEFT JOIN live_cancel_journal c ON c.order_id=j.id ORDER BY j.created_at DESC LIMIT 20").all()
+      const journal=await db.prepare("SELECT j.id,j.trading_day,j.code,j.side,j.quantity,j.limit_price,j.reserved_won,j.state,j.broker_order_id,j.filled_quantity,j.created_at,j.updated_at,j.retry_exempt,j.write_diagnostic,c.status AS cancel_status,c.cancel_order_no FROM live_order_journal j LEFT JOIN live_cancel_journal c ON c.order_id=j.id ORDER BY j.created_at DESC LIMIT 20").all()
       const progress=await readLiveProgress(db)
       return reply({success:true,enabled:gate.enabled,armed:gate.armed,persistent:gate.persistent,hardEnabled:gate.hardEnabled,brokerOrdersVerified:false,
         mode:gate.armed?'ARMED_PILOT':'LOCKED_PILOT',limits,updatedAt:settings?.updated_at||null,
@@ -88,6 +88,7 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
         return reply({success:false,message:result.day+' KB 주문내역 조회 미완료 ('+result.reason+')'+business},409)
       }
       const messages={
+        retry_verified:'명시적 KB 거부 및 전체 내역 대조 완료 · 수동 재시험 가능 (당일 최대 3회 시도, 접수 1회, 자동매매 제한 유지).',
         resolved:'해당 주문일 KB 전체 조회에서 일치 종목의 주문이 없어 미확정 기록을 종결했습니다. 당일 매수 1회 제한은 유지됩니다.',
         no_record_today:'KB 전체 주문내역에도 해당 종목 없음 · 15:40 KST 이후 다시 대조하여 종결할 수 있습니다. 현재 미확정 상태 및 당일 매수 제한 유지.',
         too_recent:'주문 갱신 후 5분이 지나면 내역 대조를 할 수 있습니다.',
@@ -95,7 +96,7 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
         broker_record_found:'해당 날짜에 같은 종목의 KB 주문이 있습니다. 주문번호와 상태를 대조해 주세요.',
         ineligible:'종결할 수 없는 주문이거나 처리 중 상태가 변경됐습니다.',
       }
-      return reply({success:decision==='resolved'||decision==='no_record_today',decision,message:messages[decision]},decision==='resolved'||decision==='no_record_today'?200:409)
+      return reply({success:decision==='resolved'||decision==='no_record_today'||decision==='retry_verified',decision,message:messages[decision]},decision==='resolved'||decision==='no_record_today'||decision==='retry_verified'?200:409)
     }
     if(action==='readiness'){
       // Read-only D1/KB checks; never runs a broker order or changes the gate.
@@ -114,7 +115,7 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
       // Read authoritative order journal first. Never infer safety from a
       // browser-local balance or uncommitted simulated position.
       let journal
-      try{journal=await readLiveBuyJournalSummary(db,day)}
+      try{journal=await readLiveBuyJournalSummary(db,day,body.manual===true)}
       catch{return reply({success:false,locked:true,message:'D1 실주문 원장 검증 실패 · 안전 차단'},503)}
       // Read-only request against KB's per-symbol buying power endpoint.
       // A provider error is a rejection of this preflight, NEVER a trade trigger.

@@ -6,7 +6,7 @@ import LiveOrderLookup from './LiveOrderLookup'
 import LiveAccountHoldings from './LiveAccountHoldings'
 import LiveReadiness from './LiveReadiness'
 import type {AccountHolding,AccountValuation} from './liveAccountView'
-export type LiveOrder={id:string;code:string;side:'BUY'|'SELL';trading_day:string;quantity:number;limit_price:number;reserved_won:number;filled_quantity:number;state:string;broker_order_id:string|null;cancel_status?:string|null;cancel_order_no?:string|null;updated_at:string}
+export type LiveOrder={id:string;code:string;side:'BUY'|'SELL';trading_day:string;quantity:number;limit_price:number;reserved_won:number;filled_quantity:number;state:string;broker_order_id:string|null;cancel_status?:string|null;cancel_order_no?:string|null;updated_at:string;retry_exempt?:number;write_diagnostic?:string|null}
 type LiveProgress={
  paperMode:string|null;tick:{result:string;message:string;finished_at:string;scanned:number;filled:number}|null;
  decisions:{event_id:string;code:string;side:string;decision:string;checked_at:string}[]
@@ -16,7 +16,7 @@ type AutoDiagnostic={decision:string;checkedAt:string;sample?:{name:string;code:
 const API='/api/live/trial'
 const decisionLabels:Record<string,string>={
  accepted_not_filled:'KB 주문 접수 · 체결 확인 대기', rejected:'KB 주문 거부',
- order_auth_not_sent:'KB 인증 실패 · 실제 주문 미전송 (당일 시험 주문 제한 유지)',
+ order_auth_not_sent:'KB 인증 실패 · 실제 주문 미전송 (자동매매 재시도 없음)',
  unknown_order_result:'주문 접수 여부 미확정 · 원장 확인 필요',
  budget_exceeded:'1주와 현금 여유분이 5만원 한도를 초과해 매수 보류',
  history_unavailable:'KB 주문·체결 조회 미확인 · 신규 매수 보류',
@@ -48,8 +48,31 @@ export function orderStatusLabel(order:LiveOrder):string{
  if(order.state==='PARTIAL')return '부분체결 · 잔여 주문 진행'
  if(order.state==='ACCEPTED')return '주문 접수 · 체결 확인 중'
  if(order.state==='SENDING'||order.state==='UNKNOWN')return '주문 응답 불명 · 중복 주문 차단'
- if(order.state==='REJECTED')return '주문 종료 · 체결 없음'
+ if(order.state==='REJECTED')return order.retry_exempt===1?'주문 종료 · 수동 재시험 예외 확인':'주문 종료 · 체결 없음'
  return order.state
+}
+type StoredOrderProof={outcome?:string;stage?:string;post_started?:boolean;order_number_absent?:boolean;process_flag?:string;result_code?:string;process_code?:string;http_status?:number;duration_ms?:number;request_id?:string;journal_saved?:boolean}
+function storedOrderProof(order:LiveOrder):StoredOrderProof|null{
+ try{const d=JSON.parse(order.write_diagnostic||'null');return d&&typeof d==='object'?d:null}catch{return null}
+}
+function canReviewRejection(order:LiveOrder){
+ const d=storedOrderProof(order)
+ return order.state==='REJECTED'&&order.side==='BUY'&&order.retry_exempt===0&&!order.broker_order_id&&order.filled_quantity===0&&
+  d?.outcome==='broker_rejected'&&d.stage==='response'&&d.post_started===true&&d.order_number_absent===true&&d.process_flag==='E'&&d.journal_saved===true
+}
+export function LiveOrderEvidence({order}:{order:LiveOrder}){
+ const d=storedOrderProof(order)
+ if(!d)return null
+ const labels:Record<string,string>={token_unavailable:'인증 실패',gate_closed:'전송 전 잠금',timeout:'응답 시간 초과',transport_error:'통신 오류',non_json:'응답 형식 오류',unverified_ack:'접수 응답 미확인',broker_rejected:'KB 거부',accepted:'KB 접수'}
+ return <p className="notification-hint">{[
+  labels[d.outcome||'']||'전송 진단',
+  d.post_started===false?'실제 주문 POST 미전송':d.post_started===true?'주문 POST 시도':'',
+  typeof d.http_status==='number'?'HTTP '+d.http_status:'',
+  [d.result_code,d.process_code,d.process_flag].filter(Boolean).join('/'),
+  typeof d.duration_ms==='number'?d.duration_ms+'ms':'',
+  d.request_id?'진단 ID '+d.request_id:'',
+  order.retry_exempt===1?'수동 재시험 예외 확인 · 접수 및 시도 한도 재검사 필요':'',
+ ].filter(Boolean).join(' · ')}</p>
 }
 // Shared by the automatic and manual order ledgers. This only reads KB history
 // and reconciles a verified D1 record; it does not send a broker order.
@@ -65,9 +88,10 @@ export function LiveOrderRecovery({order,token,locked,onRefresh}:{order:LiveOrde
  const today=kstTradingDay()
  const missing=(order.state==='UNKNOWN'||(order.state==='SENDING'&&order.trading_day<today))&&!order.broker_order_id&&
   order.filled_quantity===0&&order.trading_day<=today
- const absence=missing&&order.state==='UNKNOWN'&&order.side==='BUY'
+ const rejected=canReviewRejection(order)
+ const absence=(missing&&order.state==='UNKNOWN'&&order.side==='BUY')||rejected
  const known=(order.state==='ACCEPTED'||order.state==='PARTIAL')&&!!order.broker_order_id&&!order.cancel_status
- if(!missing&&!known&&!pending&&!feedback)return null
+ if(!missing&&!known&&!absence&&!pending&&!feedback)return null
  const ready=locked&&confirmed&&/^\d{1,15}$/.test(original.trim())&&
   (!cancel.trim()||(/^\d{1,15}$/.test(cancel.trim())&&cancel.trim()!==original.trim()))&&(!known||!!cancel.trim())
  const compareAbsence=async()=>{
@@ -101,7 +125,7 @@ export function LiveOrderRecovery({order,token,locked,onRefresh}:{order:LiveOrde
   {absence&&<button type="button" className="outline-button" disabled={!locked||pending}
    onClick={()=>{setAbsenceOpen(value=>!value);setOpen(false);setFeedback('');setAbsenceConfirmed(false)}}>KB 주문내역 대조</button>}
   {absenceOpen&&absence&&<div style={{display:'grid',gap:8}}>
-   <p className="notification-hint">{order.trading_day} · {order.code} · 동일 계좌의 M-able 전체 주문내역(미체결·거부·체결 포함)을 먼저 확인하세요. KB 전체 조회가 완료된 경우에만 종결할 수 있습니다. 당일 내역 없음은 15:40 KST 이후 다시 조회해 종결하며 당일 매수 1회 제한은 유지합니다.</p>
+   <p className="notification-hint">{order.trading_day} · {order.code} · 동일 계좌의 M-able 전체 주문내역(미체결·거부·체결 포함)을 먼저 확인하세요. KB 전체 조회가 완료된 경우에만 종결할 수 있습니다. {rejected?'명시적 KB 거부 증빙과 전체 주문내역을 대조한 뒤 수동 재시험 예외를 부여합니다. 최소 5분 후 가능하며 당일 접수 1회, 최대 3회 시도 제한은 유지합니다.':'당일 미확정 내역 없음은 15:40 KST 이후 다시 조회해 종결하며 당일 매수 1회 제한은 유지합니다.'}</p>
    <label><input type="checkbox" checked={absenceConfirmed} disabled={pending} onChange={e=>setAbsenceConfirmed(e.target.checked)}/> M-able 전체 주문내역에 해당 종목 주문이 없습니다.</label>
    <button type="button" className="outline-button" disabled={!locked||!absenceConfirmed||pending} onClick={()=>void compareAbsence()}>
     {pending?'KB 전체 주문내역 대조 중…':'내역 없음 확인 · KB 대조 시작'}</button>
@@ -248,6 +272,7 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
           <p className="notification-hint">{order.quantity}주 × {order.limit_price.toLocaleString('ko-KR')}원 · 체결 {order.filled_quantity}주 · KB 원주문번호 {order.broker_order_id||'확인 불가'} · 갱신 {new Date(order.updated_at).toLocaleString('ko-KR')}</p>
           {order.cancel_order_no&&<p className="notification-hint">KB 취소 주문번호 {order.cancel_order_no} · {order.state==='CANCELED'?'증권사 취소 완료 증빙 확인':'취소 요청 접수 확인 · 최종 완료 미확정'}</p>}
           {(order.state==='UNKNOWN'||order.state==='SENDING'||order.cancel_status==='UNKNOWN')&&<p className="live-trial-inline-error">증권사 처리 여부를 확인하기 전까지 동일 주문을 자동으로 다시 보내지 않아.</p>}
+          <LiveOrderEvidence order={order}/>
           <LiveOrderRecovery order={order} token={token} locked={!!status&&!statusError&&!armed} onRefresh={load}/>
         </article>)}</div>:<p className="notification-hint">자동매매 주문 기록 없음</p>}
     </div>

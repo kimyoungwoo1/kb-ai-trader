@@ -106,9 +106,11 @@ CREATE TABLE IF NOT EXISTS live_order_journal (
  broker_order_id TEXT UNIQUE,
  filled_quantity INTEGER NOT NULL DEFAULT 0,
  created_at TEXT NOT NULL,
- updated_at TEXT NOT NULL
+ updated_at TEXT NOT NULL,
+ write_diagnostic TEXT,
+ retry_exempt INTEGER NOT NULL DEFAULT 0 CHECK(retry_exempt IN (0,1) AND (retry_exempt=0 OR (side='BUY' AND state='REJECTED' AND broker_order_id IS NULL AND filled_quantity=0)))
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_live_order_one_buy_per_day ON live_order_journal(trading_day) WHERE side='BUY';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_live_order_one_blocking_buy_per_day ON live_order_journal(trading_day) WHERE side='BUY' AND retry_exempt=0;
 
 -- Independent hard-off switch for future real-money pilot; existing
 -- live_trial_settings remains hard-locked to preserve previous behavior.

@@ -25,7 +25,7 @@ test('past unknown buy with a fee-buffer reservation closes only after a complet
  const sql=new DatabaseSync(':memory:')
  sql.exec(readFileSync('worker/schema-paper.sql','utf8'))
  sql.exec("INSERT INTO live_execution_gate(id,enabled,trading_day,updated_at) VALUES(1,0,NULL,'2026-11-30T00:00:00Z') ON CONFLICT(id) DO UPDATE SET enabled=0,trading_day=NULL")
- const insert=sql.prepare("INSERT INTO live_order_journal VALUES(?,?,?,?,?,?,?,'UNKNOWN',NULL,0,?,?)")
+ const insert=sql.prepare("INSERT INTO live_order_journal(id,trading_day,code,side,quantity,limit_price,reserved_won,state,broker_order_id,filled_quantity,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'UNKNOWN',NULL,0,?,?)")
  insert.run('target','2026-11-18','028670','BUY',1,5130,5182,'2026-11-18T05:18:44Z','2026-11-18T05:18:44Z')
  insert.run('other','2026-11-17','023530','BUY',1,5130,5130,'2026-11-17T05:18:44Z','2026-11-17T05:18:44Z')
  const db={prepare(query){
@@ -127,16 +127,16 @@ class Db {
           return {meta:{changes:1}}
         }
         if(sql.includes("SET state='REJECTED'")){
-          const row=self.rows.find(x=>x.id===this.params[1]&&x.state==='SENDING'&&x.broker_order_id===null)
+          const row=self.rows.find(x=>x.id===this.params[3]&&x.state==='SENDING'&&x.broker_order_id===null)
           if(!row)return {meta:{changes:0}}
-          row.state='REJECTED'
+          row.state='REJECTED';row.retry_exempt=this.params[2];row.write_diagnostic=this.params[1]
           return {meta:{changes:1}}
         }
         if(sql.includes('SET state=?,broker_order_id=?')){
-          const [state,no,,id]=this.params
+          const [state,no,,proof,exempt,id]=this.params
           const row=self.rows.find(x=>x.id===id&&x.state==='SENDING')
           if(!row)return {meta:{changes:0}}
-          row.state=state;row.broker_order_id=no;return {meta:{changes:1}}
+          row.state=state;row.broker_order_id=no;row.write_diagnostic=proof;row.retry_exempt=exempt;return {meta:{changes:1}}
         }
         if(sql.includes('SET state=?,filled_quantity=?')){
           const [state,filled,,id,oldState,oldFilled,brokerNo]=this.params
@@ -361,7 +361,7 @@ test('operator recovery requires full matching broker evidence, a locked gate an
  const sql=new DatabaseSync(':memory:')
  sql.exec(readFileSync('worker/schema-paper.sql','utf8'))
  sql.prepare("INSERT INTO live_execution_gate(id,enabled,trading_day,updated_at) VALUES(1,0,NULL,?) ON CONFLICT(id) DO UPDATE SET enabled=0,trading_day=NULL,updated_at=excluded.updated_at").run('2026-12-09T00:50:00Z')
- const insert=sql.prepare("INSERT INTO live_order_journal VALUES(?,?,?,?,?,?,?,'UNKNOWN',NULL,0,?,?)")
+ const insert=sql.prepare("INSERT INTO live_order_journal(id,trading_day,code,side,quantity,limit_price,reserved_won,state,broker_order_id,filled_quantity,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'UNKNOWN',NULL,0,?,?)")
  insert.run('recover-target','2026-12-03','047040','BUY',1,12060,12181,'2026-12-03T00:15:11Z','2026-12-03T00:15:11Z')
  const db={prepare(query){const stmt=sql.prepare(query);return {
   first:async()=>stmt.get(),bind(...args){return {first:async()=>stmt.get(...args),run:async()=>({meta:stmt.run(...args)})}}
@@ -411,7 +411,7 @@ test('same-day unknown buy may be compared but only closes after 15:40 and retai
  const sql=new DatabaseSync(':memory:')
  sql.exec(readFileSync('worker/schema-paper.sql','utf8'))
  sql.exec("INSERT INTO live_execution_gate(id,enabled,trading_day,updated_at) VALUES(1,0,NULL,'2026-12-09T00:00:00Z') ON CONFLICT(id) DO UPDATE SET enabled=0,trading_day=NULL")
- const insert=sql.prepare("INSERT INTO live_order_journal VALUES(?,?,?,?,?,?,?,'UNKNOWN',NULL,0,?,?)")
+ const insert=sql.prepare("INSERT INTO live_order_journal(id,trading_day,code,side,quantity,limit_price,reserved_won,state,broker_order_id,filled_quantity,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'UNKNOWN',NULL,0,?,?)")
  insert.run('manual-buy-today','2026-12-09','025750','BUY',1,890,899,'2026-12-09T01:39:37Z','2026-12-09T01:39:37Z')
  const db={prepare(query){const stmt=sql.prepare(query);return {
   first:async()=>stmt.get(),bind(...args){return {first:async()=>stmt.get(...args),run:async()=>({meta:stmt.run(...args)})}}
@@ -463,7 +463,7 @@ test('same-day UNKNOWN recovery requires matching original KB number; same-day S
  const sql=new DatabaseSync(':memory:')
  sql.exec(readFileSync('worker/schema-paper.sql','utf8'))
  sql.exec("INSERT INTO live_execution_gate(id,enabled,trading_day,updated_at) VALUES(1,0,NULL,'2026-12-09T00:00:00Z') ON CONFLICT(id) DO UPDATE SET enabled=0,trading_day=NULL")
- sql.prepare("INSERT INTO live_order_journal VALUES(?,?,?,?,?,?,?,'UNKNOWN',NULL,0,?,?)")
+ sql.prepare("INSERT INTO live_order_journal(id,trading_day,code,side,quantity,limit_price,reserved_won,state,broker_order_id,filled_quantity,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'UNKNOWN',NULL,0,?,?)")
   .run('today','2026-12-09','025750','BUY',1,890,899,'2026-12-09T01:39:37Z','2026-12-09T01:39:37Z')
  const db={prepare(query){const stmt=sql.prepare(query);return {
   first:async()=>stmt.get(),bind(...args){return {first:async()=>stmt.get(...args),run:async()=>({meta:stmt.run(...args)})}}
@@ -490,5 +490,36 @@ test('same-day UNKNOWN recovery requires matching original KB number; same-day S
   assert.equal(row.state,'ACCEPTED')
   assert.equal(row.broker_order_id,'12345')
   assert.ok(calls.every(path=>['/oauth2/token','/api/v1/ssqm2341'].includes(path)))
+ }finally{globalThis.fetch=old;sql.close()}
+})
+
+test('only proven unsent or reviewed explicit rejection releases a manual daily slot; UNKNOWN never releases',async()=>{
+ const sql=new DatabaseSync(':memory:')
+ sql.exec(readFileSync('worker/schema-paper.sql','utf8'))
+ sql.exec("INSERT INTO live_execution_gate(id,enabled,trading_day,updated_at) VALUES(1,0,NULL,'2026-11-09T00:00:00Z')")
+ const create=sql.prepare("INSERT INTO live_order_journal(id,trading_day,code,side,quantity,limit_price,reserved_won,state,broker_order_id,filled_quantity,created_at,updated_at,write_diagnostic,retry_exempt) VALUES(?,?,?,'BUY',1,890,899,?,NULL,0,?,?,?,?)")
+ const day='2026-11-09',at='2026-11-09T00:15:00Z'
+ const proof={request_id:'test',tr:'SSAM1802',side:'BUY',stage:'response',outcome:'broker_rejected',post_started:true,order_number_absent:true,process_flag:'E',result_code:'401',process_code:'0021',http_status:200,journal_saved:true}
+ const state=id=>sql.prepare('SELECT * FROM live_order_journal WHERE id=?').get(id)
+ const db={prepare(query){const stmt=sql.prepare(query);return {
+  first:async()=>stmt.get(),bind(...args){return {first:async()=>stmt.get(...args),run:async()=>({meta:stmt.run(...args)})}}
+ }}}
+ const old=globalThis.fetch
+ globalThis.fetch=async(url)=>{
+  if(new URL(url).pathname==='/oauth2/token')return Response.json({dataBody:{access_token:'mock-retry',expires_in:3600}})
+  assert.ok(String(url).endsWith('/ssqm2341'))
+  return Response.json({dataHeader:{resultCode:'200',processFlag:'B',processCode:'1861',processMessage:'조회할 자료가 없습니다.'}})
+ }
+ try{
+  create.run('rejected',day,'025750','REJECTED',at,at,JSON.stringify(proof),0)
+  assert.throws(()=>create.run('new',day,'025750','RESERVED',at,at,null,0),/UNIQUE/)
+  assert.equal((await resolveMissingLiveOrder(db,env('retry-proof-test'),'rejected',monday)).decision,'retry_verified')
+  assert.equal(state('rejected').retry_exempt,1)
+  assert.equal(state('rejected').write_diagnostic,JSON.stringify(proof))
+  create.run('unknown',day,'025750','UNKNOWN',at,at,null,0)
+  assert.equal((await resolveMissingLiveOrder(db,env('retry-proof-test'),'unknown',monday)).decision,'no_record_today')
+  assert.equal(state('unknown').retry_exempt,0)
+  assert.throws(()=>create.run('duplicate',day,'025750','RESERVED',at,at,null,0),/UNIQUE/)
+  assert.throws(()=>sql.exec("UPDATE live_order_journal SET retry_exempt=1 WHERE id='unknown'"),/CHECK/)
  }finally{globalThis.fetch=old;sql.close()}
 })

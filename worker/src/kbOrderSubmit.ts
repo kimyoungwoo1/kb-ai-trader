@@ -19,7 +19,7 @@ export type BrokerWriteDiagnostic={
  stage:'authentication'|'pre_send'|'transport'|'response';
  outcome:string;duration_ms:number;http_status?:number;
  result_code?:string;process_code?:string;process_flag?:string;
- cf_ray?:string;order_number_present?:boolean;post_started:boolean;
+ cf_ray?:string;order_number_present?:boolean;order_number_absent?:boolean;post_started:boolean;
  journal_saved?:boolean
 }
 export type BrokerWriteObserver=(diagnostic:BrokerWriteDiagnostic)=>void
@@ -42,7 +42,7 @@ function classifyResponse(value:unknown,httpStatus:number,side:'BUY'|'SELL'|'CAN
  const businessCode=String(header?.resultCode??'').trim()
  const flag=String(header?.processFlag??'').trim()
  // Only a valid explicit broker rejection is considered final.
- if((httpSuccess||(httpStatus>=400&&httpStatus<500))&&businessCode&&businessCode!=='200'&&flag)
+ if((httpSuccess||(httpStatus>=400&&httpStatus<500))&&/^\d{3}$/.test(businessCode)&&businessCode!=='200'&&flag==='E'&&/^\d{4}$/.test(String(header?.processCode??'').trim())&&String(payload?.dataBody?.ordr_no??'').trim()==='')
   return {state:'REJECTED',reason:'KB 업무 거부 응답 · 코드 '+businessCode.slice(0,20)}
  return {state:'UNKNOWN',reason:'주문 처리 여부 불명 · 증권사 주문/체결조회로 확인 필요'}
 }
@@ -108,7 +108,8 @@ async function once(env:KbCredentials,path:string,body:unknown,side:'BUY'|'SELL'
    result_code:safeCode(payload?.dataHeader?.resultCode),
    process_code:safeCode(payload?.dataHeader?.processCode),
    process_flag:safeCode(payload?.dataHeader?.processFlag),
-   order_number_present:/^\d{1,15}$/.test(String(payload?.dataBody?.ordr_no??'').trim())})
+   order_number_present:/^\d{1,15}$/.test(String(payload?.dataBody?.ordr_no??'').trim()),
+   order_number_absent:String(payload?.dataBody?.ordr_no??'').trim()===''})
  return result
 }
 export async function submitKbLimitOnce(env:KbCredentials,side:'BUY'|'SELL',
