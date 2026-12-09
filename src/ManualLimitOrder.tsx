@@ -22,6 +22,7 @@ const results: Record<string, string> = {
   journal_unavailable: '주문 원장을 확인하지 못했습니다.',
   risk_blocked: '당일 주문 한도 또는 주문가능금액 조건을 충족하지 못했습니다.',
   duplicate_or_blocked: '당일 주문 기록, 미확정 주문 또는 자동매매 잠금 상태를 확인하세요.',
+  order_auth_not_sent: 'KB 인증 실패 · 실제 주문 미전송 (당일 시험 주문 제한 유지)',
   unknown_order_result: '접수 여부 미확정 · 같은 주문을 다시 보내기 전에 주문 기록과 M-able을 확인하세요.',
   rejected: 'KB가 주문을 거부했습니다.',
 }
@@ -166,7 +167,23 @@ export default function ManualLimitOrder({ token }: { token: string }) {
         action: 'manualBuy', ...fields,
         requestId: crypto.randomUUID(), confirmation: '지정가 실매수 확인',
       }, 120_000)
-      setMessage(results[data.decision] ?? data.message ?? '주문 결과를 확인할 수 없습니다. 주문 기록을 확인하세요.')
+      (() => {
+        const diagnostic=data.diagnostic
+        const labels:Record<string,string>={token_unavailable:'인증 실패',gate_closed:'전송 직전 잠금',
+          timeout:'주문 응답 시간 초과',transport_error:'주문 연결 오류',non_json:'JSON 아닌 응답',
+          unverified_ack:'KB 접수 응답 검증 실패',broker_rejected:'KB 업무 거부',accepted:'KB 접수 확인'}
+        const details=diagnostic?[
+          diagnostic.tr,labels[diagnostic.outcome]??'응답 확인 필요',
+          diagnostic.post_started===false?'주문 POST 미실행':'',
+          diagnostic.http_status? 'HTTP '+diagnostic.http_status:'',
+          diagnostic.result_code||diagnostic.process_code||diagnostic.process_flag?
+           '업무코드 '+[diagnostic.result_code,diagnostic.process_code,diagnostic.process_flag].map(x=>x||'-').join('/'):'',
+          Number.isFinite(diagnostic.duration_ms)?(diagnostic.duration_ms/1000).toFixed(1)+'초':'',
+          diagnostic.journal_saved===false?'D1 원장 반영 실패':'',
+          diagnostic.request_id?'진단 ID '+diagnostic.request_id:'',
+        ].filter(Boolean).join(' · '):''
+        setMessage([results[data.decision] ?? data.message ?? '주문 결과를 확인할 수 없습니다. 주문 기록을 확인하세요.',details].filter(Boolean).join(' · '))
+      })()
     } catch {
       setMessage('응답을 받지 못했습니다. 같은 주문을 다시 보내기 전에 주문 기록과 M-able을 확인하세요.')
     } finally {
