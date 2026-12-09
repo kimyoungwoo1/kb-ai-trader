@@ -6,7 +6,7 @@ import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto'
 import { mkdtempSync, readFileSync, readdirSync, existsSync, rmSync } from 'node:fs'
 import { join, relative, resolve, extname, sep, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
-import { parseActiveVersion } from './parse-deployment-status.mjs'
+import { parseActiveDeployment } from './parse-deployment-status.mjs'
 
 const cwd = process.cwd()
 const tlsProofOnly = process.argv.includes('--tls-proof-only')
@@ -27,7 +27,7 @@ const livePilotFlag = 'ALLOW_REAL_50000_TRIAL_2026'
 const name = 'kb-ai-trader'
 const required = ['DASHBOARD_API_KEY','KB_APP_KEY','KB_APP_SECRET','GEMINI_API_KEY','DART_API_KEY']
 const domain = 'https://kb-ai-trader.ksmsy1.workers.dev'
-let token = '', accountId = '', switched = false, rollbackVersion = '', paperDbId = ''
+let token = '', accountId = '', switched = false, rollbackVersion = '', candidateVersion = '', paperDbId = ''
 const exec = (program,args,dir=cwd) => {
   const options={cwd:dir,encoding:'utf8',timeout:120000,stdio:['ignore','pipe','pipe']}
   if(process.platform==='win32'&&(program==='npm'||program==='npx')){
@@ -167,9 +167,67 @@ const probeVersion = async(origin,secret,label,{checkAccount=true}={}) => {
   }
   throw Error(label+' 검증 실패 · '+last+(checkAccount?' · 운영 전환 전 검사 실패':' · 운영 전환 후 서비스 구조 검사 실패'))
 }
-const activeWranglerVersion = async () => {
-  const output=await cliRead(['wrangler','deployments','status','--name',name],'Wrangler 현재 운영 버전 조회')
-  return parseActiveVersion(output)
+async function api(url,{method='GET',body,authToken=token,headers={}}={}){
+  // Only retry idempotent GET requests. Retrying D1 writes, asset uploads,
+  // or deployment mutations could duplicate changes.
+  const step=new URL(url).pathname.split('/').slice(-3).join('/')
+  const maxAttempts=method==='GET'?4:1
+  for(let attempt=1;attempt<=maxAttempts;attempt++){
+    let response,raw
+    try{
+      response=await fetch(url,{method,headers:{Authorization:'Bearer '+authToken,...headers},body,signal:AbortSignal.timeout(30000)})
+      raw=await response.text()
+    }catch(error){
+      if(method==='GET'&&attempt<maxAttempts){
+        console.warn('○ Cloudflare API 연결 지연 ('+step+') · 재시도 '+attempt+'/'+maxAttempts)
+        await delay(attempt*800)
+        continue
+      }
+      throw Error('Cloudflare API 통신 실패 ('+step+', '+method+') · 운영 상태 확인 필요')
+    }
+    let value
+    try {value=JSON.parse(raw)}
+    catch {
+      const upstream=/no healthy upstream|upstream connect/i.test(raw)
+      if(method==='GET'&&attempt<maxAttempts&&(upstream||[502,503,504].includes(response.status))){
+        console.warn('○ Cloudflare API upstream 지연 ('+step+', HTTP '+response.status+') · 재시도 '+attempt+'/'+maxAttempts)
+        await delay(attempt*800)
+        continue
+      }
+      throw Error('Cloudflare API 비JSON 응답 ('+step+', HTTP '+response.status+') · '+
+        (upstream?'no healthy upstream':'예상하지 못한 응답')+' · 운영 변경 여부는 배포 단계에 따름')
+    }
+    if(!response.ok||value?.success===false){
+      if(method==='GET'&&attempt<maxAttempts&&[502,503,504].includes(response.status)){
+        console.warn('○ Cloudflare API 오류 ('+step+', HTTP '+response.status+') · 재시도 '+attempt+'/'+maxAttempts)
+        await delay(attempt*800)
+        continue
+      }
+      const errors=Array.isArray(value?.errors)?value.errors:[]
+      const error=Error('Cloudflare HTTP '+response.status+' ('+step+'): '+errors.map(x=>x.code+': '+x.message).join(' / ').slice(0,300))
+      throw Object.assign(error,{httpStatus:response.status,cloudflareCodes:errors.map(item=>Number(item.code))})
+    }
+    return value.result??value
+  }
+  throw Error('Cloudflare API 재시도 초과 ('+step+')')
+}
+
+const deploymentUrl=()=> 'https://api.cloudflare.com/client/v4/accounts/'+accountId+'/workers/scripts/'+name+'/deployments'
+const activeApiVersion=async()=>parseActiveDeployment(await api(deploymentUrl())).version_id
+const deployVersion=async version=>api(deploymentUrl(),{
+  method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({strategy:'percentage',versions:[{percentage:100,version_id:version}]})
+})
+// GET-only polling tolerates eventual consistency, without resending a POST.
+async function confirmApiVersion(expected,previous){
+  let actual
+  for(let attempt=1;attempt<=5;attempt++){
+    actual=await activeApiVersion()
+    if(actual===expected||actual!==previous||attempt===5)return actual
+    console.log('○ Cloudflare 운영 버전 반영 확인 중 · '+attempt+'/5')
+    await delay(1000*attempt)
+  }
+  return actual
 }
 async function readProductionHealth(){
   const url=domain+'/api/health'
@@ -236,56 +294,10 @@ async function main(){
     }
   }
   const root='https://api.cloudflare.com/client/v4/accounts/'+accountId
-  async function api(url,{method='GET',body,authToken=token,headers={}}={}){
-    // Only retry idempotent GET requests. Retrying D1 writes, asset uploads,
-    // or deployment mutations could duplicate changes.
-    const step=new URL(url).pathname.split('/').slice(-3).join('/')
-    const maxAttempts=method==='GET'?4:1
-    for(let attempt=1;attempt<=maxAttempts;attempt++){
-      let response,raw
-      try{
-        response=await fetch(url,{method,headers:{Authorization:'Bearer '+authToken,...headers},body,signal:AbortSignal.timeout(30000)})
-        raw=await response.text()
-      }catch(error){
-        if(method==='GET'&&attempt<maxAttempts){
-          console.warn('○ Cloudflare API 연결 지연 ('+step+') · 재시도 '+attempt+'/'+maxAttempts)
-          await delay(attempt*800)
-          continue
-        }
-        throw Error('Cloudflare API 통신 실패 ('+step+', '+method+') · 운영 상태 확인 필요')
-      }
-      let value
-      try {value=JSON.parse(raw)}
-      catch {
-        const upstream=/no healthy upstream|upstream connect/i.test(raw)
-        if(method==='GET'&&attempt<maxAttempts&&(upstream||[502,503,504].includes(response.status))){
-          console.warn('○ Cloudflare API upstream 지연 ('+step+', HTTP '+response.status+') · 재시도 '+attempt+'/'+maxAttempts)
-          await delay(attempt*800)
-          continue
-        }
-        throw Error('Cloudflare API 비JSON 응답 ('+step+', HTTP '+response.status+') · '+
-          (upstream?'no healthy upstream':'예상하지 못한 응답')+' · 운영 변경 여부는 배포 단계에 따름')
-      }
-      if(!response.ok||value?.success===false){
-        if(method==='GET'&&attempt<maxAttempts&&[502,503,504].includes(response.status)){
-          console.warn('○ Cloudflare API 오류 ('+step+', HTTP '+response.status+') · 재시도 '+attempt+'/'+maxAttempts)
-          await delay(attempt*800)
-          continue
-        }
-        const errors=Array.isArray(value?.errors)?value.errors:[]
-        const error=Error('Cloudflare HTTP '+response.status+' ('+step+'): '+errors.map(x=>x.code+': '+x.message).join(' / ').slice(0,300))
-        throw Object.assign(error,{httpStatus:response.status,cloudflareCodes:errors.map(item=>Number(item.code))})
-      }
-      return value.result??value
-    }
-    throw Error('Cloudflare API 재시도 초과 ('+step+')')
-  }
   // The API accepts the Worker name directly as worker_id. Avoid fetching unrelated account data.
   const workerId=encodeURIComponent(name)
   const deployments=await api(root+'/workers/scripts/'+name+'/deployments')
-  const sorted=(deployments.deployments||[]).sort((a,b)=>Date.parse(b.created_on)-Date.parse(a.created_on))
-  const active=sorted[0]?.versions?.find(v=>v.percentage===100)
-  ensure(active?.version_id,'현재 운영 버전을 확인할 수 없어 중단했습니다.')
+  const active=parseActiveDeployment(deployments)
   rollbackVersion=active.version_id
   const live=await api(root+'/workers/workers/'+workerId+'/versions/'+rollbackVersion)
   verifyVersion(live,'현재 운영 버전')
@@ -602,8 +614,7 @@ async function main(){
   console.log('✓ 신규 버전 운영 반영 허용 · 사전 실조회 성공')
   // Guard against another deployment switching the live Worker while we build.
   const latest=await api(root+'/workers/scripts/'+name+'/deployments')
-  const latestSorted=(latest.deployments||[]).sort((a,b)=>Date.parse(b.created_on)-Date.parse(a.created_on))
-  const currentVersion=latestSorted[0]?.versions?.find(v=>v.percentage===100)?.version_id
+  const currentVersion=parseActiveDeployment(latest).version_id
   ensure(currentVersion===rollbackVersion,
     '배포 중 다른 운영 버전이 반영됐습니다. 최신 버전과 Secret 상속을 다시 확인하기 위해 안전 중단합니다.')
   if(preserveLiveApproval){
@@ -619,18 +630,16 @@ async function main(){
     console.log('✓ 5만원 시험배포 초기 실주문 게이트 OFF · 웹 승인 전 주문 불가')
   }
   // A failed/ambiguous deployment API response might already have changed
-  // traffic. Mark the attempt before sending it and reconcile via Wrangler.
+  // traffic. Mark the attempt before sending it and reconcile via REST.
+  candidateVersion=createdId.toLowerCase()
   switched=true
-  await api(root+'/workers/scripts/'+name+'/deployments',{
-    method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({strategy:'percentage',versions:[{percentage:100,version_id:createdId}]})
-  })
-  const activeAfter=await activeWranglerVersion()
+  await deployVersion(candidateVersion)
+  const activeAfter=await confirmApiVersion(candidateVersion,rollbackVersion)
   ensure(activeAfter===createdId,
     '운영 전환 후 실제 버전 불일치 · 확인된 버전 '+activeAfter)
-  console.log('✓ Wrangler 운영 버전 ID 확인: '+activeAfter)
+  console.log('✓ Cloudflare API 운영 버전 ID 확인: '+activeAfter)
   // The specific new Worker version passed KB holdings+valuation before
-  // switching, and Wrangler confirms this exact version is now serving 100%.
+  // switching, and the deployment API confirms this exact version is now serving 100%.
   // Validate production health/login/assets without a second wave of KB
   // OAuth requests. Transient token issuance must not cause false rollback.
   await probeVersion(domain,probeKey,'운영 전환 후 구조 재검사',{checkAccount:false})
@@ -667,24 +676,27 @@ async function main(){
 try {await main()} catch(e){
   console.error('중단: '+e.message)
   if(switched){
-    console.error('운영 배포 전환 시도 이후 실패 · Wrangler로 이전 버전 복구 및 검증')
+    console.error('운영 배포 전환 시도 이후 실패 · Cloudflare API로 현재 상태 확인')
     try{
-      const now=await activeWranglerVersion()
+      const now=await activeApiVersion()
       if(now===rollbackVersion){
-        console.error('✓ 이전 버전이 이미 운영 중 · 추가 롤백 불필요')
+        console.error('✓ 조회 시점에 이전 버전이 100% 운영 중 · 추가 롤백 요청 없음')
+      }else if(now!==candidateVersion){
+        throw Error('이번 배포와 다른 운영 버전이 확인되었습니다. 다른 배포를 덮어쓰지 않도록 자동 롤백하지 않습니다: '+now)
       }else{
         console.error('○ 현재 운영 버전 '+now+' · 복구 대상 '+rollbackVersion)
-        exec('npx',['wrangler','rollback',rollbackVersion,'--name',name,
-          '--message','Automatic recovery after failed verified deployment'],join(cwd,'worker'))
-        const restored=await activeWranglerVersion()
+        // Exactly one rollback POST. If the response is ambiguous, verify
+        // state via GET rather than issuing another mutation.
+        try{await deployVersion(rollbackVersion)}
+        catch(error){console.error('○ 롤백 요청 응답 미확정 · 실제 운영 버전 조회로 대조')}
+        const restored=await confirmApiVersion(rollbackVersion,candidateVersion)
         ensure(restored===rollbackVersion,'롤백 요청 후 운영 버전 확인 실패: '+restored)
-        console.error('✅ Wrangler 롤백 및 실제 운영 버전 재확인 완료: '+restored)
+        console.error('✅ Cloudflare API 롤백 및 실제 운영 버전 재확인 완료: '+restored)
       }
     }catch(error){
       console.error('⚠ 자동 복구 상태 미확인: '+String(error?.message||error).slice(0,220))
-      console.error('수동 복구: npx wrangler rollback '+rollbackVersion+
-        ' --name '+name+' --message "Manual restore after failed deployment"')
-      console.error('복구 확인: npx wrangler deployments status --name '+name)
+      console.error('Cloudflare 대시보드의 Worker 배포 내역에서 현재 100% 운영 버전을 먼저 확인하세요.')
+      console.error('이전 버전: '+rollbackVersion+' · 이번 배포 대상: '+candidateVersion)
     }
   }else{
     console.error('✓ 운영 트래픽 변경 없음 · 현재 정상 운영 버전 유지')
