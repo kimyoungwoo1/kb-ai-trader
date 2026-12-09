@@ -167,8 +167,7 @@ export default function ManualLimitOrder({ token }: { token: string }) {
         action: 'manualBuy', ...fields,
         requestId: crypto.randomUUID(), confirmation: '지정가 실매수 확인',
       }, 120_000)
-      (() => {
-        const diagnostic=data.diagnostic
+      const diagnostic=data.diagnostic
         const labels:Record<string,string>={token_unavailable:'인증 실패',gate_closed:'전송 직전 잠금',
           timeout:'주문 응답 시간 초과',transport_error:'주문 연결 오류',non_json:'JSON 아닌 응답',
           unverified_ack:'KB 접수 응답 검증 실패',broker_rejected:'KB 업무 거부',accepted:'KB 접수 확인'}
@@ -183,7 +182,6 @@ export default function ManualLimitOrder({ token }: { token: string }) {
           diagnostic.request_id?'진단 ID '+diagnostic.request_id:'',
         ].filter(Boolean).join(' · '):''
         setMessage([results[data.decision] ?? data.message ?? '주문 결과를 확인할 수 없습니다. 주문 기록을 확인하세요.',details].filter(Boolean).join(' · '))
-      })()
     } catch {
       setMessage('응답을 받지 못했습니다. 같은 주문을 다시 보내기 전에 주문 기록과 M-able을 확인하세요.')
     } finally {
