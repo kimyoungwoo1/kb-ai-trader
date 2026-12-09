@@ -17,7 +17,8 @@ const quoteCompare = process.argv.includes('--quote-compare')
 const privateEgress = process.argv.includes('--private-egress')
 const kbPlacement = process.argv.includes('--kb-placement')
 const livePilot50000 = process.argv.includes('--live-pilot-50000')
-if(process.argv.slice(2).some(arg=>!['--tls-proof-only','--private-egress','--live-pilot-50000','--quote-compare','--http-quote-compare','--http-flow-compare','--kb-placement','--market-egress'].includes(arg))||
+const requireApiToken = process.argv.includes('--api-token-auth')
+if(process.argv.slice(2).some(arg=>!['--tls-proof-only','--private-egress','--live-pilot-50000','--quote-compare','--http-quote-compare','--http-flow-compare','--kb-placement','--market-egress','--api-token-auth'].includes(arg))||
   (marketEgress&&tlsProofOnly)||(httpQuoteCompare&&(!tlsProofOnly||privateEgress||quoteCompare))||(kbPlacement&&tlsProofOnly)||(privateEgress&&!tlsProofOnly)||(quoteCompare&&!tlsProofOnly)||(livePilot50000&&(tlsProofOnly||privateEgress)))
   throw Error('지원하지 않는 배포 옵션 조합')
 if(livePilot50000 && process.env.KB_LIVE_PILOT_CONFIRM!=='실계좌 5만원 시험배포 승인')
@@ -197,6 +198,10 @@ async function readProductionHealth(){
 }
 async function main(){
   ensure(existsSync('worker/wrangler.jsonc'),'저장소 루트에서 실행해야 합니다.')
+  if(requireApiToken){
+    ensure(!!(process.env.CLOUDFLARE_API_TOKEN||'').trim(),'Cloudflare API 토큰이 비어 있습니다. OAuth로 전환하지 않고 배포를 중단합니다.')
+    ensure(/^[a-f0-9]{32}$/i.test((process.env.CLOUDFLARE_ACCOUNT_ID||'').trim()),'API 토큰 방식은 올바른 Cloudflare 계정 ID가 필요합니다.')
+  }
   console.log('1/7 운영 버전·KB 바인딩 사전 검증')
   const preflight=await readProductionHealth()
   const health=await preflight.json()
@@ -217,6 +222,7 @@ async function main(){
     accountId=providedAccount
     console.log('✓ 배포용 API 토큰 사용 · Wrangler OAuth 토큰/계정 조회 생략 (토큰 비출력)')
   }else{
+    ensure(!requireApiToken,'API 토큰 인증 필수 · OAuth 자동 전환 금지')
     const auth=parseJson(await cliRead(['wrangler','auth','token','--json'],'Wrangler 인증 토큰 조회'),'Wrangler auth token')
     ensure(['oauth','api_token'].includes(auth.type)&&auth.token,'Wrangler 인증 조회 실패')
     token=auth.token
