@@ -122,7 +122,14 @@ export default function App() {
         : previous)
       return Promise.resolve()
     }
-    const current = refreshAccountOnce()
+    const session=accountSessionRef.current
+    // Serialize refreshes across tabs on the same origin; the completed
+    // server cache can then serve the next tab without overlapping KB reads.
+    // Do not broadcast account data or credentials between browser contexts.
+    const run=()=>session===accountSessionRef.current?refreshAccountOnce():Promise.resolve()
+    const current = navigator.locks
+      ? navigator.locks.request('kb-ai-trader-account-refresh',run)
+      : run()
     accountPendingRef.current = current
     return current.finally(() => {
       if (accountPendingRef.current === current) accountPendingRef.current = null

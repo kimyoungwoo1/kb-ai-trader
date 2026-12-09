@@ -76,3 +76,14 @@ test('broker decision stays available through status and keeps the original resu
   event_id:fill.id,code:fill.code,side:'BUY',decision:'account_not_verified',checked_at:now.toISOString()
  }])
 })
+
+test('manual status reads gate and journal only, not automatic candidates and activity',async()=>{
+ const reads=[]
+ const state={prepare(sql){reads.push(sql);return {first:async()=>null,all:async()=>({results:[]})}}}
+ const result=await (await liveTrialApi(state,{action:'manualStatus'})).json()
+ assert.equal(result.success,true)
+ assert.equal(result.enabled,false)
+ assert.equal(reads.length,2)
+ assert.ok(reads.every(sql=>!sql.includes('live_trial_candidates')&&!sql.includes('server_paper_cron_runs')&&!sql.includes('live_trial_activity')))
+ assert.ok(Array.isArray(result.orders))
+})

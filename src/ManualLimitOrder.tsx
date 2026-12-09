@@ -53,7 +53,7 @@ export default function ManualLimitOrder({ token }: { token: string }) {
   }, [token])
   const refresh = useCallback(async () => {
     try {
-      const data = await request({ action: 'status' })
+      const data = await request({ action: 'manualStatus' })
       if (data.success !== true) throw Error()
       setStatus(data)
       setStatusError(false)

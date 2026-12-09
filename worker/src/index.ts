@@ -79,6 +79,8 @@ function readXmlLink(xml: string): string {
 
 const accountBatchRequests = new WeakSet<Request>();
 type CronQuotes = Map<string, { payload: Record<string, unknown>; receivedAt: number }>;
+// Public RSS only. Never cache personalized analysis, credentials or account data.
+const publicRssCache = new Map<string,{xml:string;status:number;contentType:string;at:number}>();
 
 const service = {
   async fetch(request: Request, env: Env, marketEgress?: MarketEgress, cronQuotes?: CronQuotes): Promise<Response> {
@@ -1107,30 +1109,10 @@ const service = {
         sort: "date",
         sort_mth: "desc",
       });
-      let dartStage = "connectivity_probe";
+      let dartStage = "api_fetch";
       try {
-        // Trade-risk scans validate the actual API response. A probe of the
-        // website root is not a prerequisite for fetching the filings list.
-        {
-          const probeHost = async (target: string) => {
-            try {
-              const probe = await fetchKbObserved(target, { method: "HEAD", redirect: "manual", signal: AbortSignal.timeout(8000) });
-              return { ok: true, status: probe.status, type: probe.headers.get("content-type") || "" };
-            } catch (probeError) {
-              const name = probeError instanceof Error ? probeError.name : "UnknownError";
-              const cause = probeError && typeof probeError === "object" && "cause" in probeError ? (probeError as { cause?: unknown }).cause : undefined;
-              const code = cause && typeof cause === "object" && "code" in cause ? String((cause as { code?: unknown }).code || "") : "";
-              return { ok: false, error_type: name, cause_code: code || null };
-            }
-          };
-          const [dartHostProbe, publicHostProbe] = await Promise.all([
-            probeHost("https://opendart.fss.or.kr/"),
-            probeHost("https://www.google.com/generate_204"),
-          ]);
-          if (!dartHostProbe.ok) {
-            return json({ success: false, stage: "connectivity_probe", error_type: dartHostProbe.error_type, cause_code: dartHostProbe.cause_code, public_host_ok: publicHostProbe.ok, public_host_status: publicHostProbe.status || null, message: "Cloudflare Worker에서 OpenDART 호스트 연결 자체가 실패했습니다. 인증키 문제가 아닌 네트워크/TLS 연결 문제입니다." }, 502);
-          }
-        }
+        // The API request itself is the connectivity test. Avoid two extra
+        // HEAD probes on every normal display refresh.
         dartStage = "api_fetch";
         let requestUrl = "https://opendart.fss.or.kr/api/list.json?" + params.toString();
         const visitedUrls = new Set<string>();
@@ -1227,7 +1209,12 @@ const service = {
           : errorName === "TypeError"
             ? "OpenDART 요청 또는 응답 처리 중 TypeError가 발생했습니다."
             : "OpenDART 요청 처리 중 오류가 발생했습니다.";
-        return json({ success: false, stage: dartStage, error_type: errorName, cause_type: causeName || null, cause_code: causeCode || null, error_detail: safeDetail || null, message: errorMessage + " 인증키와 요청 URL은 보안상 표시하지 않습니다." }, 502);
+        let publicHost: {ok:boolean;status:number|null}|undefined;
+        if(dartStage==="api_fetch"&&["TypeError","TimeoutError","AbortError"].includes(errorName)){
+          try{const probe=await fetchKbObserved("https://www.google.com/generate_204",{method:"HEAD",redirect:"manual",signal:AbortSignal.timeout(5000)});publicHost={ok:probe.ok,status:probe.status};}
+          catch{publicHost={ok:false,status:null};}
+        }
+        return json({ success: false, stage: dartStage, error_type: errorName, cause_type: causeName || null, cause_code: causeCode || null, error_detail: safeDetail || null, ...(publicHost?{public_host_ok:publicHost.ok,public_host_status:publicHost.status}:{}), message: errorMessage + " 인증키와 요청 URL은 보안상 표시하지 않습니다." }, 502);
       }
     }
 
@@ -1274,11 +1261,14 @@ const service = {
       const todayStartUtc = Date.UTC(year, month - 1, day) - 9 * 60 * 60 * 1000;
       const feedResults = await Promise.all(feeds.map(async feed => {
         try {
-          const response = await fetchKbObserved(feed.url, {
+          const saved=publicRssCache.get(feed.url);
+          const hit=!!saved&&Date.now()-saved.at>=0&&Date.now()-saved.at<180_000;
+          const response = hit ? new Response(saved!.xml,{status:saved!.status,headers:{"Content-Type":saved!.contentType}}) : await fetchKbObserved(feed.url, {
             headers: { "User-Agent": "Mozilla/5.0 (compatible; KB-AI-Trader/1.0)", "Accept": "application/rss+xml, application/xml, text/xml" },
             signal: AbortSignal.timeout(15000),
             cf: { cacheTtl: 180, cacheEverything: true },
           });
+          console.log(JSON.stringify({event:'market_rss_cache',source:feed.source,hit}));
           if (!response.ok) return { items: [], diagnostic: { source: feed.source, query: feed.category, status: response.status, count: 0, error: "RSS HTTP 오류" } };
           const xml = await response.text();
           const matches = [...xml.matchAll(/<(?:[\w.-]+:)?(?:item|entry)\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?(?:item|entry)\s*>/gi)].slice(0, 60);
@@ -1295,6 +1285,7 @@ const service = {
             return { title, link, source: feed.source, published_at: publishedMs ? new Date(publishedMs).toISOString() : null, published_ms: publishedMs, query: feed.category, category: feed.category };
           });
           const validItems = parsedItems.filter(item => item.title && /^https?:\/\//i.test(item.link));
+          if(!hit&&validItems.length)publicRssCache.set(feed.url,{xml,status:response.status,contentType:response.headers.get("content-type")||"",at:Date.now()});
           const items = validItems.filter(item => item.published_ms >= todayStartUtc && item.published_ms <= now.getTime());
           const newest = validItems.reduce((latest, item) => Math.max(latest, item.published_ms), 0);
           return { items, diagnostic: { source: feed.source, query: feed.category, status: response.status, raw_count: matches.length, valid_count: validItems.length, count: items.length, newest_published: newest ? new Date(newest).toISOString() : null, sample_title: parsedItems[0]?.title.slice(0, 100) || "", sample_link: parsedItems[0]?.link.slice(0, 160) || "", content_type: response.headers.get("content-type") || "", error: matches.length && !validItems.length ? "RSS 항목은 있으나 제목 또는 링크 추출에 실패했습니다." : matches.length ? null : "RSS/Atom 항목을 찾지 못했습니다." } };

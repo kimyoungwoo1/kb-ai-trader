@@ -41,15 +41,16 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
   const body=input&&typeof input==='object'?input as Record<string,unknown>:{}
   const action=String(body.action||'status')
   try{
-    if(action==='status'){
-      const settings=await db.prepare('SELECT enabled,updated_at FROM live_trial_settings WHERE id=1').first()
-      const rows=await db.prepare('SELECT id,trading_day,event_id,code,name,side,quantity,limit_price,notional,reason,status,created_at FROM live_trial_candidates ORDER BY id DESC LIMIT 30').all()
+    if(action==='status'||action==='manualStatus'){
+      const full=action==='status'
+      const settings=full?await db.prepare('SELECT enabled,updated_at FROM live_trial_settings WHERE id=1').first():null
+      const rows=full?await db.prepare('SELECT id,trading_day,event_id,code,name,side,quantity,limit_price,notional,reason,status,created_at FROM live_trial_candidates ORDER BY id DESC LIMIT 30').all():null
       const gate=await getLiveGate(db,env||{})
       const journal=await db.prepare("SELECT j.id,j.trading_day,j.code,j.side,j.quantity,j.limit_price,j.reserved_won,j.state,j.broker_order_id,j.filled_quantity,j.created_at,j.updated_at,j.retry_exempt,j.write_diagnostic,c.status AS cancel_status,c.cancel_order_no FROM live_order_journal j LEFT JOIN live_cancel_journal c ON c.order_id=j.id ORDER BY j.created_at DESC LIMIT 20").all()
-      const progress=await readLiveProgress(db)
+      const progress=full?await readLiveProgress(db):null
       return reply({success:true,enabled:gate.enabled,armed:gate.armed,persistent:gate.persistent,hardEnabled:gate.hardEnabled,brokerOrdersVerified:false,
         mode:gate.armed?'ARMED_PILOT':'LOCKED_PILOT',limits,updatedAt:settings?.updated_at||null,
-        candidates:rows.results||[],orders:journal.results||[],gate,progress,
+        ...(full?{candidates:rows?.results||[],progress}:{}),orders:journal.results||[],gate,
         message:gate.armed?(gate.persistent?'자동매매 승인 유지 · 정규장에만 주문':'기존 당일 승인 · 계속 유지하려면 잠금 후 다시 활성화')+
         (gate.enabled?'':' · 정규장 대기'):'실주문 잠금 상태 · 보유·예수금 조회와 자동 가상매매는 기존대로 동작합니다.'})
     }

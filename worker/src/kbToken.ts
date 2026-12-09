@@ -124,7 +124,7 @@ export async function getKbAccessToken(env: KbCredentials, minimumValidUntil=0):
     let scope:string|undefined,ownsLease=false
     if(db){
       try{
-        scope=(await sharedCrypto(env)).fingerprint
+        scope=bytesToB64(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(['oauth-lease',env.KB_APP_KEY,kbBaseUrl(env)])))))
         for(let n=0;n<5;n++){
           const at=Date.now()
           const claim=await db.prepare("INSERT INTO kb_oauth_issue_lease(scope,owner,expires_at) VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET owner=excluded.owner,expires_at=excluded.expires_at WHERE kb_oauth_issue_lease.expires_at<=?")

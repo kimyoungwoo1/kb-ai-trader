@@ -225,7 +225,7 @@ export async function readKbSellableQuantity(env:KbCredentials,code:string):Prom
  let nextKey='',total=0
  const seen=new Set<string>()
  for(let page=0;page<10;page++){
-  const response=await fetch(kbBaseUrl(env)+'/api/v1/ssqm1801',{
+  const response=await fetchKbObserved(kbBaseUrl(env)+'/api/v1/ssqm1801',{
    method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
    body:JSON.stringify({dataHeader:{ipAddr:'127.0.0.1',macAddr:'00:00:00:00:00:00'},
      dataBody:{inq_clsf:'1',is_no:'',mkt_tm_ccd:'1',nxt_key:nextKey}}),

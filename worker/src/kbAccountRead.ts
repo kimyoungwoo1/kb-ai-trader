@@ -45,10 +45,14 @@ export async function fetchKbObserved(
  url:string, init:RequestInit, trace={requestId:crypto.randomUUID(),attempt:1}
 ):Promise<Response>{
  const parsed=new URL(url)
- if(parsed.hostname!=='developer.kbsec.com')return fetch(url,init)
- const path=/^\/oauth2\/token$|^\/api\/v1\/[a-z0-9]+$/.test(parsed.pathname)?parsed.pathname:'other'
+ const kb=parsed.hostname==='developer.kbsec.com'
+ const market=parsed.hostname==='opendart.fss.or.kr'?'dart':
+  ['www.yna.co.kr','www.hankyung.com','www.mk.co.kr','www.newsis.com'].includes(parsed.hostname)?'rss':
+  parsed.hostname==='raw.githubusercontent.com'?'market_data':null
+ if(!kb&&!market)return fetch(url,init)
+ const path=kb?(/^\/oauth2\/token$|^\/api\/v1\/[a-z0-9]+$/.test(parsed.pathname)?parsed.pathname:'other'):market
  const start=Date.now()
- const base={event:'kb_upstream',request_id:trace.requestId,attempt:trace.attempt,
+ const base={event:kb?'kb_upstream':'market_external_upstream',request_id:trace.requestId,attempt:trace.attempt,
   started_at:new Date(start).toISOString(),path}
  const emit=(fields:Record<string,unknown>)=>{
   try{console.log(JSON.stringify({...base,...fields,duration_ms:Date.now()-start}))}catch{}

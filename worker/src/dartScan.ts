@@ -137,6 +137,10 @@ export async function fetchDartScan(key:string,start:string,end:string,fetchPage
   error ??= filings.length!==total ? 'DART 공시 수집 미완료' : undefined
   if(error && !changed && pagesRead.size<pages){
    await saveProgress({total,expiresAt:reusing?saved.expiresAt:startedAt+cacheMs,pages:entries})
+  }else if(!error&&slot==='history'&&pages>1){
+   // Cross-isolate historical reuse only after a fresh first-page and count
+   // comparison; retain the original expiry instead of extending old data.
+   await saveProgress({total,expiresAt:reusing?saved.expiresAt:startedAt+cacheMs,pages:entries})
   }else if(saved){
    await saveProgress(null)
   }
