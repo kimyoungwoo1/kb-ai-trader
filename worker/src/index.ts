@@ -1,4 +1,20 @@
+import {runLiveStrategy} from './liveStrategy'
+import {fetchDartScan} from './dartScan'
+import {kbQuotePrice} from './kbQuotePrice'
+import { KbWatchUnavailable, serverPaperApi } from './serverPaper'
+import { runMonitoredPaperCron, readServerCronMonitor, readServerCronLastTick, paperCronPhase } from './serverPaperMonitor'
+import { handleNotifications, publishNotification } from './notifications'
+import { formatPaperFillNotification } from './paperFillNotice'
+import { liveTrialApi } from './liveTrial'
+import { reconcileLiveOrders, cancelStaleLiveOrders } from './liveExecution'
+import { paperBackupRoute } from './paperBackupEndpoint'
+import { getKbAccessToken, clearKbAccessToken, revokeKbAccessToken, kbBaseUrl, KbAuthError, isKbOpeningWarmup, prepareKbOpeningToken } from './kbToken'
+import {readKbAccountJson,fetchKbObserved,isKbGatewayFailure,isKbReadTransportFailure,accountRead,marketRead,type MarketEgress} from './kbAccountRead'
+import {runAccountBatch} from './kbAccountBatch'
+import {accountSnapshots} from './kbAccountSnapshots'
+
 export interface Env {
+  KB_MARKET_EGRESS?: MarketEgress;
   KB_APP_KEY?: string;
   KB_APP_SECRET?: string;
   KB_BASE_URL?: string;
@@ -7,38 +23,12 @@ export interface Env {
   DART_API_KEY?: string;
   ASSETS: Fetcher;
   AI: Ai;
-}
-
-// Per-isolate token cache. Bound by the broker expiry and an 8-hour ceiling.
-// Cloudflare may recycle isolates, so this is a best-effort optimization, NOT durable storage.
-type KbTokenCache = { key: string; body: unknown; status: number; until: number };
-let kbTokenCache: KbTokenCache | null = null;
-let kbTokenInFlight: Promise<Response> | null = null;
-let kbTokenInFlightKey = "";
-async function fetchKbToken(env: Env, baseUrl: string, init: RequestInit): Promise<Response> {
-  const key = [baseUrl, env.KB_APP_KEY, env.KB_APP_SECRET].join("|");
-  const now = Date.now();
-  if (kbTokenCache?.key === key && kbTokenCache.until > now) {
-    return Response.json(kbTokenCache.body, { status: kbTokenCache.status });
-  }
-  if (kbTokenInFlight && kbTokenInFlightKey === key) return (await kbTokenInFlight).clone();
-  const task = (async () => {
-    const response = await fetch(`${baseUrl}/oauth2/token`, init);
-    // Keep a copy for existing callers, without ever logging or returning tokens to clients.
-    const body: unknown = await response.clone().json().catch(() => null);
-    const payload = body && typeof body === "object" ? body as Record<string, unknown> : {};
-    const raw = payload.dataBody && typeof payload.dataBody === "object"
-      ? payload.dataBody as Record<string, unknown> : payload;
-    if (response.ok && typeof raw.access_token === "string" && raw.access_token.length) {
-      const expires = Number(raw.expires_in ?? raw.expiresIn ?? 1800);
-      const ttl = Number.isFinite(expires) && expires > 0 ? Math.min(8 * 3600, Math.max(0, expires - 300)) : 1500;
-      if (ttl > 0) kbTokenCache = { key, body, status: response.status, until: Date.now() + ttl * 1000 };
-    }
-    return body === null ? response : Response.json(body, { status: response.status });
-  })();
-  kbTokenInFlight = task; kbTokenInFlightKey = key;
-  try { return (await task).clone(); }
-  finally { if (kbTokenInFlight === task) { kbTokenInFlight = null; kbTokenInFlightKey = ""; } }
+  PAPER_DB?: any;
+  VAPID_PUBLIC_KEY?: string;
+  VAPID_PRIVATE_KEY?: string;
+  VAPID_SUBJECT?: string;
+  DEPLOY_PROBE_TOKEN?: string;
+  LIVE_TRADING_HARD_ENABLE?: string; // intentionally absent from ordinary deployments
 }
 
 const corsHeaders = {
@@ -87,8 +77,11 @@ function readXmlLink(xml: string): string {
   return (href || (match ? decodeXml(match[2].replace(/<[^>]+>/g, "")) : "")).trim();
 }
 
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+const accountBatchRequests = new WeakSet<Request>();
+type CronQuotes = Map<string, { payload: Record<string, unknown>; receivedAt: number }>;
+
+const service = {
+  async fetch(request: Request, env: Env, marketEgress?: MarketEgress, cronQuotes?: CronQuotes): Promise<Response> {
     const url = new URL(request.url);
 
     if (request.method === "OPTIONS") {
@@ -104,6 +97,68 @@ export default {
       });
     }
 
+    // One-time deployment smoke probe. The random secret is replaced on every
+    // deployment, never printed or exposed through the dashboard/login API.
+    // Reuse existing authenticated read-only routes to verify the same KB
+    // holdings/valuation path the account dashboard actually uses.
+    if (url.pathname === "/api/deploy/verify" && request.method === "POST") {
+      if (!env.DEPLOY_PROBE_TOKEN || request.headers.get("X-Deploy-Probe") !== env.DEPLOY_PROBE_TOKEN)
+        return json({ success:false, message:"Not Found" },404);
+      const checks: Record<string, {success:boolean;stage:string;http_status:number;auth_issue?:string;upstream_status?:number;error_type?:string}> = {};
+      const probeSignal=AbortSignal.any([request.signal,AbortSignal.timeout(50_000)]);
+      const routes=[["holdings","/api/kb/holdings"],["valuation","/api/kb/valuation"]] as const;
+      const probeRead=async (name: typeof routes[number][0],route:string) => {
+        try {
+          const subrequest=new Request('https://localhost'+route,{
+            method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+env.DASHBOARD_API_KEY},
+            body:'{}',signal:probeSignal,
+          });
+          if (env.KB_MARKET_EGRESS) accountBatchRequests.add(subrequest);
+          const reply=await service.fetch(subrequest,env);
+          const result=await reply.json() as Record<string,unknown>;
+          // Categorize *only* authentication diagnostics. Never expose raw
+          // brokerage errors, credentials, access tokens or account records.
+          const stage=typeof result.stage==='string'?result.stage:(reply.ok?'ok':'unknown');
+          const message=typeof result.message==='string'?result.message:'';
+          const authIssue=stage!=='authentication'?undefined:
+            /HTTP\s*(401|403)\b/.test(message)?'auth_rejected':
+            /HTTP\s*429\b/.test(message)?'auth_rate_limited':
+            /HTTP\s*5\d\d\b/.test(message)?'auth_upstream_http':
+            /시간 초과|네트워크 연결 실패|응답 없음|재시도 2회 실패/.test(message)?'auth_transport':
+            'auth_unclassified';
+          const upstreamStatus=Number(result.http_status)||0;
+          const errorType=['TIMEOUT','NETWORK','NON_JSON','HTTP_ERROR'].find(type=>type===result.error_type);
+          const successful=reply.ok&&result.success===true;
+          checks[name]={success:successful,stage,http_status:reply.status,
+            ...(upstreamStatus?{upstream_status:upstreamStatus}:{}),
+            ...(errorType?{error_type:errorType}:{}),
+            ...(authIssue?{auth_issue:authIssue}:{})};
+        } catch {
+          checks[name]={success:false,stage:'network',http_status:502,error_type:'NETWORK'};
+        }
+      };
+      const blocked=(check: typeof checks[string])=>check.stage==='authentication' ||
+        [401,403,429].includes(check.upstream_status??check.http_status);
+      const localFailure=(check: typeof checks[string])=>!check.success && !blocked(check) &&
+        !check.upstream_status && ['TIMEOUT','NETWORK'].includes(check.error_type??'');
+      const [holdings,valuation]=routes;
+      await probeRead(...holdings);
+      if(blocked(checks.holdings)||isKbGatewayFailure(checks.holdings.upstream_status)||probeSignal.aborted){
+        checks.valuation={success:false,stage:'skipped_upstream_unavailable',http_status:503};
+      }else{
+        await probeRead(...valuation);
+        // A fresh reply from the other route warrants one targeted recovery.
+        if(!probeSignal.aborted){
+          if(checks.valuation.success&&localFailure(checks.holdings))await probeRead(...holdings);
+          else if(checks.holdings.success&&localFailure(checks.valuation))await probeRead(...valuation);
+        }
+      }
+      const success=checks.holdings.success&&checks.valuation.success;
+      return new Response(JSON.stringify({
+        success,stage:success?'ok':'kb_account_probe',checks,checked_at:new Date().toISOString(),
+      }),{status:success?200:503,headers:{...corsHeaders,'Cache-Control':'no-store'}});
+    }
+
     if (url.pathname === "/api/auth/login" && request.method === "POST") {
       if (!env.DASHBOARD_API_KEY) return json({ success: false, message: "DASHBOARD_API_KEY Secret이 설정되지 않았습니다." }, 503);
       let input: { password?: string };
@@ -115,12 +170,87 @@ export default {
       return json({ success: true, token: env.DASHBOARD_API_KEY });
     }
 
-    if ((url.pathname === "/api/news" || url.pathname === "/api/market/research" || url.pathname === "/api/market/disclosures" || url.pathname === "/api/ai/compare" || url.pathname === "/api/kb/auth-check" || url.pathname === "/api/kb/holdings" || url.pathname === "/api/kb/deposit" || url.pathname === "/api/kb/valuation" || url.pathname === "/api/kb/quote" || url.pathname === "/api/kb/search-stocks" || url.pathname === "/api/market/investor-flow" || url.pathname === "/api/market/discover") && request.method === "POST") {
+    if ((url.pathname === "/api/news" || url.pathname === "/api/market/research" || url.pathname === "/api/market/disclosures" || url.pathname === "/api/ai/compare" || url.pathname === "/api/kb/auth-check" || url.pathname === "/api/kb/account-batch" || url.pathname === "/api/kb/holdings" || url.pathname === "/api/kb/deposit" || url.pathname === "/api/kb/valuation" || url.pathname === "/api/kb/quote" || url.pathname === "/api/kb/quotes" || url.pathname === "/api/kb/search-stocks" || url.pathname === "/api/market/investor-flow" || url.pathname === "/api/market/discover" || url.pathname === "/api/paper/backup" || url.pathname === "/api/paper/server" || url.pathname === "/api/notifications" || url.pathname === "/api/live/trial") && request.method === "POST") {
       const authorization = request.headers.get("Authorization") || "";
       if (!env.DASHBOARD_API_KEY || authorization !== `Bearer ${env.DASHBOARD_API_KEY}`) {
         return json({ success: false, message: "로그인이 필요합니다." }, 401);
       }
     }
+    const fromAccountBatch = accountBatchRequests.has(request);
+    // One authenticated request returns the completed account views within the UI deadline.
+    if (url.pathname === "/api/kb/account-batch" && request.method === "POST") {
+      const key=String(env.KB_APP_KEY||'')+'|'+String(env.KB_BASE_URL||'')
+      const result=await runAccountBatch(key,async (route,signal)=>{
+        const subrequest=new Request("https://localhost"+route,{
+          method:"POST",headers:{Authorization:"Bearer "+env.DASHBOARD_API_KEY},signal
+        });
+        accountBatchRequests.add(subrequest);
+        const response=await service.fetch(subrequest,env)
+        const body=await response.json() as Record<string,unknown>
+        return {...body,status:response.status,success:body.success===true}
+      })
+      const last_success = await accountSnapshots(env, result)
+      return new Response(JSON.stringify({...result,last_success}),{
+        headers:{...corsHeaders,"Cache-Control":"no-store","Content-Type":"application/json"}
+      })
+    }
+    if (url.pathname === "/api/live/trial" && request.method === "POST") {
+      let input:unknown;
+      try{input=await request.json();}catch{return json({success:false,message:'요청 형식 오류'},400);}
+      const response=await liveTrialApi(env.PAPER_DB,input,env);
+      const headers=new Headers(response.headers);
+      for(const [key,value] of Object.entries(corsHeaders))headers.set(key,value);
+      return new Response(response.body,{status:response.status,headers});
+    }
+    if (url.pathname === "/api/notifications" && request.method === "POST") {
+      let input: unknown;
+      try { input = await request.json(); }
+      catch { return json({success:false,message:"알림 요청 형식 오류"},400); }
+      const response = await handleNotifications(env,input);
+      const headers = new Headers(response.headers);
+      for(const [name,value] of Object.entries(corsHeaders))headers.set(name,value);
+      return new Response(response.body,{status:response.status,headers});
+    }
+    if (url.pathname === "/api/paper/server" && request.method === "POST") {
+      let action = "", signature = "", knownRevision = -1;
+      try {
+        const body = await request.json() as {action?:string;signature?:string;revision?:number};
+        action = String(body.action || "");
+        signature = String(body.signature || "").slice(0,800);
+        if (action === 'status' && Number.isSafeInteger(body.revision) && Number(body.revision) >= 0)
+          knownRevision = Number(body.revision);
+      } catch { return json({ success:false, message:"요청 JSON 오류" },400); }
+      const response = await serverPaperApi(env.PAPER_DB,action,signature,knownRevision);
+      if (action === 'status' && response.ok && env.PAPER_DB) {
+        // Do not parse/stringify the full D1 journal twice on every poll.
+        const raw = await response.text();
+        let monitor:unknown = null, available = false;
+        try { monitor = await readServerCronMonitor(env.PAPER_DB); available = true; }
+        catch { /* Monitoring never blocks the paper account read. */ }
+        const extra = ',"cron_observed_at":'+JSON.stringify(new Date().toISOString())+',"cron_monitor_available":'+JSON.stringify(available)+
+          (available ? ',"cron":'+JSON.stringify(monitor) : '');
+        return new Response(raw.slice(0,-1)+extra+'}', {status:200,
+          headers:{...corsHeaders,'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'}});
+      }
+      if (action === 'heartbeat' && response.ok && env.PAPER_DB) {
+        try {
+          const lastTick=await readServerCronLastTick(env.PAPER_DB);
+          const status=await response.json() as Record<string,unknown>;
+          return json({...status,cron_latest_tick:lastTick,cron_observed_at:new Date().toISOString()});
+        } catch { /* Keep the account heartbeat available when monitoring is unavailable. */ }
+      }
+      const headers = new Headers(response.headers);
+      for (const [k,v] of Object.entries(corsHeaders)) headers.set(k,v);
+      return new Response(response.body,{status:response.status,headers});
+    }
+    if (url.pathname === "/api/paper/backup" && request.method === "POST") {
+      const response = await paperBackupRoute(request, env.PAPER_DB);
+      const headers = new Headers(response.headers);
+      for (const [key, val] of Object.entries(corsHeaders)) headers.set(key, val);
+      headers.set("Cache-Control", "no-store");
+      return new Response(response.body, { status: response.status, headers });
+    }
+
     if (url.pathname === "/api/kb/auth-check" && request.method === "POST") {
       if (!env.KB_APP_KEY || !env.KB_APP_SECRET) {
         return json({
@@ -144,7 +274,7 @@ export default {
 
       let response: Response;
       try {
-        response = await fetchKbToken(env, baseUrl, {
+        response = await fetchKbObserved(`${baseUrl}/oauth2/token`, {
           method: "POST",
           body: JSON.stringify(payload),
           signal: AbortSignal.timeout(15000),
@@ -206,95 +336,21 @@ export default {
       }
 
       const baseUrl = (env.KB_BASE_URL || "https://developer.kbsec.com:32484").replace(/\/$/, "");
-      let tokenResponse: Response;
-      try {
-        tokenResponse = await fetchKbToken(env, baseUrl, {
-          method: "POST",
-          body: JSON.stringify({
-            dataHeader: { ipAddr: "127.0.0.1", macAddr: "00:00:00:00:00:00" },
-            dataBody: {
-              appKey: env.KB_APP_KEY,
-              appSecret: env.KB_APP_SECRET,
-              grantType: "client_credentials",
-            },
-          }),
-          signal: AbortSignal.timeout(15000),
-        });
-      } catch (error) {
-        return json({
-          success: false,
-          stage: "token_network",
-          message: error instanceof Error ? error.message.slice(0, 250) : "KB 토큰 서버 연결 실패",
-        }, 502);
+      let accessToken: string;
+      try { accessToken = await getKbAccessToken(env); }
+      catch (error) { return json({ success: false, stage: "authentication",
+        http_status: error instanceof KbAuthError ? error.upstreamStatus : undefined,
+        message: error instanceof KbAuthError ? error.message : "KB 인증 실패" }, 502); }
+      const checked=await readKbAccountJson(`${baseUrl}/api/v1/ssqm1801`,
+        {Authorization:`Bearer ${accessToken}`,"Content-Type":"application/json"},{dataHeader:{ipAddr:"127.0.0.1",macAddr:"00:00:00:00:00:00"},dataBody:{mkt_tm_ccd:"1",nxt_key:"",inq_clsf:"0",is_no:""}},request.signal,!fromAccountBatch,
+        fromAccountBatch ? accountRead(env.KB_MARKET_EGRESS, { holdingsBackupDelayMs:1_500, directTimeoutMs:8_000 }) : undefined);
+      if(!checked.success){
+        return json({success:false,stage:"holdings_response",http_status:checked.status,
+          error_type:checked.issue,content_type:checked.contentType,retried:checked.retried,
+          message:"KB 보유주식 응답 오류 · "+checked.issue+
+            (checked.status?" (KB HTTP "+checked.status+")":"")},502);
       }
-
-      let tokenResult: unknown;
-      try {
-        tokenResult = await tokenResponse.json();
-      } catch {
-        return json({ success: false, stage: "token_response", message: "KB 토큰 응답이 JSON이 아닙니다." }, 502);
-      }
-
-      const tokenBody = tokenResult && typeof tokenResult === "object"
-        ? (tokenResult as Record<string, unknown>).dataBody
-        : undefined;
-      const tokenData = tokenBody && typeof tokenBody === "object"
-        ? tokenBody as Record<string, unknown>
-        : {};
-      const accessToken = tokenData.access_token;
-
-      if (!tokenResponse.ok || typeof accessToken !== "string" || !accessToken) {
-        return json({
-          success: false,
-          stage: "authentication",
-          http_status: tokenResponse.status,
-          message: getKbErrorMessage(tokenResult),
-        }, 502);
-      }
-
-      let holdingsResponse: Response;
-      try {
-        holdingsResponse = await fetch(`${baseUrl}/api/v1/ssqm1801`, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            dataHeader: { ipAddr: "127.0.0.1", macAddr: "00:00:00:00:00:00" },
-            dataBody: { mkt_tm_ccd: "1", nxt_key: "", inq_clsf: "0", is_no: "" },
-          }),
-          signal: AbortSignal.timeout(20000),
-        });
-      } catch (error) {
-        return json({
-          success: false,
-          stage: "holdings_network",
-          message: error instanceof Error ? error.message.slice(0, 250) : "보유주식 API 연결 실패",
-        }, 502);
-      }
-
-      let holdingsResult: unknown;
-      try {
-        holdingsResult = await holdingsResponse.json();
-      } catch {
-        return json({
-          success: false,
-          stage: "holdings_response",
-          http_status: holdingsResponse.status,
-          message: "KB 보유주식 응답이 JSON이 아닙니다.",
-        }, 502);
-      }
-
-      if (!holdingsResponse.ok) {
-        return json({
-          success: false,
-          stage: "holdings",
-          http_status: holdingsResponse.status,
-          message: getKbErrorMessage(holdingsResult),
-        }, 502);
-      }
-
+      const holdingsResult=checked.data;
       return json({
         success: true,
         api: "SSQM1801",
@@ -310,48 +366,21 @@ export default {
         return json({ success: false, message: "KB_APP_KEY 또는 KB_APP_SECRET이 설정되지 않았습니다." }, 503);
       }
       const baseUrl = (env.KB_BASE_URL || "https://developer.kbsec.com:32484").replace(/\/$/, "");
-      let tokenResponse: Response;
-      try {
-        tokenResponse = await fetchKbToken(env, baseUrl, {
-          method: "POST",
-          body: JSON.stringify({
-            dataHeader: { ipAddr: "127.0.0.1", macAddr: "00:00:00:00:00:00" },
-            dataBody: { appKey: env.KB_APP_KEY, appSecret: env.KB_APP_SECRET, grantType: "client_credentials" },
-          }),
-          signal: AbortSignal.timeout(15000),
-        });
-      } catch (error) {
-        return json({ success: false, stage: "token_network", message: error instanceof Error ? error.message.slice(0, 250) : "KB 토큰 서버 연결 실패" }, 502);
+      let accessToken: string;
+      try { accessToken = await getKbAccessToken(env); }
+      catch (error) { return json({ success: false, stage: "authentication",
+        http_status: error instanceof KbAuthError ? error.upstreamStatus : undefined,
+        message: error instanceof KbAuthError ? error.message : "KB 인증 실패" }, 502); }
+      const checked=await readKbAccountJson(`${baseUrl}/api/v1/ssqm0004`,
+        {Authorization:`Bearer ${accessToken}`,"Content-Type":"application/json"},{dataHeader:{ipAddr:"127.0.0.1",macAddr:"00:00:00:00:00:00"},dataBody:{}},request.signal,!fromAccountBatch,
+        fromAccountBatch ? accountRead(env.KB_MARKET_EGRESS, { directTimeoutMs:8_000 }) : undefined);
+      if(!checked.success){
+        return json({success:false,stage:"deposit_response",http_status:checked.status,
+          error_type:checked.issue,content_type:checked.contentType,retried:checked.retried,
+          message:"KB 예수금 응답 오류 · "+checked.issue+
+            (checked.status?" (KB HTTP "+checked.status+")":"")},502);
       }
-      let tokenResult: unknown;
-      try { tokenResult = await tokenResponse.json(); }
-      catch { return json({ success: false, stage: "token_response", message: "KB 토큰 응답이 JSON이 아닙니다." }, 502); }
-      const tokenBody = tokenResult && typeof tokenResult === "object" ? (tokenResult as Record<string, unknown>).dataBody : undefined;
-      const tokenData = tokenBody && typeof tokenBody === "object" ? tokenBody as Record<string, unknown> : {};
-      const accessToken = tokenData.access_token;
-      if (!tokenResponse.ok || typeof accessToken !== "string" || !accessToken) {
-        return json({ success: false, stage: "authentication", http_status: tokenResponse.status, message: getKbErrorMessage(tokenResult) }, 502);
-      }
-      let depositResponse: Response;
-      try {
-        depositResponse = await fetch(`${baseUrl}/api/v1/ssqm0004`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
-          body: JSON.stringify({
-            dataHeader: { ipAddr: "127.0.0.1", macAddr: "00:00:00:00:00:00" },
-            dataBody: {},
-          }),
-          signal: AbortSignal.timeout(20000),
-        });
-      } catch (error) {
-        return json({ success: false, stage: "deposit_network", message: error instanceof Error ? error.message.slice(0, 250) : "예수금 API 연결 실패" }, 502);
-      }
-      let depositResult: unknown;
-      try { depositResult = await depositResponse.json(); }
-      catch { return json({ success: false, stage: "deposit_response", http_status: depositResponse.status, message: "KB 예수금 응답이 JSON이 아닙니다." }, 502); }
-      if (!depositResponse.ok) {
-        return json({ success: false, stage: "deposit", http_status: depositResponse.status, message: getKbErrorMessage(depositResult), data: depositResult }, 502);
-      }
+      const depositResult=checked.data;
       return json({ success: true, api: "SSQM0004", message: "예수금내역 조회 요청이 성공했습니다.", data: depositResult, checked_at: new Date().toISOString() });
     }
 
@@ -359,48 +388,21 @@ export default {
     if (url.pathname === "/api/kb/valuation" && request.method === "POST") {
       if (!env.KB_APP_KEY || !env.KB_APP_SECRET) return json({ success: false, message: "KB_APP_KEY 또는 KB_APP_SECRET이 설정되지 않았습니다." }, 503);
       const baseUrl = (env.KB_BASE_URL || "https://developer.kbsec.com:32484").replace(/\/$/, "");
-      let tokenResponse: Response;
-      try {
-        tokenResponse = await fetchKbToken(env, baseUrl, {
-          method: "POST",
-          body: JSON.stringify({
-            dataHeader: { ipAddr: "127.0.0.1", macAddr: "00:00:00:00:00:00" },
-            dataBody: { appKey: env.KB_APP_KEY, appSecret: env.KB_APP_SECRET, grantType: "client_credentials" },
-          }),
-          signal: AbortSignal.timeout(15000),
-        });
-      } catch (error) {
-        return json({ success: false, stage: "token_network", message: error instanceof Error ? error.message.slice(0, 250) : "KB 토큰 서버 연결 실패" }, 502);
+      let accessToken: string;
+      try { accessToken = await getKbAccessToken(env); }
+      catch (error) { return json({ success: false, stage: "authentication",
+        http_status: error instanceof KbAuthError ? error.upstreamStatus : undefined,
+        message: error instanceof KbAuthError ? error.message : "KB 인증 실패" }, 502); }
+      const checked=await readKbAccountJson(`${baseUrl}/api/v1/ssqm2952`,
+        {Authorization:`Bearer ${accessToken}`,"Content-Type":"application/json"},{dataHeader:{ipAddr:"127.0.0.1",macAddr:"00:00:00:00:00:00"},dataBody:{excg_mktpr_ccd:"A"}},request.signal,!fromAccountBatch,
+        fromAccountBatch ? accountRead(env.KB_MARKET_EGRESS, { directTimeoutMs:8_000 }) : undefined);
+      if(!checked.success){
+        return json({success:false,stage:"valuation_response",http_status:checked.status,
+          error_type:checked.issue,content_type:checked.contentType,retried:checked.retried,
+          message:"KB 계좌자산평가 응답 오류 · "+checked.issue+
+            (checked.status?" (KB HTTP "+checked.status+")":"")},502);
       }
-      let tokenResult: unknown;
-      try { tokenResult = await tokenResponse.json(); }
-      catch { return json({ success: false, stage: "token_response", message: "KB 토큰 응답이 JSON이 아닙니다." }, 502); }
-      const tokenBody = tokenResult && typeof tokenResult === "object" ? (tokenResult as Record<string, unknown>).dataBody : undefined;
-      const tokenData = tokenBody && typeof tokenBody === "object" ? tokenBody as Record<string, unknown> : {};
-      const accessToken = tokenData.access_token;
-      if (!tokenResponse.ok || typeof accessToken !== "string" || !accessToken) {
-        return json({ success: false, stage: "authentication", http_status: tokenResponse.status, message: getKbErrorMessage(tokenResult) }, 502);
-      }
-      let valuationResponse: Response;
-      try {
-        valuationResponse = await fetch(`${baseUrl}/api/v1/ssqm2952`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
-          body: JSON.stringify({
-            dataHeader: { ipAddr: "127.0.0.1", macAddr: "00:00:00:00:00:00" },
-            dataBody: { excg_mktpr_ccd: "A" },
-          }),
-          signal: AbortSignal.timeout(20000),
-        });
-      } catch (error) {
-        return json({ success: false, stage: "valuation_network", message: error instanceof Error ? error.message.slice(0, 250) : "계좌자산평가 API 연결 실패" }, 502);
-      }
-      let valuationResult: unknown;
-      try { valuationResult = await valuationResponse.json(); }
-      catch { return json({ success: false, stage: "valuation_response", http_status: valuationResponse.status, message: "KB 계좌자산평가 응답이 JSON이 아닙니다." }, 502); }
-      if (!valuationResponse.ok) {
-        return json({ success: false, stage: "valuation", http_status: valuationResponse.status, message: getKbErrorMessage(valuationResult), data: valuationResult }, 502);
-      }
+      const valuationResult=checked.data;
       return json({ success: true, api: "SSQM2952", message: "계좌자산평가 조회 요청이 성공했습니다.", data: valuationResult, checked_at: new Date().toISOString() });
     }
 
@@ -436,7 +438,7 @@ export default {
 
       for (const endpoint of urls) {
         try {
-          const response = await fetch(endpoint, {
+          const response = await fetchKbObserved(endpoint, {
             headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0", Referer: "https://m.stock.naver.com/" },
             signal: AbortSignal.timeout(12000),
           });
@@ -478,6 +480,133 @@ export default {
       });
     }
 
+    // One authenticated browser request for up to 5 stocks per 30-second watch cycle.
+    // OAuth is acquired once before issuing price queries. The five outgoing calls
+    // run together so a single slow KB request does not serially delay all symbols.
+    if (url.pathname === "/api/kb/quotes" && request.method === "POST") {
+      if (!env.KB_APP_KEY || !env.KB_APP_SECRET)
+        return json({ success: false, stage: "configuration", message: "KB Open API 자격 정보가 없습니다." }, 503);
+      let body: { stocks?: { code?: string; name?: string }[] };
+      try { body = await request.json() as typeof body; }
+      catch { return json({ success: false, message: "요청 형식이 올바르지 않습니다." }, 400); }
+      const requested = Array.isArray(body.stocks) ? body.stocks : [];
+      if (requested.length === 0 || requested.length > 5) return json({
+        success: false, message: "현재가 감시는 한 번에 1~5개 종목을 조회해야 합니다.",
+      }, 400);
+      const stocks = requested.map(stock => ({
+        code: String(stock?.code || "").trim(),
+        name: String(stock?.name || "").trim().slice(0, 80),
+      }));
+      if (stocks.some(stock => !/^\d{6}$/.test(stock.code)) ||
+          new Set(stocks.map(stock => stock.code)).size !== stocks.length)
+        return json({ success: false, message: "종목코드 오류 또는 중복 입력입니다." }, 400);
+      let accessToken: string;
+      try { accessToken = await getKbAccessToken(env); }
+      catch (error) {
+        const limited = error instanceof KbAuthError && error.rateLimited;
+        return json({ success: false, stage: "authentication", rate_limited: limited,
+          http_status: error instanceof KbAuthError ? error.upstreamStatus : undefined,
+          message: error instanceof KbAuthError ? error.message : "KB 인증 서버 오류" },
+          limited ? 429 : 502);
+      }
+      const baseUrl = kbBaseUrl(env);
+      const retryDeadline = Date.now() + 40_000;
+      const quoteTimeout = cronQuotes ? 8_000 : 20_000;
+      const requestIds = stocks.map(() => crypto.randomUUID());
+      const readQuote = async (index: number, attempt = 1, timeoutMs = quoteTimeout) => {
+        const stock = stocks[index];
+        try {
+          const response = await marketRead(baseUrl + "/api/v1/ivu10140", {
+            method: "POST",
+            headers: { Authorization: "bearer " + accessToken,
+              appKey: env.KB_APP_KEY!, "Content-Type": "application/json" },
+            body: JSON.stringify({
+              dataHeader: { ipAddr: "127.0.0.1", macAddr: "00:00:00:00:00:00" },
+              dataBody: { excg_clsf: "1", shrt_cd: stock.code },
+            }),
+          }, {requestId:requestIds[index],attempt}, timeoutMs, marketEgress, cronQuotes ? 750 : 0);
+          let data: any;
+          try { data = await response.json(); }
+          catch { return { code: stock.code, name: stock.name,
+            price: null, checked_at: "", error: response.ok ? "KB 현재가 응답 형식 오류" : "KB 현재가 HTTP " + response.status,
+            upstream_status: response.status, rate_limited: response.status === 429, token_expired: [401, 403].includes(response.status) }; }
+          const resultCode = String(data?.dataHeader?.resultCode ?? "");
+          const apiFailure = resultCode && !["0", "0000", "200"].includes(resultCode);
+          const failed = !response.ok || !!apiFailure;
+          const diagnostic = failed ? getKbErrorMessage(data).slice(0, 180) : "";
+          const rateLimited = response.status === 429 ||
+            /호출.{0,12}(초과|제한)|과다.{0,7}요청|rate.?limit|too many|429/i.test(diagnostic);
+          const tokenExpired = response.status === 401 || response.status === 403 ||
+            /토큰.{0,12}(만료|인증)|인증.{0,12}실패|invalid.{0,6}token/i.test(diagnostic);
+          if (failed) return {
+            code: stock.code, name: stock.name, price: null, checked_at: "",
+            error: rateLimited ? "KB API 호출 제한" :
+              tokenExpired ? "KB 인증 만료" : ("KB 응답 오류 HTTP " + response.status + " · " + diagnostic),
+            upstream_status: response.status, rate_limited: rateLimited, token_expired: tokenExpired,
+          };
+          const payload = data?.dataBody || {};
+          const raw = kbQuotePrice(payload);
+          const parsed = raw == null ? NaN : Number(String(raw).replace(/,/g, ""));
+          const good = Number.isFinite(parsed) && parsed > 0;
+          if (good) cronQuotes?.set(stock.code, { payload, receivedAt: Date.now() });
+          return {
+            code: stock.code, name: stock.name,
+            price: good ? parsed : null,
+            checked_at: good ? new Date().toISOString() : "",
+            error: good ? "" : "KB 현재가 필드 확인 실패",
+            rate_limited: false, token_expired: false,
+          };
+        } catch (error) {
+          const timedOut = error instanceof Error && /abort|timeout/i.test(error.name + " " + error.message);
+          return {
+            code: stock.code, name: stock.name, price: null, checked_at: "",
+            error: timedOut ? "KB 현재가 응답 시간 초과" : "KB 현재가 서버 연결 실패",
+            transport_error: timedOut ? "timeout" : "network",
+            rate_limited: false, token_expired: false,
+          };
+        }
+      };
+      const results: Awaited<ReturnType<typeof readQuote>>[] = [];
+      const readInOrder = async (indices: number[], read: typeof readQuote) => {
+        let next = 0;
+        const readRemaining = async () => {
+          while (next < indices.length) {
+            const index = indices[next++];
+            results[index] = await read(index);
+          }
+        };
+        const parallel = cronQuotes ? 2 : indices.length;
+        await Promise.all(Array.from({length: Math.min(indices.length, parallel)}, readRemaining));
+      };
+      await readInOrder(stocks.map((_, index) => index), readQuote);
+      const failed = results.flatMap((item,index) => isKbGatewayFailure(item.upstream_status) || item.transport_error ? [index] : []);
+      if (failed.length && !results.some(item => item.rate_limited || item.token_expired)) {
+        // Retry a single failed symbol first, to avoid a second burst during an outage.
+        // Do not use stale quotes or re-request any successful symbol.
+        const [probe,...remaining] = failed;
+        const retry = (index: number) => {
+          const timeLeft = retryDeadline - Date.now();
+          if (timeLeft < 2_000) return Promise.resolve(results[index]);
+          return readQuote(index, 2, Math.min(timeLeft, quoteTimeout));
+        };
+        const partialServerSuccess=!!cronQuotes && results.some(item=>item.price!==null);
+        results[probe] = await retry(probe);
+        if (!results[probe].rate_limited && !results[probe].token_expired &&
+            (results[probe].price !== null || partialServerSuccess)) {
+          await readInOrder(remaining, retry);
+        }
+      }
+      if (results.some(item => item.token_expired || item.rate_limited)) cronQuotes?.clear();
+      if (results.some(item => item.upstream_status === 401)) await revokeKbAccessToken(env,accessToken);
+      else if (results.some(item => item.token_expired)) clearKbAccessToken(accessToken);
+      return Response.json({
+        success: true, requested: stocks.length, checked_at: new Date().toISOString(),
+        received: results.filter(item => item.price !== null).length,
+        rate_limited: results.some(item => item.rate_limited),
+        token_expired: results.some(item => item.token_expired), results,
+      }, { headers: { ...corsHeaders, "Cache-Control": "no-store" } });
+    }
+
     if (url.pathname === "/api/kb/quote" && request.method === "POST") {
       if (!env.KB_APP_KEY || !env.KB_APP_SECRET) return json({ success: false, message: "KB_APP_KEY 또는 KB_APP_SECRET이 설정되지 않았습니다." }, 503);
       let input: { code?: string; exchange?: string };
@@ -487,24 +616,15 @@ export default {
       const exchange = String(input.exchange || "1");
       if (!/^\d{6}$/.test(code)) return json({ success: false, message: "종목코드는 6자리 숫자여야 합니다." }, 400);
       if (!["0", "1", "2"].includes(exchange)) return json({ success: false, message: "거래소 구분은 0(통합), 1(KRX), 2(NXT)만 가능합니다." }, 400);
-      const baseUrl = (env.KB_BASE_URL || "https://developer.kbsec.com:32484").replace(/\/$/, "");
-      let tokenResponse: Response;
-      try {
-        tokenResponse = await fetchKbToken(env, baseUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ dataHeader: { ipAddr: "", macAddr: "" }, dataBody: { appKey: env.KB_APP_KEY, appSecret: env.KB_APP_SECRET, grantType: "client_credentials" } }),
-          signal: AbortSignal.timeout(15000),
-        });
-      } catch (error) { return json({ success: false, stage: "token_network", message: error instanceof Error ? error.message.slice(0, 250) : "KB 토큰 서버 연결 실패" }, 502); }
-      let tokenResult: any;
-      try { tokenResult = await tokenResponse.json(); }
-      catch { return json({ success: false, stage: "token_response", message: "KB 토큰 응답이 JSON이 아닙니다." }, 502); }
-      const accessToken = tokenResult?.dataBody?.access_token;
-      if (!tokenResponse.ok || typeof accessToken !== "string" || !accessToken) return json({ success: false, stage: "authentication", http_status: tokenResponse.status, message: getKbErrorMessage(tokenResult) }, 502);
+      const baseUrl = kbBaseUrl(env);
+      let accessToken: string;
+      try { accessToken = await getKbAccessToken(env); }
+      catch (error) { return json({ success: false, stage: "authentication",
+        http_status: error instanceof KbAuthError ? error.upstreamStatus : undefined,
+        message: error instanceof KbAuthError ? error.message : "KB 인증 실패" }, 502); }
       let quoteResponse: Response;
       try {
-        quoteResponse = await fetch(`${baseUrl}/api/v1/ivu10140`, {
+        quoteResponse = await fetchKbObserved(`${baseUrl}/api/v1/ivu10140`, {
           method: "POST",
           headers: { Authorization: `bearer ${accessToken}`, appKey: env.KB_APP_KEY, "Content-Type": "application/json" },
           body: JSON.stringify({ dataHeader: { ipAddr: "127.0.0.1", macAddr: "00:00:00:00:00:00" }, dataBody: { excg_clsf: exchange, shrt_cd: code } }),
@@ -517,10 +637,12 @@ export default {
       const header = quoteResult?.dataHeader || {};
       const resultCode = String(header.resultCode ?? "");
       if (!quoteResponse.ok || (resultCode && !["0", "0000", "200"].includes(resultCode))) {
+        if (quoteResponse.status === 401) await revokeKbAccessToken(env,accessToken);
+        else if (quoteResponse.status === 403) clearKbAccessToken(accessToken);
         return json({ success: false, stage: "quote", http_status: quoteResponse.status, message: getKbErrorMessage(quoteResult) }, 502);
       }
       const body = quoteResult?.dataBody || {};
-      const rawPrice = body.now_prc ?? body.stck_prpr ?? body.cur_prc ?? body.current_price ?? body.price ?? body.last_price ?? body.prpr ?? null;
+      const rawPrice = kbQuotePrice(body) ?? null;
       const price = rawPrice == null ? null : Number(String(rawPrice).replace(/,/g, ""));
       return json({
         success: true,
@@ -545,7 +667,7 @@ export default {
       const endpoint = "https://raw.githubusercontent.com/james-brand/korea-market-data/main/data/foreign-flows-aggregates.csv";
       const diagnostics: string[] = [];
       try {
-        const response = await fetch(endpoint, {
+        const response = await fetchKbObserved(endpoint, {
           headers: { Accept: "text/csv", "User-Agent": "kb-ai-trader/0.1" },
           signal: AbortSignal.timeout(15000),
           cf: { cacheTtl: 300, cacheEverything: true },
@@ -594,16 +716,25 @@ export default {
           success: false, message: "수급 데이터의 유효 종목이 1,000개 미만이라 후보 탐색을 중단합니다.",
           diagnostics: ["유효 종목 " + rows.length, "자료 기준일 " + asOf],
         }, 502);
+        // Stage one surveys every valid stock IN THIS PUBLIC SOURCE, then
+        // interleaves multiple daily-flow rankings before KB intraday verification.
+        // Do NOT claim KRX-complete intraday market coverage.
+        const pools = [
+          { rank: "외국인 5일 순매수", stocks: [...rows].sort((a, b) => b.f5 - a.f5) },
+          { rank: "기관 5일 순매수", stocks: [...rows].sort((a, b) => b.i5 - a.i5) },
+          { rank: "외국인 1일 순매수", stocks: [...rows].sort((a, b) => b.f1 - a.f1) },
+        ];
         const found = new Map<string, { code: string; name: string; rankSource: string }>();
-        const add = (array: Row[], label: string, count: number) => {
-          for (const item of array.slice(0, count)) {
-            if (!found.has(item.code)) found.set(item.code, { code: item.code, name: item.name, rankSource: label });
+        for (let position = 0; position < rows.length && found.size < 150; position++) {
+          for (const pool of pools) {
+            const item = pool.stocks[position];
+            if (item && !found.has(item.code)) found.set(item.code, {
+              code: item.code, name: item.name, rankSource: pool.rank,
+            });
+            if (found.size >= 150) break;
           }
-        };
-        add([...rows].sort((a, b) => b.f5 - a.f5), "외국인 5일 순매수", 40);
-        add([...rows].sort((a, b) => b.i5 - a.i5), "기관 5일 순매수", 30);
-        add([...rows].sort((a, b) => b.f1 - a.f1), "외국인 1일 순매수", 30);
-        const candidates = [...found.values()].slice(0, 80);
+        }
+        const candidates = [...found.values()];
         diagnostics.push("공개 자료 내 유효 종목 " + rows.length, "수급 자료 기준일 " + asOf, "후보 " + candidates.length);
         return json({
           success: true, candidates, count: candidates.length, universe_count: rows.length, checked_at: new Date().toISOString(),
@@ -621,75 +752,198 @@ export default {
 
     if (url.pathname === "/api/market/investor-flow" && request.method === "POST") {
       if (!env.KB_APP_KEY || !env.KB_APP_SECRET) return json({ success: false, message: "KB_APP_KEY 또는 KB_APP_SECRET이 설정되지 않았습니다." }, 503);
-      let input: { stocks?: { code?: string; name?: string }[] };
-      try { input = await request.json() as { stocks?: { code?: string; name?: string }[] }; }
+      type ScanStock = { code?: string; name?: string; prior?: {
+        quote?: Record<string, unknown>; investor?: Record<string, unknown>;
+        quoteReceivedAt?: number; investorReceivedAt?: number;
+      }};
+      let input: { stocks?: ScanStock[]; stopOnUpstream?: boolean };
+      try { input = await request.json() as typeof input; }
       catch { return json({ success: false, message: "요청 형식이 올바르지 않습니다." }, 400); }
+      const scheduledScan = !!cronQuotes && input.stopOnUpstream === true;
       const stocks = (Array.isArray(input.stocks) ? input.stocks : [])
-        .map(item => ({ code: String(item.code || "").trim(), name: String(item.name || "").trim() }))
+        .map(item => ({ code: String(item.code || "").trim(), name: String(item.name || "").trim(),
+          prior: scheduledScan ? item.prior : undefined }))
         .filter(item => /^\d{6}$/.test(item.code))
         .filter((item, index, all) => all.findIndex(other => other.code === item.code) === index)
         .slice(0, 10);
       if (!stocks.length) return json({ success: false, message: "종목코드 6자리인 보유 종목 또는 관심 종목을 1개 이상 전달해 주세요." }, 400);
 
-      const baseUrl = (env.KB_BASE_URL || "https://developer.kbsec.com:32484").replace(/\/$/, "");
-      let tokenResponse: Response;
-      try {
-        tokenResponse = await fetchKbToken(env, baseUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ dataHeader: { ipAddr: "", macAddr: "" }, dataBody: { appKey: env.KB_APP_KEY, appSecret: env.KB_APP_SECRET, grantType: "client_credentials" } }),
-          signal: AbortSignal.timeout(15000),
-        });
-      } catch (error) {
-        return json({ success: false, stage: "token_network", message: error instanceof Error ? error.message.slice(0, 200) : "KB 토큰 서버 연결 실패" }, 502);
-      }
-      let tokenResult: any;
-      try { tokenResult = await tokenResponse.json(); }
-      catch { return json({ success: false, stage: "token_response", message: "KB 토큰 응답이 JSON이 아닙니다." }, 502); }
-      const accessToken = tokenResult?.dataBody?.access_token;
-      if (!tokenResponse.ok || typeof accessToken !== "string" || !accessToken) {
-        return json({ success: false, stage: "authentication", message: getKbErrorMessage(tokenResult) }, 502);
-      }
+      const baseUrl = kbBaseUrl(env);
+      let accessToken: string;
+      try { accessToken = await getKbAccessToken(env); }
+      catch (error) { return json({ success: false, stage: "authentication",
+        http_status: error instanceof KbAuthError ? error.upstreamStatus : undefined,
+        message: error instanceof KbAuthError ? error.message : "KB 인증 실패" }, 502); }
 
-      const results = [];
-      for (const stock of stocks) {
+      const results: Array<{price:number|null; [key:string]:unknown}> = [];
+      const unavailable = (message: string, status?: number) => {
+        if (![401, 403, 429].includes(status ?? 0) &&
+            results.some(item => (item.price !== null && Number.isFinite(item.price) && item.price > 0) ||
+              (scheduledScan && item.investorReceivedAt !== undefined))) {
+          return json({ success: true, partial: true, results, message });
+        }
+        return json({ success: false, stage: "kb_upstream", message }, 502);
+      };
+      const scanDeadline = Date.now() + 45_000;
+      // One recovery attempt per read batch. A persistent outage still stops the scan.
+      let retryAvailable = input.stopOnUpstream === true;
+      const firstReadLimit = marketEgress ? 8_000 : 15_000;
+      const retryLimit = 8_000;
+      const canRetry = () => {
+        const retryBudget = scheduledScan ? retryLimit + 1_000 : retryLimit + firstReadLimit;
+        return !abortScan && retryAvailable && scanDeadline - Date.now() >= retryBudget;
+      };
+      class KbScanDeadlineReached extends Error {}
+      class KbScanResponseFormatError extends Error {}
+      const recoverableRead = (error: unknown) =>
+        isKbReadTransportFailure(error) || error instanceof KbScanResponseFormatError;
+      const readFailureMessage = (error: unknown, kind: string) =>
+        error instanceof KbScanDeadlineReached ? "정밀검사 시간 한도 도달 · " + kind + " 미조회" :
+        kind + (error instanceof KbScanResponseFormatError ? " 응답 JSON 형식 오류" :
+          error instanceof Error && ['AbortError','TimeoutError'].includes(error.name)
+            ? " 타임아웃" : " 연결 또는 응답 오류");
+      const readFlow = async (endpoint: string, init: RequestInit) => {
+        const requestId = crypto.randomUUID();
+        const timeout = (limit: number) => {
+          if (input.stopOnUpstream !== true) return limit;
+          const remaining = scanDeadline - Date.now();
+          if (remaining <= 0) throw new KbScanDeadlineReached();
+          return Math.min(limit, remaining);
+        };
+        const read = async (attempt: number, limit: number) => {
+          const kbTimeout = timeout(limit);
+          // Give the binding time to return the KB timeout result within the scan deadline.
+          const bindingGrace = Math.min(1_000, Math.max(0, scanDeadline-Date.now()-kbTimeout));
+          const response = await marketRead(endpoint, init, {requestId,attempt}, kbTimeout, marketEgress, bindingGrace);
+          if (!response.ok || input.stopOnUpstream !== true) return {response};
+          try {
+            return {response, data: await response.json() as any};
+          } catch (error) {
+            if (error instanceof SyntaxError) {
+              console.log(JSON.stringify({event:'kb_scan_invalid_json',request_id:requestId,
+                attempt,path:new URL(endpoint).pathname,status:response.status}));
+              throw new KbScanResponseFormatError();
+            }
+            throw error;
+          }
+        };
+        try {
+          const result = await read(1, firstReadLimit);
+          if (!canRetry() || !isKbGatewayFailure(result.response.status)) return result;
+          retryAvailable = false;
+          await result.response.body?.cancel().catch(()=>{});
+          if (abortScan) return result;
+        } catch (error) {
+          if (!canRetry() || !recoverableRead(error)) throw error;
+          retryAvailable = false;
+        }
+        return read(2, retryLimit);
+      };
+      let skippedMessage = "";
+      const canSkip = () => scheduledScan || (!!marketEgress && !skippedMessage && Date.now() < scanDeadline);
+      const fresh = (time?: number): time is number =>
+        typeof time === "number" && Date.now() - time >= 0 && Date.now() - time < 180_000;
+      let abortScan: { message: string; status: number } | undefined;
+      const readStock = async (stock: (typeof stocks)[number]) => {
         const headers = { Authorization: `bearer ${accessToken}`, appKey: env.KB_APP_KEY, "Content-Type": "application/json" };
         let quote: any = null;
         let investor: any = null;
+        let quoteReceivedAt: number | undefined;
+        let investorReceivedAt: number | undefined;
         let quoteError = "";
         let investorError = "";
-        try {
-          const response = await fetch(`${baseUrl}/api/v1/ivu10140`, {
+        let stopAfterStock = false;
+        const priorQuote = input.stopOnUpstream === true ? cronQuotes?.get(stock.code) : undefined;
+        const quoteAge = priorQuote ? Date.now() - priorQuote.receivedAt : -1;
+        if (stock.prior?.quote && Number(String(kbQuotePrice(stock.prior.quote) ?? "").replaceAll(",", "")) > 0 && fresh(stock.prior.quoteReceivedAt)) {
+          quote = stock.prior.quote;
+          quoteReceivedAt = stock.prior.quoteReceivedAt;
+        } else if (priorQuote && quoteAge >= 0 && quoteAge < 60_000) {
+          quote = priorQuote.payload;
+          quoteReceivedAt = priorQuote.receivedAt;
+        } else try {
+          const {response, data: parsed} = await readFlow(`${baseUrl}/api/v1/ivu10140`, {
             method: "POST", headers,
             body: JSON.stringify({ dataHeader: { ipAddr: "127.0.0.1", macAddr: "00:00:00:00:00:00" }, dataBody: { excg_clsf: "1", shrt_cd: stock.code } }),
-            signal: AbortSignal.timeout(15000),
           });
-          const data = await response.json() as any;
-          if (response.ok && ["", "0", "0000", "200"].includes(String(data?.dataHeader?.resultCode ?? ""))) quote = data?.dataBody || {};
-          else quoteError = getKbErrorMessage(data);
-        } catch (error) { quoteError = error instanceof Error ? error.message.slice(0, 160) : "현재가 조회 실패"; }
+          if (input.stopOnUpstream === true && [401, 403, 429, 502, 503, 504, 522, 524].includes(response.status)) {
+            const message = "KB 현재가 HTTP " + response.status;
+            if (!isKbGatewayFailure(response.status)) {
+              abortScan ??= { message, status: response.status };
+              await response.body?.cancel().catch(()=>{});
+              return {};
+            }
+            await response.body?.cancel().catch(()=>{});
+            if (!canSkip()) return {failure: message, status: response.status};
+            skippedMessage ||= message;
+            if (!scheduledScan) return {};
+            quoteError = message;
+          } else {
+            const data = parsed === undefined ? await response.json() as any : parsed;
+            if (response.ok && ["", "0", "0000", "200"].includes(String(data?.dataHeader?.resultCode ?? ""))) {
+              quote = data?.dataBody || {};
+              quoteReceivedAt = Date.now();
+            } else quoteError = getKbErrorMessage(data);
+          }
+        } catch (error) {
+          if (input.stopOnUpstream === true) {
+            const message = readFailureMessage(error, "KB 현재가");
+            if (!(recoverableRead(error) || error instanceof KbScanDeadlineReached) || !canSkip()) return {failure: message};
+            skippedMessage ||= message;
+            if (!scheduledScan) return {};
+            quoteError = message;
+          } else quoteError = error instanceof Error ? error.message.slice(0, 160) : "현재가 조회 실패";
+        }
 
-        try {
+        if (abortScan) return {};
+        if (stock.prior?.investor && fresh(stock.prior.investorReceivedAt)) {
+          investor = stock.prior.investor;
+          investorReceivedAt = stock.prior.investorReceivedAt;
+        } else try {
           const today = new Date(Date.now() + 9 * 60 * 60 * 1000);
           const endDate = today.toISOString().slice(0, 10).replace(/-/g, "");
           const start = new Date(today.getTime() - 6 * 24 * 60 * 60 * 1000);
           const startDate = start.toISOString().slice(0, 10).replace(/-/g, "");
-          const response = await fetch(`${baseUrl}/api/v1/ivu10430`, {
+          const {response, data: parsed} = await readFlow(`${baseUrl}/api/v1/ivu10430`, {
             method: "POST", headers,
             body: JSON.stringify({ dataHeader: { ipAddr: "127.0.0.1", macAddr: "00:00:00:00:00:00" }, dataBody: { excg_clsf: "1", is_cd: stock.code, strt_dt: startDate, end_dt: endDate, amt_q_clsf: "2", trd_clsf: "1", acml_clsf: "0" } }),
-            signal: AbortSignal.timeout(15000),
           });
-          const data = await response.json() as any;
-          if (response.ok && ["", "0", "0000", "200"].includes(String(data?.dataHeader?.resultCode ?? ""))) investor = data?.dataBody || {};
-          else investorError = getKbErrorMessage(data);
-        } catch (error) { investorError = error instanceof Error ? error.message.slice(0, 160) : "투자자 동향 조회 실패"; }
+          if (input.stopOnUpstream === true && [401, 403, 429, 502, 503, 504, 522, 524].includes(response.status)) {
+            const message = "KB 수급 HTTP " + response.status;
+            if (!isKbGatewayFailure(response.status)) {
+              abortScan ??= { message, status: response.status };
+              await response.body?.cancel().catch(()=>{});
+              return {};
+            }
+            await response.body?.cancel().catch(()=>{});
+            stopAfterStock = !canSkip();
+            investorError = message;
+            skippedMessage ||= message;
+          } else {
+            const data = parsed === undefined ? await response.json() as any : parsed;
+            if (response.ok && ["", "0", "0000", "200"].includes(String(data?.dataHeader?.resultCode ?? ""))) {
+              investor = data?.dataBody || {};
+              if (scheduledScan && (!data?.dataBody || typeof data.dataBody !== "object" || Array.isArray(data.dataBody))) {
+                investorError = "KB 수급 데이터 없음";
+              } else investorReceivedAt = Date.now();
+            } else investorError = getKbErrorMessage(data);
+          }
+        } catch (error) {
+          if (input.stopOnUpstream === true) {
+            const message = readFailureMessage(error, "KB 수급");
+            if (!(recoverableRead(error) || error instanceof KbScanDeadlineReached)) return {failure: message};
+            stopAfterStock = !canSkip();
+            investorError = message;
+            skippedMessage ||= message;
+          } else investorError = error instanceof Error ? error.message.slice(0, 160) : "투자자 동향 조회 실패";
+        }
 
         const toNumber = (value: unknown): number | null => {
           if (value == null || String(value).trim() === "") return null;
           const parsed = Number(String(value).replace(/,/g, "").trim());
           return Number.isFinite(parsed) ? parsed : null;
         };
-        const rawPrice = toNumber(quote?.now_prc ?? quote?.stck_prpr ?? quote?.cur_prc ?? quote?.current_price ?? quote?.price);
+        const rawPrice = toNumber(kbQuotePrice(quote));
         const previousClose = toNumber(quote?.bdy_cls_prc);
         const change = rawPrice != null && previousClose != null
           ? rawPrice - previousClose
@@ -700,7 +954,7 @@ export default {
         const tradeValue = averagePrice != null && volume != null
           ? Math.round(averagePrice * volume)
           : null;
-        results.push({
+        return {result: {
           code: stock.code,
           name: quote?.is_nm || quote?.hts_kor_is_nm || stock.name || stock.code,
           price: rawPrice,
@@ -720,19 +974,87 @@ export default {
           investor,
           quoteError,
           investorError,
-        });
+          ...(scheduledScan ? {
+            quoteReceivedAt: rawPrice !== null && rawPrice > 0 ? quoteReceivedAt : undefined,
+            investorReceivedAt,
+          } : {}),
+        }, stopAfterStock};
+      };
+      if (scheduledScan) {
+        // Keep two reads in flight without waiting for the slower member of a fixed pair.
+        const outcomes: Array<Awaited<ReturnType<typeof readStock>> | undefined> = [];
+        let nextStock = 0;
+        let stop = false;
+        const readRemaining = async () => {
+          while (!abortScan && !stop && nextStock < stocks.length) {
+            if (Date.now() >= scanDeadline) {
+              skippedMessage ||= "정밀검사 시간 한도 도달 · 남은 종목 미조회";
+              return;
+            }
+            const index = nextStock++;
+            const outcome = await readStock(stocks[index]);
+            outcomes[index] = outcome;
+            if (outcome.failure || outcome.stopAfterStock) stop = true;
+          }
+        };
+        await Promise.all([readRemaining(), readRemaining()]);
+        if (!abortScan) {
+          for (const item of outcomes) {
+            if (item?.result) results.push(item.result);
+            if (item?.failure) skippedMessage ||= item.failure;
+          }
+        }
+      } else {
+        for (const stock of stocks) {
+          const item = await readStock(stock);
+          if (abortScan) break;
+          if (item.result) results.push(item.result);
+          if (item.failure) return unavailable(item.failure, item.status);
+          if (item.stopAfterStock) break;
+        }
       }
+      if (abortScan) {
+        const { message, status } = abortScan;
+        if (status === 401) await revokeKbAccessToken(env,accessToken);
+        else if (status === 403) clearKbAccessToken(accessToken);
+        return unavailable(message, status);
+      }
+      if (skippedMessage) return unavailable(skippedMessage);
       return json({ success: true, api: ["IVU10140", "IVU10430"], requested: stocks.length, results, checked_at: new Date().toISOString(), period: "최근 7일" });
     }
 
     if (url.pathname === "/api/market/disclosures" && request.method === "POST") {
-      if (!env.DART_API_KEY) return json({ success: false, message: "DART_API_KEY Secret이 설정되지 않았습니다. OpenDART 인증키를 등록해 주세요." }, 503);
+      // Full pagination is used only for trade-risk validation, not ordinary news browsing.
+      let fullScan = false;
+      try { const body = await request.clone().json() as { complete?: boolean }; fullScan = body?.complete === true; }
+      catch { /* legacy empty body */ }
+      if (!env.DART_API_KEY) return json({ success: false, stage: "missing_key", message: "DART_API_KEY Secret이 설정되지 않았습니다. OpenDART 인증키를 등록해 주세요." }, 503);
       const now = new Date();
       const kstNow = new Date(now.getTime() + 9 * 60 * 60 * 1000);
       const ymd = (date: Date) => date.getUTCFullYear() + String(date.getUTCMonth() + 1).padStart(2, "0") + String(date.getUTCDate()).padStart(2, "0");
       const endDate = ymd(kstNow);
       const startDateObj = new Date(kstNow.getTime() - 2 * 24 * 60 * 60 * 1000);
       const startDate = ymd(startDateObj);
+      const formatDisclosures = (combined: Awaited<ReturnType<typeof fetchDartScan>>["combined"]) => combined.map(item => ({
+          company: item.corp_name || "회사명 없음",
+          stock_code: item.stock_code || "",
+          title: item.report_nm || "공시 제목 없음",
+          date: item.rcept_dt || "",
+          receipt_no: item.rcept_no || "",
+          reporter: item.flr_nm || "",
+          remark: item.rm || "",
+          link: item.rcept_no ? "https://dart.fss.or.kr/dsaf001/main.do?rcpNo=" + item.rcept_no : "",
+          listed: Boolean(item.stock_code),
+        })).sort((a, b) => Number(b.date) - Number(a.date));
+      if (fullScan) {
+        const scan = await fetchDartScan(env.DART_API_KEY,startDate,endDate,fetchKbObserved,env.PAPER_DB);
+        return json({
+          success: true, disclosures: formatDisclosures(scan.combined), total_count: scan.total,
+          fetched_count: scan.combined.length, complete: !scan.paginationError,
+          pagination_error: scan.paginationError, date_range: startDate + " ~ " + endDate,
+          checked_at: new Date().toISOString(), source: "금융감독원 OpenDART 공시검색 API",
+        });
+      }
       const params = new URLSearchParams({
         crtfc_key: env.DART_API_KEY,
         bgn_de: startDate,
@@ -744,23 +1066,27 @@ export default {
       });
       let dartStage = "connectivity_probe";
       try {
-        const probeHost = async (target: string) => {
-          try {
-            const probe = await fetch(target, { method: "HEAD", redirect: "manual", signal: AbortSignal.timeout(8000) });
-            return { ok: true, status: probe.status, type: probe.headers.get("content-type") || "" };
-          } catch (probeError) {
-            const name = probeError instanceof Error ? probeError.name : "UnknownError";
-            const cause = probeError && typeof probeError === "object" && "cause" in probeError ? (probeError as { cause?: unknown }).cause : undefined;
-            const code = cause && typeof cause === "object" && "code" in cause ? String((cause as { code?: unknown }).code || "") : "";
-            return { ok: false, error_type: name, cause_code: code || null };
+        // Trade-risk scans validate the actual API response. A probe of the
+        // website root is not a prerequisite for fetching the filings list.
+        {
+          const probeHost = async (target: string) => {
+            try {
+              const probe = await fetchKbObserved(target, { method: "HEAD", redirect: "manual", signal: AbortSignal.timeout(8000) });
+              return { ok: true, status: probe.status, type: probe.headers.get("content-type") || "" };
+            } catch (probeError) {
+              const name = probeError instanceof Error ? probeError.name : "UnknownError";
+              const cause = probeError && typeof probeError === "object" && "cause" in probeError ? (probeError as { cause?: unknown }).cause : undefined;
+              const code = cause && typeof cause === "object" && "code" in cause ? String((cause as { code?: unknown }).code || "") : "";
+              return { ok: false, error_type: name, cause_code: code || null };
+            }
+          };
+          const [dartHostProbe, publicHostProbe] = await Promise.all([
+            probeHost("https://opendart.fss.or.kr/"),
+            probeHost("https://www.google.com/generate_204"),
+          ]);
+          if (!dartHostProbe.ok) {
+            return json({ success: false, stage: "connectivity_probe", error_type: dartHostProbe.error_type, cause_code: dartHostProbe.cause_code, public_host_ok: publicHostProbe.ok, public_host_status: publicHostProbe.status || null, message: "Cloudflare Worker에서 OpenDART 호스트 연결 자체가 실패했습니다. 인증키 문제가 아닌 네트워크/TLS 연결 문제입니다." }, 502);
           }
-        };
-        const [dartHostProbe, publicHostProbe] = await Promise.all([
-          probeHost("https://opendart.fss.or.kr/"),
-          probeHost("https://www.google.com/generate_204"),
-        ]);
-        if (!dartHostProbe.ok) {
-          return json({ success: false, stage: "connectivity_probe", error_type: dartHostProbe.error_type, cause_code: dartHostProbe.cause_code, public_host_ok: publicHostProbe.ok, public_host_status: publicHostProbe.status || null, message: "Cloudflare Worker에서 OpenDART 호스트 연결 자체가 실패했습니다. 인증키 문제가 아닌 네트워크/TLS 연결 문제입니다." }, 502);
         }
         dartStage = "api_fetch";
         let requestUrl = "https://opendart.fss.or.kr/api/list.json?" + params.toString();
@@ -776,7 +1102,7 @@ export default {
             return json({ success: false, stage: "redirect_loop", redirect_status: response?.status || null, redirect_host: currentUrl.hostname, redirect_path: currentUrl.pathname, redirect_count: visitedUrls.size, message: "OpenDART API가 동일 주소로 반복 이동시켜 요청을 중단했습니다. 직전 HTTP 상태와 이동 경로를 확인해야 합니다." }, 502);
           }
           visitedUrls.add(safeCurrentUrl + currentUrl.search.replace(/crtfc_key=[^&]+/, "crtfc_key=[hidden]"));
-          response = await fetch(requestUrl, {
+          response = await fetchKbObserved(requestUrl, {
             headers: {
               "Accept": "application/json",
               "User-Agent": "curl/8.5.0",
@@ -828,21 +1154,15 @@ export default {
         if (result.status !== "000" && result.status !== "013") {
           return json({ success: false, message: "OpenDART 오류 " + (result.status || "미상") + ": " + (result.message || "응답 확인 필요"), status: result.status }, 502);
         }
-        const disclosures = (result.list || []).map(item => ({
-          company: item.corp_name || "회사명 없음",
-          stock_code: item.stock_code || "",
-          title: item.report_nm || "공시 제목 없음",
-          date: item.rcept_dt || "",
-          receipt_no: item.rcept_no || "",
-          reporter: item.flr_nm || "",
-          remark: item.rm || "",
-          link: item.rcept_no ? "https://dart.fss.or.kr/dsaf001/main.do?rcpNo=" + item.rcept_no : "",
-          listed: Boolean(item.stock_code),
-        })).sort((a, b) => Number(b.date) - Number(a.date));
+        const totalReported = Number(result.total_count || 0);
+        const disclosures = formatDisclosures(result.list || []);
         return json({
           success: true,
           disclosures,
-          total_count: result.total_count || disclosures.length,
+          total_count: totalReported,
+          fetched_count: disclosures.length,
+          complete: disclosures.length >= totalReported,
+          pagination_error: null,
           date_range: startDate + " ~ " + endDate,
           checked_at: now.toISOString(),
           source: "금융감독원 OpenDART 공시검색 API",
@@ -869,7 +1189,7 @@ export default {
     }
 
     if ((url.pathname === "/api/news" || url.pathname === "/api/market/research") && request.method === "POST") {
-      let researchInput: { holdings?: unknown; watchlist?: unknown; disclosures?: unknown } = {};
+      let researchInput: { holdings?: unknown; watchlist?: unknown; disclosures?: unknown; skip_ai?: boolean } = {};
       try { researchInput = await request.clone().json() as typeof researchInput; } catch {}
       const researchHoldings = Array.isArray(researchInput.holdings) ? researchInput.holdings.slice(0, 50).map((item: any) => ({
         name: String(item?.name || "").slice(0, 80),
@@ -878,6 +1198,7 @@ export default {
         yieldRate: Number(item?.yieldRate) || 0,
       })) : [];
       const researchWatchlist = Array.isArray(researchInput.watchlist) ? researchInput.watchlist.slice(0, 30).map(item => String(item || "").trim().slice(0, 80)).filter(Boolean) : [];
+      const skipAi = researchInput.skip_ai === true;
       const suppliedDisclosures = Array.isArray(researchInput.disclosures) ? researchInput.disclosures.slice(0, 100).map((item: any) => ({
         company: String(item?.company || "").slice(0, 100),
         stock_code: String(item?.stock_code || "").replace(/[^0-9]/g, "").slice(0, 6),
@@ -910,9 +1231,10 @@ export default {
       const todayStartUtc = Date.UTC(year, month - 1, day) - 9 * 60 * 60 * 1000;
       const feedResults = await Promise.all(feeds.map(async feed => {
         try {
-          const response = await fetch(feed.url, {
+          const response = await fetchKbObserved(feed.url, {
             headers: { "User-Agent": "Mozilla/5.0 (compatible; KB-AI-Trader/1.0)", "Accept": "application/rss+xml, application/xml, text/xml" },
             signal: AbortSignal.timeout(15000),
+            cf: { cacheTtl: 180, cacheEverything: true },
           });
           if (!response.ok) return { items: [], diagnostic: { source: feed.source, query: feed.category, status: response.status, count: 0, error: "RSS HTTP 오류" } };
           const xml = await response.text();
@@ -941,7 +1263,7 @@ export default {
       for (const result of feedResults) for (const item of result.items) if (!unique.has(item.link)) unique.set(item.link, item);
       const articles = [...unique.values()]
         .sort((a, b) => b.published_ms - a.published_ms)
-        .slice(0, 30)
+        .slice(0, skipAi ? 200 : 30)
         .map(({ published_ms, ...item }) => item);
       const classifyDisclosure = (item: typeof suppliedDisclosures[number]) => {
         const title = item.title;
@@ -965,7 +1287,7 @@ export default {
       const relevantHoldings = researchHoldings.map(item => ({ name: item.name, code: item.code, quantity: item.quantity, yieldRate: item.yieldRate }));
       let marketAnalysis = "";
       let analysisError: string | null = null;
-      if (articles.length || priorityDisclosures.length) {
+      if (!skipAi && (articles.length || priorityDisclosures.length)) {
         try {
           const prompt = [
             "너는 한국 주식 단기 스윙 투자자를 돕는 보수적인 시장 분석 보조자다.",
@@ -1079,7 +1401,7 @@ export default {
           let response: Response | null = null;
           for (let attempt = 0; attempt < 3; attempt++) {
             if (attempt > 0) await new Promise(resolve => setTimeout(resolve, attempt * 1200));
-            response = await fetch(endpoint, {
+            response = await fetchKbObserved(endpoint, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body,
@@ -1120,4 +1442,119 @@ export default {
     if (url.pathname.startsWith("/api/")) return json({ success: false, message: "Not Found" }, 404);
     return env.ASSETS.fetch(request);
   },
+  async scheduled(controller: ScheduledController, env: Env, context: ExecutionContext): Promise<void> {
+    const now=new Date();
+    const scheduledAt=new Date(controller.scheduledTime ?? now.getTime());
+    if(isKbOpeningWarmup(scheduledAt,now)){
+      if(!env.PAPER_DB)return;
+      context.waitUntil((async()=>{
+        try{
+          const result=await prepareKbOpeningToken(env,now);
+          console.log(JSON.stringify({
+            event:result.ready?'kb_opening_oauth_ready':'kb_opening_oauth_unavailable',
+            scheduled_at:scheduledAt.toISOString(),reason:result.reason,
+            expires_at:new Date(result.expiresAt).toISOString()
+          }));
+        }catch(error){
+          console.warn(JSON.stringify({event:'kb_opening_oauth_unavailable',scheduled_at:scheduledAt.toISOString(),
+            upstream_status:error instanceof KbAuthError ? error.upstreamStatus??null : null}));
+        }
+      })());
+      return;
+    }
+    const phase=paperCronPhase(scheduledAt,now);
+    if(phase==='off')return;
+    const cronQuotes: CronQuotes = new Map();
+    const post = async (path: string, body: unknown): Promise<any> => {
+      if (!env.DASHBOARD_API_KEY) throw Error('서버 API 인증 설정 없음');
+      const response = await service.fetch(new Request('https://localhost'+path,{
+        method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+env.DASHBOARD_API_KEY},
+        body:JSON.stringify(body),
+      }),env,env.KB_MARKET_EGRESS,cronQuotes);
+      const result = await response.json() as any;
+      if (path === '/api/market/disclosures' && result && typeof result === 'object') return result;
+      if (!response.ok || result?.success !== true) {
+        const message=String(result?.message||'내부 조회 실패').slice(0,150);
+        if (result?.stage==='authentication' || result?.stage==='kb_upstream') throw new KbWatchUnavailable(message);
+        throw Error(message);
+      }
+      return result;
+    };
+    context.waitUntil((async()=>{
+      const outcome=phase==='market'?await runMonitoredPaperCron(env.PAPER_DB,post,now):null;
+      if(outcome?.fills?.length){
+        for(const fill of outcome.fills){
+          const notice=formatPaperFillNotification(fill);
+          await publishNotification(env,{
+            eventKey:'fill:'+fill.id,kind:'trade',...notice
+          });
+        }
+      }
+      if(env.PAPER_DB){
+        if(phase==='market'){
+          try {await runLiveStrategy(env.PAPER_DB,env,post);}
+          catch {console.warn('Live strategy account or quote read unavailable')}
+        }
+        // Reconcile only known KB order IDs; never infer that an unanswered
+        // order was rejected and never submit a duplicate order.
+        try{await reconcileLiveOrders(env.PAPER_DB,env)}
+        catch{console.warn('Real pilot reconciliation unavailable')}
+        if(phase==='market'){
+          // Cancel still-open limit orders at most once after 5 minutes.
+          // An irrevocable D1 cancel claim is written before any broker request.
+          // Every ordinary deployment remains hard-locked from real order writes.
+          try{await cancelStaleLiveOrders(env.PAPER_DB,env)}
+          catch{console.warn('Real pilot cancellation monitoring unavailable')}
+          // A 3-error streak triggers a single event keyed by the beginning of the streak.
+          // A successful scan immediately after an error streak triggers recovery.
+          try{
+            const rows=await env.PAPER_DB.prepare(
+              "SELECT slot,result,message FROM server_paper_cron_runs WHERE result <> 'kb_cooldown' ORDER BY slot DESC LIMIT 5"
+            ).all();
+            const recent=(rows.results||[]) as Array<{slot:number;result:string;message:string}>;
+            const current=recent[0];
+            if(outcome?.result==='error'&&current?.result==='error'&&recent.length>=3&&recent.slice(0,3).every(x=>x.result==='error')){
+              const cooldownAt=new Date(Date.now()-30*60_000).toISOString();
+              const recentAlert=await env.PAPER_DB.prepare("SELECT id FROM paper_notifications WHERE kind='error' AND created_at>? ORDER BY id DESC LIMIT 1")
+                .bind(cooldownAt).first();
+              if(!recentAlert)await publishNotification(env,{eventKey:'error:'+current.slot,kind:'error',
+                title:'KB AI TRADER · 서버/API 연속 오류',
+                body:'최근 3회 서버 실행 실패 · '+current.message.slice(0,160)+' · 가상매수 보호 상태를 확인하세요.'});
+            }
+            if((outcome?.result==='scanned'||outcome?.result==='watched')&&!outcome.partial&&
+              current?.result===outcome.result&&recent[1]?.result==='error'){
+              await publishNotification(env,{eventKey:'recovery:'+current.slot,kind:'recovery',
+                title:'KB AI TRADER · 서버 검사 복구',
+                body:'KB증권 시세/전략 서버 검사 재개 · '+current.message.slice(0,150)});
+            }
+          }catch {console.warn('Notification monitoring event failed')}
+        }
+        // Daily summary is recorded once after the regular session and never triggers orders.
+        if(phase==='close'){
+          const kst=new Date(scheduledAt.getTime()+9*3600_000);
+          try{
+            await env.PAPER_DB.prepare('DELETE FROM server_paper_cron_runs WHERE slot < ?')
+              .bind(Math.floor(scheduledAt.getTime()/60_000)-14*24*60).run();
+          }catch {console.warn('Cron history pruning failed')}
+          try{
+            const server=await env.PAPER_DB.prepare('SELECT snapshot_json FROM server_paper_state WHERE id=1').first();
+            if(server?.snapshot_json){
+              const snapshot=JSON.parse(server.snapshot_json);
+              const dateKey=kst.toISOString().slice(0,10);
+              const fills=(snapshot.account?.fills||[]).filter((f:any)=>{
+                const ms=Date.parse(String(f.at||''));
+                return Number.isFinite(ms)&&new Date(ms+9*3600_000).toISOString().slice(0,10)===dateKey;
+              });
+              const closed=fills.filter((f:any)=>f.side==='SELL'&&!f.test);
+              const realized=closed.reduce((n:number,f:any)=>n+(Number(f.pnl)||0),0);
+              await publishNotification(env,{eventKey:'daily:'+dateKey,kind:'daily',
+                title:'KB AI TRADER · '+dateKey+' 가상매매 요약',
+                body:'보유종목 '+(snapshot.ledger?.positions?.length||0)+'개 · 누적 거래 '+(snapshot.ledger?.trades?.length||0)+'건 · 당일 가상매도 손익 '+Math.round(realized).toLocaleString('ko-KR')+'원 · 실주문 없음'});
+            }
+          }catch {console.warn('Daily notification failed')}
+        }
+      }
+    })());
+  },
 };
+export default { fetch: (request: Request, env: Env) => service.fetch(request, env), scheduled: service.scheduled };

@@ -9,11 +9,14 @@ export type ScreeningReport = {
   inspected: number; candidates: number; insufficient: number; risky: number
   nearMisses: number; meanScore: number | null; breakdown: ScreeningDiagnostic[]
   sampleSize: number
+  cohortRegime?: string
 }
 
 // Counts may overlap: one stock can fail several independent safety checks.
 export function analyzeSignals(signals: TradeSignal[]): ScreeningReport {
   const inspected = signals.length
+  const valid = signals.filter(s => typeof s.price === 'number' && Number.isFinite(s.price) && s.status !== '데이터 부족' && Number.isFinite(s.score))
+  const cohortMean = valid.length >= 8 ? valid.reduce((n,s) => n+s.score,0)/valid.length : null
   const criteria = [
     { key: 'data', label: '가격·장중 데이터 부족', description: '현재가, 시가, 고가, 저가, 평균 체결가 등의 유효성 확인 실패', test: (s: TradeSignal) => s.status === '데이터 부족' },
     { key: 'flow', label: '일별 수급 검증 미완료', description: '비누적/수량 응답 또는 날짜별 원시값 검증 실패 · 가격 기반 후보 판단은 별도 수행', test: (s: TradeSignal) => !s.flowReliable },
@@ -33,6 +36,7 @@ export function analyzeSignals(signals: TradeSignal[]): ScreeningReport {
     breakdown: criteria.map(rule => ({ key: rule.key, label: rule.label,
       count: signals.filter(rule.test).length, description: rule.description })),
     sampleSize: inspected,
+    cohortRegime: cohortMean === null ? '판단 보류 (표본 부족)' : cohortMean >= 4 ? '후보군 강세' : cohortMean <= 1 ? '후보군 약세' : '후보군 혼조',
   }
 }
 
@@ -41,27 +45,9 @@ export type PerformanceReport = {
   netPnl: number; averagePnl: number | null; profitFactor: number | null
   expectancyPct: number | null; maxDrawdown: number | null
   totalEquity: number; returnPct: number; observations: number
-  averageHoldingDays: number | null; averageWin: number | null; averageLoss: number | null
-  payoffRatio: number | null; consecutiveLosses: number
 }
 export function analyzePerformance(account: AutoAccount, ledger: PaperLedger): PerformanceReport {
-  const completed = (account.fills || []).filter(f => f.side === 'SELL' && f.pnl !== null && Number.isFinite(f.pnl))
-  const buys = (account.fills || []).filter(f => f.side === 'BUY').sort((a,b) => a.at.localeCompare(b.at))
-  const matched = new Set<string>()
-  const holdingDays: number[] = []
-  for (const sell of [...completed].sort((a,b) => a.at.localeCompare(b.at))) {
-    const match = buys.find(b => !matched.has(b.id) && b.code === sell.code && b.quantity === sell.quantity && b.at <= sell.at)
-    if (!match) continue
-    matched.add(match.id)
-    const days = (Date.parse(sell.at) - Date.parse(match.at)) / 86400000
-    if (Number.isFinite(days) && days >= 0) holdingDays.push(days)
-  }
-  const gains = completed.filter(f => (f.pnl ?? 0) > 0)
-  const losses = completed.filter(f => (f.pnl ?? 0) < 0)
-  const averageWin = gains.length ? gains.reduce((n,f) => n + (f.pnl ?? 0), 0) / gains.length : null
-  const averageLoss = losses.length ? losses.reduce((n,f) => n + Math.abs(f.pnl ?? 0), 0) / losses.length : null
-  let consecutiveLosses = 0
-  for (const f of [...completed].sort((a,b)=>b.at.localeCompare(a.at))) { if ((f.pnl ?? 0) < 0) consecutiveLosses++; else break }
+  const completed = (account.fills || []).filter(f => f.side === 'SELL' && !f.test && f.pnl !== null && Number.isFinite(f.pnl))
   const profit = completed.filter(f => (f.pnl || 0) > 0).reduce((sum, f) => sum + (f.pnl || 0), 0)
   const loss = completed.filter(f => (f.pnl || 0) < 0).reduce((sum, f) => sum + Math.abs(f.pnl || 0), 0)
   const netPnl = completed.reduce((sum, f) => sum + (f.pnl || 0), 0)
@@ -79,12 +65,9 @@ export function analyzePerformance(account: AutoAccount, ledger: PaperLedger): P
     winRate: completed.length ? completed.filter(f => (f.pnl || 0) > 0).length / completed.length * 100 : null,
     netPnl, averagePnl: completed.length ? netPnl / completed.length : null,
     profitFactor: completed.length && loss > 0 ? profit / loss : null,
-    expectancyPct: null, // Capital-weighted expectancy still requires fully matched cost basis.
+    expectancyPct: null, // Requires entry trade matching and capital-weighted returns.
     maxDrawdown: points.length ? maxDrawdown : null,
     totalEquity, returnPct: (totalEquity / 1_000_000 - 1) * 100,
     observations: points.length,
-    averageHoldingDays: holdingDays.length ? holdingDays.reduce((a,b)=>a+b,0)/holdingDays.length : null,
-    averageWin, averageLoss, payoffRatio: averageWin !== null && averageLoss !== null && averageLoss > 0 ? averageWin / averageLoss : null,
-    consecutiveLosses,
   }
 }

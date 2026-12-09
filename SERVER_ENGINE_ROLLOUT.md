@@ -1,3 +1,5 @@
+> Historical design record from the original main branch. This describes the old browser-only rollout, not current production configuration. The current server D1 engine, 50,000 KRW pilot guards, and verified deployment script supersede it.
+
 # Trading Engine v2 — rollout and server cutover
 
 ## Current safe status

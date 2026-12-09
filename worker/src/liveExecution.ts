@@ -1,0 +1,626 @@
+import {isKrxRegularSession as inSession,kstTradingDay as tradingDay} from '../../src/marketSession'
+import {LIVE_BUY_LIMIT_WON,LIVE_BUY_CONFIRMATION,isLiveOrderTick,liveBuyRequiredCash,liveOrderTick} from '../../src/livePilotLimits'
+/**
+ * Real-account trial engine. HARD LOCKED by default: Cloudflare has no
+ * LIVE_TRADING_HARD_ENABLE binding; D1 live_execution_gate defaults to OFF.
+ * The live strategy supplies independent budget-qualified signals. Manual buys use a separate gate.
+ */
+import {accountRead,fetchKbObserved,type KbAccountEgress} from './kbAccountRead'
+import {readKbBuyingPower,evaluateBuyPreview} from './liveRiskPreflight'
+import {lookupKbOrder,lookupKbCancelEvidence,listKbRecentOrders,classifyKbOrderHistoryError,confirmKbCancelLines} from './kbOrderContract'
+import {submitKbLimitOnce,submitKbCancelOnce,type BrokerWriteDiagnostic,type BrokerWriteObserver} from './kbOrderSubmit'
+import {getKbAccessToken,kbBaseUrl,type KbCredentials} from './kbToken'
+import {readLiveBuyJournalSummary,transitionOrder,type OrderRecord} from './liveOrderJournal'
+
+type Db=any
+export type LiveEnv=KbCredentials&KbAccountEgress&{LIVE_TRADING_HARD_ENABLE?:string}
+export type LiveFill={id:string;at:string;code:string;side:'BUY'|'SELL';price:number;quantity:number;test?:boolean}
+export const MAX_PILOT_WON=LIVE_BUY_LIMIT_WON
+const hardSwitch=(env:LiveEnv)=>env.LIVE_TRADING_HARD_ENABLE==='ALLOW_REAL_50000_TRIAL_2026'
+const num=(value:unknown)=>{const n=Number(value);return value===null||value===undefined||value===''||!Number.isSafeInteger(n)||n<0?NaN:n}
+const changed=(result:any)=>Number(result?.meta?.changes)===1
+const dateToKb=(day:string)=>day.replaceAll('-','')
+const identity=(side:'BUY'|'SELL',eventId:string)=>'trial-'+side.toLowerCase()+'-'+eventId.replace(/[^A-Za-z0-9:_-]/g,'_').slice(0,103)
+const rowFromDb=(r:any):OrderRecord=>({id:String(r.id),tradingDay:String(r.trading_day),code:String(r.code),side:r.side,
+ quantity:Number(r.quantity),limitPrice:Number(r.limit_price),reservedWon:Number(r.reserved_won),
+ state:r.state,brokerOrderId:r.broker_order_id??null,filledQuantity:Number(r.filled_quantity),updatedAt:String(r.updated_at)})
+// A 50,000 KRW approval is distinct from the previous date and persistent markers.
+const persistentApproval='PERSISTENT_50000'
+const automaticGateSql="EXISTS (SELECT 1 FROM live_execution_gate WHERE id=1 AND enabled=1 AND trading_day=?)"
+const manualGateSql='EXISTS (SELECT 1 FROM live_execution_gate WHERE id=1 AND enabled=0)'
+async function manualGateOpen(db:Db,env:LiveEnv,now:Date){
+ if(!hardSwitch(env)||!inSession(now))return false
+ const row=await db.prepare('SELECT enabled,trading_day FROM live_execution_gate WHERE id=1').first()
+ return row?.enabled===0
+}
+export async function submitManualLimitBuy(db:Db,env:LiveEnv,input:{id:string;code:string;price:number;quantity:number},now=new Date(),observe?:BrokerWriteObserver){
+ if(!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(input.id)||
+    !/^\d{6}$/.test(input.code)||!Number.isSafeInteger(input.price)||input.price<1||
+    input.quantity!==1)return 'invalid_signal'
+ if(!(await manualGateOpen(db,env,now)))return 'manual_locked'
+ if(liveBuyRequiredCash(input.price)>MAX_PILOT_WON)return 'budget_exceeded'
+ if(!isLiveOrderTick(input.price))return 'invalid_signal'
+ try{
+  const history=await listKbRecentOrders(env,1,now)
+  if(history.partial||history.checkedDates.length!==1)return 'history_unavailable'
+  if(history.orders.some(order=>order.code===input.code&&order.remainingQuantity>0))return 'duplicate_or_blocked'
+ }catch{return 'history_unavailable'}
+ return submitLiveBuy(db,env,{...input,at:now.toISOString(),side:'BUY'},now,'manual',observe)
+}
+export async function getLiveGate(db:Db|undefined,env:LiveEnv,now=new Date()){
+ if(!db)return {enabled:false,armed:false,persistent:false,hardEnabled:hardSwitch(env),reason:'D1 연결 없음'}
+ try{
+  const row=await db.prepare('SELECT enabled,trading_day,updated_at FROM live_execution_gate WHERE id=1').first()
+  const persistent=hardSwitch(env)&&row?.enabled===1&&row.trading_day===persistentApproval
+  const armed=persistent
+  const enabled=armed&&inSession(now)
+  return {enabled,armed,persistent,hardEnabled:hardSwitch(env),
+    tradingDay:persistent?null:row?.trading_day||null,
+    reason:enabled?'정규장 주문 허용':armed?'승인 유지 · 정규장 대기':'기본 잠금 · 주문 발송 불가'}
+ }catch{return {enabled:false,armed:false,persistent:false,hardEnabled:hardSwitch(env),reason:'D1 실행 잠금 확인 실패'}}
+}
+export async function disarmLiveTrading(db:Db|undefined){
+ if(!db)return false
+ try{
+  await db.prepare('INSERT INTO live_execution_gate(id,enabled,trading_day,updated_at) VALUES(1,0,NULL,?) ON CONFLICT(id) DO UPDATE SET enabled=0,trading_day=NULL,updated_at=excluded.updated_at')
+   .bind(new Date().toISOString()).run()
+  return true
+ }catch{return false}
+}
+export async function armLiveTrading(db:Db|undefined,env:LiveEnv,confirmation:string,now=new Date()){
+ if(!db||!hardSwitch(env)||confirmation!==LIVE_BUY_CONFIRMATION||!inSession(now))return false
+ try{
+  const [active,cancels]=await Promise.all([
+   db.prepare("SELECT COUNT(*) AS n FROM live_order_journal WHERE state IN ('RESERVED','SENDING','UNKNOWN','ACCEPTED','PARTIAL','CANCEL_REQUESTED')").first(),
+   db.prepare("SELECT COUNT(*) AS n FROM live_cancel_journal WHERE status IN ('CLAIMED','UNKNOWN','REJECTED')").first()
+  ])
+  if(num(active?.n)!==0||num(cancels?.n)!==0)return false
+  const armed=await db.prepare("INSERT INTO live_execution_gate(id,enabled,trading_day,updated_at) SELECT 1,1,?,? "+
+   "WHERE NOT EXISTS(SELECT 1 FROM live_order_journal WHERE state IN ('RESERVED','SENDING','UNKNOWN','ACCEPTED','PARTIAL','CANCEL_REQUESTED')) "+
+   "AND NOT EXISTS(SELECT 1 FROM live_cancel_journal WHERE status IN ('CLAIMED','UNKNOWN','REJECTED')) "+
+   "ON CONFLICT(id) DO UPDATE SET enabled=1,trading_day=excluded.trading_day,updated_at=excluded.updated_at")
+   .bind(persistentApproval,now.toISOString()).run()
+  return changed(armed)
+ }catch{return false}
+}
+/** Independent KB holdings cross-check before any REAL order.
+ * SSQM2952 may omit/collapse positions; a zero balance is not proof that
+ * no shares are held. Cross-validate against the dashboard's SSQM1801 source.
+ * No real-money write is ever sent by these reads.
+ */
+function stockQuantity(row:any,codeField:'is_cd'|'is_no',quantityField:'hld_q'|'gnrl_q'):number|null{
+ const rawCode=String(row?.[codeField]??'').trim().replace(/^A(?=[0-9]{6}$)/,'')
+ if(rawCode!==''){
+   if(!/^[0-9]{6}$/.test(rawCode))return null // foreign equity; not in domestic trial
+   if(row?.[quantityField]===null||row?.[quantityField]===undefined||row?.[quantityField]==='')
+     throw Error('KB 보유수량 필수 숫자 필드 누락 · 실주문 차단')
+   const amount=num(row[quantityField])
+   if(!Number.isSafeInteger(amount))throw Error('KB 보유수량 숫자 검증 실패 · 실주문 차단')
+   return amount
+ }
+ // A missing security code means this row cannot prove that target is absent.
+ throw Error('KB 보유종목코드 필드 누락 · 실주문 차단')
+}
+export async function readKbHeldQuantity(env:KbCredentials&KbAccountEgress,code:string):Promise<number>{
+ if(!/^[0-9]{6}$/.test(code))throw Error('종목코드 오류')
+ const token=await getKbAccessToken(env)
+ const headers={Authorization:'Bearer '+token,'Content-Type':'application/json'}
+ const body=(dataBody:unknown)=>JSON.stringify({
+  dataHeader:{ipAddr:'127.0.0.1',macAddr:'00:00:00:00:00:00'},dataBody
+ })
+ const fetchRead=accountRead(env.KB_MARKET_EGRESS)??fetchKbObserved
+ const valuationResponse=await fetchRead(kbBaseUrl(env)+'/api/v1/ssqm2952',{
+  method:'POST',headers,body:body({excg_mktpr_ccd:'A'}),
+  signal:AbortSignal.timeout(15000)
+ })
+ if(!valuationResponse.ok)throw Error('KB 자산평가 보유수량 조회 실패')
+ const valuation:any=await valuationResponse.json()
+ if(String(valuation?.dataHeader?.resultCode)!=='200'||!Array.isArray(valuation?.dataBody?.Record1))
+  throw Error('KB 자산평가 수량 검증 실패')
+ let valuationShares=0
+ for(const row of valuation.dataBody.Record1){
+  const rawCode=String(row?.is_cd??'').trim().replace(/^A(?=[0-9]{6}$)/,'')
+  if(rawCode!==code){if(!rawCode)throw Error('KB 자산평가 종목코드 누락');continue}
+  const rawQuantity=row?.hld_q??row?.ec_q
+  if(rawQuantity===null||rawQuantity===undefined||rawQuantity==='')
+   throw Error('KB 자산평가 보유수량 누락')
+  const q=num(rawQuantity)
+  if(!Number.isSafeInteger(q))throw Error('KB 자산평가 보유수량 오류')
+  valuationShares+=q
+ }
+ if(!Number.isSafeInteger(valuationShares))throw Error('KB 자산평가 수량 합산 오류')
+ let availableShares=0,nextKey=''
+ const seen=new Set<string>()
+ for(let page=0;page<10;page++){
+  const response=await fetchRead(kbBaseUrl(env)+'/api/v1/ssqm1801',{
+   method:'POST',headers,body:body({mkt_tm_ccd:'1',nxt_key:nextKey,inq_clsf:'0',is_no:''}),
+   signal:AbortSignal.timeout(15000)
+  })
+  if(!response.ok)throw Error('KB 실제 보유종목 조회 실패')
+  const holdings:any=await response.json()
+  if(String(holdings?.dataHeader?.resultCode)!=='200'||!Array.isArray(holdings?.dataBody?.Record1))
+   throw Error('KB 보유종목 응답 검증 실패')
+  for(const row of holdings.dataBody.Record1){
+   const rawCode=String(row?.is_no??'').trim().replace(/^A(?=[0-9]{6}$)/,'')
+   if(!rawCode)throw Error('KB 보유종목코드 누락 · 실주문 차단')
+   if(rawCode!==code)continue
+   const q=stockQuantity(row,'is_no','gnrl_q')
+   if(q===null)throw Error('국내주식 보유수량 확인 실패')
+   availableShares+=q
+  }
+  if(!Number.isSafeInteger(availableShares))throw Error('KB 보유종목 수량 합산 오류')
+  const next=String(holdings.dataBody.nxt_key??'').trim()
+  if(!next){
+   if(valuationShares!==availableShares)
+    throw Error('KB 계좌평가·보유종목 수량 불일치 · 실주문 차단')
+   return valuationShares
+  }
+  if(seen.has(next))throw Error('KB 보유종목 다음키 반복')
+  seen.add(next);nextKey=next
+ }
+ throw Error('KB 보유종목 페이지 한도 초과 · 실주문 차단')
+}
+/** Read-only SSQM1801 orderable stock check before any live SELL. */
+export async function readKbSellableQuantity(env:KbCredentials,code:string):Promise<number>{
+ if(!/^[0-9]{6}$/.test(code))throw Error('종목코드 오류')
+ const token=await getKbAccessToken(env)
+ let nextKey='',total=0
+ const seen=new Set<string>()
+ for(let page=0;page<10;page++){
+  const response=await fetch(kbBaseUrl(env)+'/api/v1/ssqm1801',{
+   method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+   body:JSON.stringify({dataHeader:{ipAddr:'127.0.0.1',macAddr:'00:00:00:00:00:00'},
+     dataBody:{inq_clsf:'1',is_no:'',mkt_tm_ccd:'1',nxt_key:nextKey}}),
+   signal:AbortSignal.timeout(15000)
+  })
+  if(!response.ok)throw Error('KB 주문가능 보유수량 HTTP 오류')
+  const payload:any=await response.json()
+  if(String(payload?.dataHeader?.resultCode)!=='200'||!Array.isArray(payload?.dataBody?.Record1))
+   throw Error('KB 주문가능 보유수량 검증 실패')
+  for(const row of payload.dataBody.Record1){
+   if(String(row?.is_no??'').replace(/^A/,'')!==code)continue
+   const n=num(row?.ordr_psbl_q)
+   if(!Number.isSafeInteger(n))throw Error('KB 매도 가능 수량 숫자 오류')
+   total+=n
+  }
+  const next=String(payload.dataBody.nxt_key??'').trim()
+  if(!next){
+   if(!Number.isSafeInteger(total))throw Error('매도 가능 수량 합계 오류')
+   return total
+  }
+  if(seen.has(next))throw Error('KB 보유수량 다음키 반복')
+  seen.add(next);nextKey=next
+ }
+ throw Error('KB 주문가능 보유수량 페이지 한도 초과')
+}
+/** This is the ONLY entry point for prospective live trades from Cron. */
+export async function processLiveFill(db:Db|undefined,env:LiveEnv,fill:LiveFill,now=new Date()):Promise<string>{
+ if(!db||!hardSwitch(env))return 'locked'
+ const gate=await getLiveGate(db,env,now)
+ if(!gate.enabled)return 'locked'
+ if(!fill||fill.test||!['BUY','SELL'].includes(fill.side)||!/^[0-9]{6}$/.test(String(fill.code))||
+    !Number.isSafeInteger(fill.price)||fill.price<1||!Number.isSafeInteger(fill.quantity)||fill.quantity<1||
+    !/^[A-Za-z0-9:_.-]{1,120}$/.test(fill.id||''))return 'invalid_signal'
+ const age=now.getTime()-Date.parse(fill.at)
+ if(!Number.isFinite(age)||age<0||age>90_000)return 'stale_signal'
+ const tick=liveOrderTick(fill.price)
+ const price=(fill.side==='BUY'?Math.floor(fill.price/tick):Math.ceil(fill.price/tick))*tick
+ if(!Number.isSafeInteger(price))return 'invalid_signal'
+ const orderFill={...fill,price}
+ return fill.side==='BUY'?submitLiveBuy(db,env,orderFill,now,'persistent'):submitLiveSell(db,env,orderFill,now)
+}
+async function inspectLiveBuy(db:Db,env:LiveEnv,fill:Pick<LiveFill,'code'|'price'|'quantity'>,now:Date,manual:boolean,checkHistory:boolean){
+ const quantity=manual?fill.quantity:1
+ if(quantity!==1||liveBuyRequiredCash(fill.price)>MAX_PILOT_WON)return 'budget_exceeded'
+ const [buyingPower,holdings]=await Promise.allSettled([
+  readKbBuyingPower(env,fill.code),readKbHeldQuantity(env,fill.code),
+ ])
+ if(buyingPower.status==='rejected')
+  return holdings.status==='rejected'?'buy_account_checks_failed':'buying_power_unverified'
+ if(holdings.status==='rejected')return 'buy_holdings_unverified'
+ const balances=buyingPower.value,held=holdings.value
+ if(held>0)return 'already_held_in_real_account'
+ let summary
+ try{summary=await readLiveBuyJournalSummary(db,tradingDay(now))}catch{return 'journal_unavailable'}
+ const preview=evaluateBuyPreview(fill.code,fill.price,quantity,balances,{
+  now,dailyBuys:summary.dailyBuys,activeTrialOrders:summary.active,otherTrialSymbols:summary.symbols
+ })
+ if(!preview.permitted||summary.principal+preview.requiredCash>MAX_PILOT_WON)return 'risk_blocked'
+ // Persistent consent replaces the daily click, so check the current day's
+ // KB order-history path before placing a new buy.
+ if(checkHistory){
+  try{
+   const history=await listKbRecentOrders(env,1,now)
+   if(history.partial||history.checkedDates.length!==1)return 'history_unavailable'
+  }catch{return 'history_unavailable'}
+ }
+ return {quantity,requiredCash:preview.requiredCash}
+}
+export async function diagnoseAutoBuy(db:Db,env:LiveEnv,now=new Date()){
+ const gate=await getLiveGate(db,env,now)
+ const row=await db.prepare('SELECT mode,snapshot_json FROM server_paper_state WHERE id=1').first()
+ if(row?.mode!=='running')return {decision:'paper_stopped'}
+ if(!gate.enabled)return {decision:'locked'}
+ const snapshot=JSON.parse(row.snapshot_json)
+ const screening=snapshot.liveScreening ? {
+  checkedAt:snapshot.liveScreening.checkedAt,
+  signals:snapshot.liveScreening.candidates.map((item:any)=>({...item,price:item.trigger})),
+ } : snapshot.screening
+ const signals=Array.isArray(screening?.signals)?screening.signals:[]
+ const valid=signals.filter((item:any)=>/^\d{6}$/.test(item?.code)&&Number.isSafeInteger(item.price)&&item.price>0)
+ const item=valid.find((signal:any)=>liveBuyRequiredCash(signal.price)<=MAX_PILOT_WON)??valid[0]
+ if(!item)return {decision:'no_sample'}
+ const tick=liveOrderTick(item.price)
+ const sample={code:item.code,name:typeof item.name==='string'?item.name.slice(0,80):item.code,
+  price:Math.floor(item.price/tick)*tick,quantity:1,scanAt:screening.checkedAt}
+ const check=await inspectLiveBuy(db,env,sample,now,false,gate.persistent)
+ return {sample,decision:typeof check==='string'?check:'prechecks_passed'}
+}
+async function submitLiveBuy(db:Db,env:LiveEnv,fill:LiveFill,now:Date,mode:'persistent'|'manual',observe?:BrokerWriteObserver):Promise<string>{
+ const manual=mode==='manual'
+ const check=await inspectLiveBuy(db,env,fill,now,manual,mode==='persistent')
+ if(typeof check==='string')return check
+ const {quantity,requiredCash}=check
+ if(mode==='persistent'){
+  const checkedAt=new Date()
+  if(!inSession(checkedAt)||tradingDay(checkedAt)!==tradingDay(now))return 'locked'
+  if(checkedAt.getTime()-Date.parse(fill.at)>90_000)return 'stale_signal'
+ }
+ const day=tradingDay(now),stamp=now.toISOString()
+ if(manual){
+  const checkedAt=new Date()
+  if(!inSession(checkedAt)||tradingDay(checkedAt)!==day)return 'manual_locked'
+ }
+ const id=manual?'manual-buy-'+fill.id:identity('BUY',fill.id)
+ const gate=manual?manualGateSql:automaticGateSql
+ const cancelGuard=manual?" AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE status IN ('CLAIMED','UNKNOWN','REJECTED'))":''
+ // Single D1 INSERT ... SELECT, protected by unique daily BUY index.
+ const sql="INSERT OR IGNORE INTO live_order_journal (id,trading_day,code,side,quantity,limit_price,reserved_won,state,broker_order_id,filled_quantity,created_at,updated_at) "+
+   "SELECT ?,?,?, 'BUY',?,?,?,'RESERVED',NULL,0,?,? WHERE "+gate+" "+
+   "AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE trading_day=? AND side='BUY') "+
+   "AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE state NOT IN ('REJECTED','CANCELED'))"+cancelGuard
+ const saved=await db.prepare(sql).bind(id,day,fill.code,quantity,fill.price,requiredCash,stamp,stamp,...(manual?[]:[persistentApproval]),day).run()
+ if(!changed(saved))return 'duplicate_or_blocked'
+ return claimAndSubmit(db,env,id,fill.code,'BUY',quantity,fill.price,now,manual,observe)
+}
+async function submitLiveSell(db:Db,env:LiveEnv,fill:LiveFill,now:Date):Promise<string>{
+ const owned=await db.prepare("SELECT COALESCE(SUM(CASE WHEN side='BUY' THEN filled_quantity ELSE -filled_quantity END),0) AS shares FROM live_order_journal WHERE code=? AND id NOT LIKE 'manual-buy-%'").bind(fill.code).first()
+ const shares=num(owned?.shares)
+ if(!Number.isSafeInteger(shares)||shares<1)return 'no_trial_shares'
+ const buy=await db.prepare("SELECT COUNT(*) AS n FROM live_order_journal WHERE code=? AND id NOT LIKE 'manual-buy-%' AND side='BUY' AND (state='FILLED' OR (state='CANCELED' AND filled_quantity>0))").bind(fill.code).first()
+ const existing=await db.prepare("SELECT COUNT(*) AS n FROM live_order_journal WHERE code=? AND side='SELL'").bind(fill.code).first()
+ if(num(buy?.n)!==1||num(existing?.n)!==0)return 'sell_not_safe'
+ let realHolding:number,realSellable:number
+ try{[realHolding,realSellable]=await Promise.all([
+   readKbHeldQuantity(env,fill.code),readKbSellableQuantity(env,fill.code)
+ ])}catch{return 'account_not_verified'}
+ if(realHolding<shares||realSellable<shares)return 'real_holding_insufficient'
+ const id=identity('SELL',fill.id),day=tradingDay(now),stamp=now.toISOString()
+ const sql="INSERT OR IGNORE INTO live_order_journal (id,trading_day,code,side,quantity,limit_price,reserved_won,state,broker_order_id,filled_quantity,created_at,updated_at) "+
+  "SELECT ?,?,?,'SELL',?,?,0,'RESERVED',NULL,0,?,? WHERE "+automaticGateSql+" "+
+  "AND NOT EXISTS(SELECT 1 FROM live_order_journal WHERE side='SELL' AND code=?) "+
+  "AND NOT EXISTS(SELECT 1 FROM live_order_journal WHERE state IN ('RESERVED','SENDING','UNKNOWN','ACCEPTED','PARTIAL','CANCEL_REQUESTED'))"
+ const saved=await db.prepare(sql).bind(id,day,fill.code,shares,fill.price,stamp,stamp,persistentApproval,fill.code).run()
+ if(!changed(saved))return 'duplicate_or_blocked'
+ return claimAndSubmit(db,env,id,fill.code,'SELL',shares,fill.price,now)
+}
+async function claimAndSubmit(db:Db,env:LiveEnv,id:string,code:string,side:'BUY'|'SELL',quantity:number,price:number,now:Date,manual=false,observe?:BrokerWriteObserver):Promise<string>{
+ const claimed=await db.prepare("UPDATE live_order_journal SET state='SENDING',updated_at=? WHERE id=? AND state='RESERVED' AND "+
+  (manual?manualGateSql:automaticGateSql))
+  .bind(new Date().toISOString(),id,...(manual?[]:[persistentApproval])).run()
+ if(!changed(claimed))return 'not_claimed'
+ // A crash AFTER claiming cannot lead to another submission. That row remains SENDING.
+ const checkAt=new Date()
+ const allowed=manual?await manualGateOpen(db,env,checkAt):(await getLiveGate(db,env,checkAt)).enabled
+ if(!allowed||tradingDay(checkAt)!==tradingDay(now)){
+  // Only this invocation owns the claim, and no broker call has occurred.
+  await db.prepare("UPDATE live_order_journal SET state='REJECTED',updated_at=? WHERE id=? AND state='SENDING' AND broker_order_id IS NULL")
+   .bind(checkAt.toISOString(),id).run()
+  return 'disarmed_after_claim'
+ }
+ let diagnostic:BrokerWriteDiagnostic|undefined
+ let result
+ try{result=await submitKbLimitOnce(env,side,{code,quantity,price},
+  value=>{diagnostic=value},
+  async()=>{
+   const at=new Date()
+   if(tradingDay(at)!==tradingDay(now)||!inSession(at))return false
+   return manual?manualGateOpen(db,env,at):(await getLiveGate(db,env,at)).enabled
+  })}
+ catch{return 'unknown_order_result'}
+ const state=result.state==='ACCEPTED'?'ACCEPTED':result.state==='REJECTED'?'REJECTED':'UNKNOWN'
+ let saved=false
+ try{
+  const stored=await db.prepare("UPDATE live_order_journal SET state=?,broker_order_id=?,updated_at=? WHERE id=? AND state='SENDING'")
+   .bind(state,result.state==='ACCEPTED'?result.brokerOrderNo:null,new Date().toISOString(),id).run()
+  saved=changed(stored)
+ }catch{/* Never retry an order after failure to persist its result. */}
+ if(diagnostic){
+  const final={...(diagnostic as BrokerWriteDiagnostic),journal_saved:saved}
+  console.log(JSON.stringify({event:'kb_order_journal',request_id:final.request_id,saved,state}))
+  try{observe?.(final)}catch{/* Observability must not affect the order outcome. */}
+ }
+ if(!saved)return 'unknown_order_result'
+ if(result.state==='REJECTED'&&result.notSent==='authentication')return 'order_auth_not_sent'
+ if(result.state==='REJECTED'&&result.notSent==='pre_send')return 'disarmed_after_claim'
+ return result.state==='ACCEPTED'?'accepted_not_filled':result.state==='REJECTED'?'rejected':'unknown_order_result'
+}
+/**
+ * Cancel unresolved BUY/SELL limit orders after 5 minutes of age.
+ * A durable UNIQUE cancel claim is persisted BEFORE contacting KB.
+ * Lost ACK, a crash or duplicated Cron invocation NEVER sends another cancel.
+ * An accepted cancel request is NOT proof that the remaining shares were canceled.
+ */
+export async function cancelStaleLiveOrders(
+ db:Db|undefined,env:LiveEnv,now=new Date()
+):Promise<{attempted:number;accepted:number;unknown:number;skipped:number}>{
+ const result={attempted:0,accepted:0,unknown:0,skipped:0}
+ if(!db||!hardSwitch(env)||!(await getLiveGate(db,env,now)).enabled)return result
+ const rowsResult=await db.prepare(
+  "SELECT * FROM live_order_journal WHERE state IN ('ACCEPTED','PARTIAL') AND broker_order_id IS NOT NULL AND id NOT LIKE 'manual-buy-%' AND created_at<=? AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE order_id=live_order_journal.id) ORDER BY created_at ASC LIMIT 10"
+ ).bind(new Date(now.getTime()-5*60_000).toISOString()).all()
+ const rows=Array.isArray(rowsResult?.results)?rowsResult.results:[]
+ for(const raw of rows){
+  const row=rowFromDb(raw)
+  if(!/^[0-9]{1,15}$/.test(row.brokerOrderId||'')||!Number.isSafeInteger(row.filledQuantity)||
+      row.filledQuantity>=row.quantity||row.filledQuantity<0){
+   result.skipped++;continue
+  }
+  // IMPORTANT: an ACK may be stale. Read the broker status before claiming.
+  // If the broker reports a fill, let reconciliation settle it first.
+  let broker
+  try{broker=await lookupKbOrder(env,dateToKb(row.tradingDay),row.brokerOrderId!,row.code,row.side)}
+  catch{result.skipped++;continue}
+  if(!broker.found||!broker.order||broker.order.filledQuantity<row.filledQuantity||
+     broker.order.orderQuantity!==row.quantity||broker.order.orderPrice!==row.limitPrice||
+     broker.order.remainingQuantity<=0){
+   result.skipped++;continue
+  }
+  // Conditional claim: ensures the same order cannot be cancelled twice,
+  // even with simultaneous Cron executions. The UNIQUE primary key persists
+  // indefinitely and is NOT cleared by a timeout.
+  const claim=await db.prepare(
+   "INSERT OR IGNORE INTO live_cancel_journal(order_id,broker_order_id,status,cancel_order_no,claimed_at,updated_at) "+
+   "SELECT id,broker_order_id,'CLAIMED',NULL,?,? FROM live_order_journal "+
+   "WHERE id=? AND state IN ('ACCEPTED','PARTIAL') AND broker_order_id=? "+
+   "AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE order_id=?)"
+  ).bind(now.toISOString(),now.toISOString(),row.id,row.brokerOrderId,row.id).run()
+  if(!changed(claim)){result.skipped++;continue}
+  // First claim is irrevocable: a crash here leaves the order for manual review.
+  result.attempted++
+  try{
+   const marked=await db.prepare(
+    "UPDATE live_order_journal SET state='CANCEL_REQUESTED',updated_at=? "+
+    "WHERE id=? AND state IN ('ACCEPTED','PARTIAL') AND broker_order_id=?"
+   ).bind(new Date().toISOString(),row.id,row.brokerOrderId).run()
+   if(!changed(marked)){result.unknown++;continue}
+  }catch{result.unknown++;continue}
+  // If the user disarms in the interim, NEVER send a cancel write. Claim remains.
+  if(!(await getLiveGate(db,env,new Date())).enabled){result.unknown++;continue}
+  let status:'ACKNOWLEDGED'|'UNKNOWN'|'REJECTED'='UNKNOWN'
+  let cancelNo:string|null=null
+  try{
+   const ack=await submitKbCancelOnce(env,row.code,row.brokerOrderId!)
+   status=ack.state==='ACCEPTED'?'ACKNOWLEDGED':ack.state==='REJECTED'?'REJECTED':'UNKNOWN'
+   if(ack.state==='ACCEPTED')cancelNo=ack.brokerOrderNo
+  }catch{status='UNKNOWN'}
+  try{
+   await db.prepare(
+    "UPDATE live_cancel_journal SET status=?,cancel_order_no=?,updated_at=? "+
+    "WHERE order_id=? AND status='CLAIMED'"
+   ).bind(status,cancelNo,new Date().toISOString(),row.id).run()
+  }catch{status='UNKNOWN'}
+  if(status==='ACKNOWLEDGED')result.accepted++
+  else result.unknown++
+ }
+ return result
+}
+
+/** Read-only reconciliation. An accepted cancel acknowledgment NEVER proves
+ * the original open shares were canceled. Terminal CANCELED requires an
+ * independent SSQM2341 completion row linked by both order numbers, plus
+ * quantity conservation. Ambiguous results remain CANCEL_REQUESTED.
+ */
+export async function resolveMissingLiveOrder(db:Db,env:LiveEnv,id:string,now=new Date()){
+ if(!/^[A-Za-z0-9:_.-]{1,120}$/.test(id))return {decision:'ineligible'} as const
+ const raw=await db.prepare('SELECT * FROM live_order_journal WHERE id=?').bind(id).first()
+ if(!raw)return {decision:'ineligible'} as const
+ const row=rowFromDb(raw)
+ const date=new Date(row.tradingDay+'T03:00:00.000Z')
+ // Live buys can reserve a fee buffer above the order's notional.
+ if(row.state!=='UNKNOWN'||row.brokerOrderId!==null||row.filledQuantity!==0||
+    row.side!=='BUY'||row.quantity!==1||!/^\d{6}$/.test(row.code)||
+    !Number.isSafeInteger(row.limitPrice)||row.limitPrice<1||
+    !Number.isSafeInteger(row.reservedWon)||row.reservedWon<row.limitPrice||row.reservedWon>MAX_PILOT_WON||
+    !Number.isFinite(date.getTime())||
+    tradingDay(date)!==row.tradingDay||row.tradingDay>tradingDay(now))return {decision:'ineligible'} as const
+ const sameDay=row.tradingDay===tradingDay(now)
+ const age=now.getTime()-Date.parse(row.updatedAt)
+ if(sameDay&&(!Number.isFinite(age)||age<300_000))return {decision:'too_recent'} as const
+ const gate=await db.prepare('SELECT enabled,trading_day FROM live_execution_gate WHERE id=1').first()
+ if(gate?.enabled!==0)return {decision:'locked'} as const
+ const day=dateToKb(row.tradingDay)
+ try{
+  const history=await listKbRecentOrders(env,1,date,env.KB_MARKET_EGRESS)
+  if(history.partial||history.checkedDates.length!==1||history.checkedDates[0]!==day){
+   const status=history.failedBusinessCodes[day]
+   return {decision:'history_unavailable',day:row.tradingDay,
+    reason:history.failedReasons[day]??'INCOMPLETE',
+    businessCode:status?[status.resultCode,status.processCode,status.processFlag].join('/'):undefined} as const
+  }
+  if(history.orders.some(order=>order.code===row.code))return {decision:'broker_record_found'} as const
+ }catch(error){
+  return {decision:'history_unavailable',day:row.tradingDay,
+   reason:classifyKbOrderHistoryError(error),businessCode:undefined} as const
+ }
+ // A same-day absence is evidence of no visible order, not a definitive
+ // rejection during the session. Keep UNKNOWN until 15:40 KST, then require
+ // a fresh complete history read. The daily claim is retained in all cases.
+ const local=new Date(now.getTime()+9*3_600_000)
+ if(sameDay&&local.getUTCHours()*60+local.getUTCMinutes()<940)
+  return {decision:'no_record_today'} as const
+ const resolved=transitionOrder(row,'REJECTED',0,null,now)
+ const update=await db.prepare(
+  "UPDATE live_order_journal SET state=?,updated_at=? WHERE id=? AND trading_day=? AND code=? "+
+  "AND side='BUY' AND quantity=? AND limit_price=? AND reserved_won=? AND state='UNKNOWN' AND broker_order_id IS NULL "+
+  "AND filled_quantity=0 AND updated_at=? AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE order_id=?) "+
+  "AND EXISTS (SELECT 1 FROM live_execution_gate WHERE id=1 AND enabled=0)"
+ ).bind(resolved.state,resolved.updatedAt,id,row.tradingDay,row.code,row.quantity,row.limitPrice,row.reservedWon,row.updatedAt,id).run()
+ return {decision:changed(update)?'resolved':'ineligible'} as const
+}
+
+/** Recover an uncertain historical order only after the operator identifies the
+ * exact original KB order in M-able. This operation is read-only at KB: never
+ * submit a BUY, SELL or cancel, and never infer cancellation from a zero remainder.
+ * The date-scoped complete history must prove the original and, if applicable,
+ * its linked completed cancellation. Keep all order claims and the daily limit.
+ */
+export async function recoverMissingLiveOrder(
+ db:Db,env:LiveEnv,id:string,brokerOrderNo:string,cancelOrderNo='',now=new Date()
+){
+ const fail=(decision:string,message:string)=>({decision,message})
+ if(!/^[A-Za-z0-9:_.-]{1,120}$/.test(id)||!/^\d{1,15}$/.test(brokerOrderNo)||
+    (cancelOrderNo!==''&&(!/^\d{1,15}$/.test(cancelOrderNo)||cancelOrderNo===brokerOrderNo)))
+  return fail('ineligible','원주문번호와 취소 주문번호를 확인해 주세요.')
+ const raw=await db.prepare('SELECT * FROM live_order_journal WHERE id=?').bind(id).first()
+ if(!raw)return fail('ineligible','주문 원장을 찾지 못했습니다.')
+ const row=rowFromDb(raw)
+ const date=new Date(row.tradingDay+'T03:00:00.000Z')
+ const age=now.getTime()-Date.parse(row.updatedAt)
+ const missing=['UNKNOWN','SENDING'].includes(row.state)&&row.brokerOrderId===null&&row.filledQuantity===0
+ const known=['ACCEPTED','PARTIAL'].includes(row.state)&&row.brokerOrderId===brokerOrderNo&&!!cancelOrderNo
+ if((!missing&&!known)||
+    !['BUY','SELL'].includes(row.side)||!/^\d{6}$/.test(row.code)||
+    !Number.isSafeInteger(row.quantity)||row.quantity<1||
+    !Number.isSafeInteger(row.limitPrice)||row.limitPrice<1||
+    !Number.isFinite(date.getTime())||tradingDay(date)!==row.tradingDay||
+    row.tradingDay>tradingDay(now)||(row.state==='SENDING'&&row.tradingDay===tradingDay(now))||!Number.isFinite(age)||age<120_000)
+  return fail('ineligible','응답 미확정 주문 또는 기존 접수 주문의 취소 증빙만 확인할 수 있습니다. 당일 SENDING은 유지합니다.')
+ // Explicit operator recovery is not permitted while automatic ordering is armed.
+ const gate=await db.prepare('SELECT enabled,trading_day FROM live_execution_gate WHERE id=1').first()
+ if(gate?.enabled!==0)return fail('locked','실계좌 자동매매를 잠근 뒤 복구해 주세요.')
+ const day=dateToKb(row.tradingDay)
+ let history
+ try{history=await listKbRecentOrders(env,1,date,env.KB_MARKET_EGRESS)}
+ catch(error){return fail('history_unavailable','KB 주문내역 조회 실패 · '+classifyKbOrderHistoryError(error))}
+ if(history.partial||history.checkedDates.length!==1||history.checkedDates[0]!==day)
+  return fail('history_unavailable','KB 주문내역 조회 미완료 · '+(history.failedReasons[day]??'INCOMPLETE'))
+ const sameIntent=history.orders.filter(order=>order.code===row.code&&order.side===row.side&&
+  order.orderQuantity===row.quantity&&order.orderPrice===row.limitPrice&&
+  (!order.originalOrderNo||/^0+$/.test(order.originalOrderNo))&&
+  (!order.cancelOrAmend||/^0+$/.test(order.cancelOrAmend)))
+ if(sameIntent.length!==1||sameIntent[0].orderNo!==brokerOrderNo)
+  return fail('ambiguous','원주문번호·종목·수량·지정가가 유일하게 일치하지 않습니다. 원장과 잠금을 유지합니다.')
+ const original=sameIntent[0]
+ if(original.filledQuantity<row.filledQuantity||original.filledQuantity>row.quantity)
+  return fail('ambiguous','KB 체결수량 검증 실패 · 원장을 유지합니다.')
+ let next:'ACCEPTED'|'PARTIAL'|'FILLED'|'CANCELED'
+ let filled=original.filledQuantity
+ if(cancelOrderNo){
+  let proof
+  try{proof=confirmKbCancelLines(history.orders,brokerOrderNo,cancelOrderNo,row.code,row.side,row.quantity,row.filledQuantity)}
+  catch{return fail('cancel_unverified','KB 취소 증빙 검증 실패 · 원장을 유지합니다.')}
+  if(proof.fullyFilled){next='FILLED';filled=row.quantity}
+  else if(proof.confirmed){next='CANCELED';filled=proof.filledQuantity}
+  else return fail('cancel_unverified','KB 최종 취소 증빙이 확인되지 않았습니다. M-able 내역을 다시 확인해 주세요.')
+ }else if(original.filledQuantity===row.quantity&&original.remainingQuantity===0)next='FILLED'
+ else if(original.remainingQuantity>0&&original.filledQuantity+original.remainingQuantity===row.quantity)
+  next=original.filledQuantity>0?'PARTIAL':'ACCEPTED'
+ else return fail('cancel_unverified','미체결 수량이 0인 것만으로 취소 완료를 판단할 수 없습니다. KB 취소 주문번호를 확인해 주세요.')
+ // A previous SENDING row may be recovered only after its trading day ended.
+ // Validate via UNKNOWN without persisting an intermediate state.
+ const uncertain=row.state==='SENDING'?transitionOrder(row,'UNKNOWN',0,null,now):row
+ transitionOrder(uncertain,next,filled,brokerOrderNo,now)
+ const update=await db.prepare(
+  "UPDATE live_order_journal SET state=?,broker_order_id=?,filled_quantity=?,updated_at=? "+
+  "WHERE id=? AND trading_day=? AND code=? AND side=? AND quantity=? AND limit_price=? "+
+  "AND state=? AND broker_order_id IS ? AND filled_quantity=? AND updated_at=? "+
+  "AND EXISTS (SELECT 1 FROM live_execution_gate WHERE id=1 AND enabled=0) "+
+  "AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE order_id=?) "+
+  "AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE broker_order_id=? AND id<>?)"
+ ).bind(next,brokerOrderNo,filled,now.toISOString(),id,row.tradingDay,row.code,row.side,row.quantity,
+  row.limitPrice,row.state,row.brokerOrderId,row.filledQuantity,row.updatedAt,id,brokerOrderNo,id).run()
+ if(!changed(update))return fail('ineligible','주문 상태 또는 잠금이 변경됐거나 이미 연결된 주문번호입니다.')
+ return {decision:'recovered',state:next,message:next==='CANCELED'?'KB 취소 완료 증빙 확인 · 원장 종결':
+  next==='FILLED'?'KB 원주문번호 및 체결 수량 복구 완료':'KB 원주문번호 복구 완료 · 기존 체결 감시로 이어집니다.'}
+}
+
+export async function reconcileLiveOrders(db:Db|undefined,env:LiveEnv):Promise<{checked:number;updated:number;unresolved:number}>{
+ if(!db)return {checked:0,updated:0,unresolved:0}
+ const result=await db.prepare("SELECT * FROM live_order_journal WHERE state IN ('SENDING','UNKNOWN','ACCEPTED','PARTIAL','CANCEL_REQUESTED') ORDER BY created_at LIMIT 10").all()
+ const rows=Array.isArray(result?.results)?result.results:[]
+ let checked=0,updated=0,unresolved=0
+ for(const raw of rows){
+  const row=rowFromDb(raw)
+  if(!row.brokerOrderId){unresolved++;continue}
+  let actual:null|Awaited<ReturnType<typeof lookupKbOrder>>['order']=null
+  let canceled=false
+  let canceledFilled=row.filledQuantity
+  if(row.state==='CANCEL_REQUESTED'){
+   let cancelInfo:any
+   try{
+    cancelInfo=await db.prepare('SELECT status,cancel_order_no,broker_order_id FROM live_cancel_journal WHERE order_id=?')
+     .bind(row.id).first()
+   }catch{unresolved++;continue}
+   if(cancelInfo?.status==='ACKNOWLEDGED'&&
+      cancelInfo?.broker_order_id===row.brokerOrderId&&
+      /^[0-9]{1,15}$/.test(String(cancelInfo?.cancel_order_no??''))&&
+      cancelInfo.cancel_order_no!==row.brokerOrderId){
+    let proof
+    try{
+     proof=await lookupKbCancelEvidence(env,dateToKb(row.tradingDay),
+      row.brokerOrderId,String(cancelInfo.cancel_order_no),row.code,row.side,
+      row.quantity,row.filledQuantity)
+    }catch{unresolved++;continue}
+    checked++
+    if(proof.confirmed){
+     canceled=true
+     canceledFilled=proof.filledQuantity
+    }else if(proof.fullyFilled){
+     actual={orderNo:row.brokerOrderId,code:row.code,side:row.side,
+       orderQuantity:row.quantity,filledQuantity:row.quantity,remainingQuantity:0,
+       orderPrice:row.limitPrice,cancelOrAmend:'',originalOrderNo:''}
+    }else if(proof.original){
+     actual=proof.original
+    }else{unresolved++;continue}
+   }
+  }
+  if(!actual&&!canceled){
+   let found
+   try{found=await lookupKbOrder(env,dateToKb(row.tradingDay),row.brokerOrderId,row.code,row.side)}
+   catch{unresolved++;continue}
+   checked++
+   if(!found.found||!found.order){unresolved++;continue}
+   actual=found.order
+  }
+  if(canceled){
+   try{
+    transitionOrder(row,'CANCELED',canceledFilled,row.brokerOrderId)
+    const update=await db.prepare(
+     "UPDATE live_order_journal SET state='CANCELED',filled_quantity=?,updated_at=? "+
+     "WHERE id=? AND state='CANCEL_REQUESTED' AND filled_quantity=? AND broker_order_id=?"
+    ).bind(canceledFilled,new Date().toISOString(),row.id,row.filledQuantity,row.brokerOrderId).run()
+    if(changed(update))updated++;else unresolved++
+   }catch{unresolved++}
+   continue
+  }
+  if(!actual){unresolved++;continue}
+  if(actual.orderQuantity!==row.quantity||actual.orderPrice!==row.limitPrice||
+     actual.filledQuantity<row.filledQuantity){
+    unresolved++;continue
+  }
+  let next:'ACCEPTED'|'PARTIAL'|'FILLED'|'CANCEL_REQUESTED'
+  if(actual.filledQuantity===row.quantity&&actual.remainingQuantity===0)next='FILLED'
+  else if(actual.remainingQuantity>0)
+   next=row.state==='CANCEL_REQUESTED'?'CANCEL_REQUESTED':actual.filledQuantity>0?'PARTIAL':'ACCEPTED'
+  else{unresolved++;continue}
+  if(next===row.state&&actual.filledQuantity===row.filledQuantity)continue
+  try{
+   transitionOrder(row,next,actual.filledQuantity,row.brokerOrderId)
+   const updatedRow=await db.prepare('UPDATE live_order_journal SET state=?,filled_quantity=?,updated_at=? WHERE id=? AND state=? AND filled_quantity=? AND broker_order_id=?')
+    .bind(next,actual.filledQuantity,new Date().toISOString(),row.id,row.state,row.filledQuantity,row.brokerOrderId).run()
+   if(changed(updatedRow))updated++;else unresolved++
+  }catch{unresolved++}
+ }
+ return {checked,updated,unresolved}
+}
