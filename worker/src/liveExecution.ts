@@ -7,7 +7,7 @@ import {LIVE_BUY_LIMIT_WON,LIVE_BUY_CONFIRMATION,isLiveOrderTick,liveBuyRequired
  */
 import {accountRead,fetchKbObserved,type KbAccountEgress} from './kbAccountRead'
 import {readKbBuyingPower,evaluateBuyPreview} from './liveRiskPreflight'
-import {lookupKbOrder,lookupKbCancelEvidence,listKbRecentOrders,classifyKbOrderHistoryError} from './kbOrderContract'
+import {lookupKbOrder,lookupKbCancelEvidence,listKbRecentOrders,classifyKbOrderHistoryError,confirmKbCancelLines} from './kbOrderContract'
 import {submitKbLimitOnce,submitKbCancelOnce} from './kbOrderSubmit'
 import {getKbAccessToken,kbBaseUrl,type KbCredentials} from './kbToken'
 import {readLiveBuyJournalSummary,transitionOrder,type OrderRecord} from './liveOrderJournal'
@@ -440,6 +440,80 @@ export async function resolveMissingLiveOrder(db:Db,env:LiveEnv,id:string,now=ne
   "AND filled_quantity=0 AND updated_at=? AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE order_id=?)"
  ).bind(resolved.state,resolved.updatedAt,id,row.tradingDay,row.code,row.quantity,row.limitPrice,row.reservedWon,row.updatedAt,id).run()
  return {decision:changed(update)?'resolved':'ineligible'} as const
+}
+
+/** Recover an uncertain historical order only after the operator identifies the
+ * exact original KB order in M-able. This operation is read-only at KB: never
+ * submit a BUY, SELL or cancel, and never infer cancellation from a zero remainder.
+ * The date-scoped complete history must prove the original and, if applicable,
+ * its linked completed cancellation. Keep all order claims and the daily limit.
+ */
+export async function recoverMissingLiveOrder(
+ db:Db,env:LiveEnv,id:string,brokerOrderNo:string,cancelOrderNo='',now=new Date()
+){
+ const fail=(decision:string,message:string)=>({decision,message})
+ if(!/^[A-Za-z0-9:_.-]{1,120}$/.test(id)||!/^\d{1,15}$/.test(brokerOrderNo)||
+    (cancelOrderNo!==''&&(!/^\d{1,15}$/.test(cancelOrderNo)||cancelOrderNo===brokerOrderNo)))
+  return fail('ineligible','원주문번호와 취소 주문번호를 확인해 주세요.')
+ const raw=await db.prepare('SELECT * FROM live_order_journal WHERE id=?').bind(id).first()
+ if(!raw)return fail('ineligible','주문 원장을 찾지 못했습니다.')
+ const row=rowFromDb(raw)
+ const date=new Date(row.tradingDay+'T03:00:00.000Z')
+ const age=now.getTime()-Date.parse(row.updatedAt)
+ if(!['UNKNOWN','SENDING'].includes(row.state)||row.brokerOrderId!==null||row.filledQuantity!==0||
+    !['BUY','SELL'].includes(row.side)||!/^\d{6}$/.test(row.code)||
+    !Number.isSafeInteger(row.quantity)||row.quantity<1||
+    !Number.isSafeInteger(row.limitPrice)||row.limitPrice<1||
+    !Number.isFinite(date.getTime())||tradingDay(date)!==row.tradingDay||
+    row.tradingDay>=tradingDay(now)||!Number.isFinite(age)||age<120_000)
+  return fail('ineligible','이전 거래일의 미확정 주문만 복구할 수 있습니다.')
+ // Explicit operator recovery is not permitted while automatic ordering is armed.
+ const gate=await db.prepare('SELECT enabled,trading_day FROM live_execution_gate WHERE id=1').first()
+ if(gate?.enabled!==0)return fail('locked','실계좌 자동매매를 잠근 뒤 복구해 주세요.')
+ const day=dateToKb(row.tradingDay)
+ let history
+ try{history=await listKbRecentOrders(env,1,date,env.KB_MARKET_EGRESS)}
+ catch(error){return fail('history_unavailable','KB 주문내역 조회 실패 · '+classifyKbOrderHistoryError(error))}
+ if(history.partial||history.checkedDates.length!==1||history.checkedDates[0]!==day)
+  return fail('history_unavailable','KB 주문내역 조회 미완료 · '+(history.failedReasons[day]??'INCOMPLETE'))
+ const sameIntent=history.orders.filter(order=>order.code===row.code&&order.side===row.side&&
+  order.orderQuantity===row.quantity&&order.orderPrice===row.limitPrice&&
+  (!order.originalOrderNo||/^0+$/.test(order.originalOrderNo))&&
+  (!order.cancelOrAmend||/^0+$/.test(order.cancelOrAmend)))
+ if(sameIntent.length!==1||sameIntent[0].orderNo!==brokerOrderNo)
+  return fail('ambiguous','원주문번호·종목·수량·지정가가 유일하게 일치하지 않습니다. 원장과 잠금을 유지합니다.')
+ const original=sameIntent[0]
+ if(original.filledQuantity<row.filledQuantity||original.filledQuantity>row.quantity)
+  return fail('ambiguous','KB 체결수량 검증 실패 · 원장을 유지합니다.')
+ let next:'ACCEPTED'|'PARTIAL'|'FILLED'|'CANCELED'
+ let filled=original.filledQuantity
+ if(cancelOrderNo){
+  let proof
+  try{proof=confirmKbCancelLines(history.orders,brokerOrderNo,cancelOrderNo,row.code,row.side,row.quantity,row.filledQuantity)}
+  catch{return fail('cancel_unverified','KB 취소 증빙 검증 실패 · 원장을 유지합니다.')}
+  if(proof.fullyFilled){next='FILLED';filled=row.quantity}
+  else if(proof.confirmed){next='CANCELED';filled=proof.filledQuantity}
+  else return fail('cancel_unverified','KB 최종 취소 증빙이 확인되지 않았습니다. M-able 내역을 다시 확인해 주세요.')
+ }else if(original.filledQuantity===row.quantity&&original.remainingQuantity===0)next='FILLED'
+ else if(original.remainingQuantity>0&&original.filledQuantity+original.remainingQuantity===row.quantity)
+  next=original.filledQuantity>0?'PARTIAL':'ACCEPTED'
+ else return fail('cancel_unverified','미체결 수량이 0인 것만으로 취소 완료를 판단할 수 없습니다. KB 취소 주문번호를 확인해 주세요.')
+ // A previous SENDING row may be recovered only after its trading day ended.
+ // Validate via UNKNOWN without persisting an intermediate state.
+ const uncertain=row.state==='SENDING'?transitionOrder(row,'UNKNOWN',0,null,now):row
+ transitionOrder(uncertain,next,filled,brokerOrderNo,now)
+ const update=await db.prepare(
+  "UPDATE live_order_journal SET state=?,broker_order_id=?,filled_quantity=?,updated_at=? "+
+  "WHERE id=? AND trading_day=? AND code=? AND side=? AND quantity=? AND limit_price=? "+
+  "AND state=? AND broker_order_id IS NULL AND filled_quantity=0 AND updated_at=? "+
+  "AND EXISTS (SELECT 1 FROM live_execution_gate WHERE id=1 AND enabled=0) "+
+  "AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE order_id=?) "+
+  "AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE broker_order_id=?)"
+ ).bind(next,brokerOrderNo,filled,now.toISOString(),id,row.tradingDay,row.code,row.side,row.quantity,
+  row.limitPrice,row.state,row.updatedAt,id,brokerOrderNo).run()
+ if(!changed(update))return fail('ineligible','주문 상태 또는 잠금이 변경됐거나 이미 연결된 주문번호입니다.')
+ return {decision:'recovered',state:next,message:next==='CANCELED'?'KB 취소 완료 증빙 확인 · 원장 종결':
+  next==='FILLED'?'KB 원주문번호 및 체결 수량 복구 완료':'KB 원주문번호 복구 완료 · 기존 체결 감시로 이어집니다.'}
 }
 
 export async function reconcileLiveOrders(db:Db|undefined,env:LiveEnv):Promise<{checked:number;updated:number;unresolved:number}>{
