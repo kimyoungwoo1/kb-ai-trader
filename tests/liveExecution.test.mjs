@@ -24,12 +24,13 @@ const activeStates=new Set(['RESERVED','SENDING','UNKNOWN','ACCEPTED','PARTIAL',
 test('past unknown buy with a fee-buffer reservation closes only after a complete KB day with no matching symbol',async()=>{
  const sql=new DatabaseSync(':memory:')
  sql.exec(readFileSync('worker/schema-paper.sql','utf8'))
+ sql.exec("INSERT INTO live_execution_gate(id,enabled,trading_day,updated_at) VALUES(1,0,NULL,'2026-11-30T00:00:00Z') ON CONFLICT(id) DO UPDATE SET enabled=0,trading_day=NULL")
  const insert=sql.prepare("INSERT INTO live_order_journal VALUES(?,?,?,?,?,?,?,'UNKNOWN',NULL,0,?,?)")
  insert.run('target','2026-11-18','028670','BUY',1,5130,5182,'2026-11-18T05:18:44Z','2026-11-18T05:18:44Z')
  insert.run('other','2026-11-17','023530','BUY',1,5130,5130,'2026-11-17T05:18:44Z','2026-11-17T05:18:44Z')
  const db={prepare(query){
   const stmt=sql.prepare(query)
-  return {bind(...args){return {first:async()=>stmt.get(...args),run:async()=>({meta:stmt.run(...args)})}}}
+  return {first:async()=>stmt.get(),bind(...args){return {first:async()=>stmt.get(...args),run:async()=>({meta:stmt.run(...args)})}}}
  }}
  const old=globalThis.fetch
  let response
@@ -404,4 +405,90 @@ test('operator recovery requires full matching broker evidence, a locked gate an
   assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM live_order_journal').get().n,1)
   assert.ok(calls.every(path=>['/oauth2/token','/api/v1/ssqm2341'].includes(path)))
  }finally{globalThis.fetch=originalFetch;sql.close()}
+})
+
+test('same-day unknown buy may be compared but only closes after 15:40 and retains its unique daily claim',async()=>{
+ const sql=new DatabaseSync(':memory:')
+ sql.exec(readFileSync('worker/schema-paper.sql','utf8'))
+ sql.exec("INSERT INTO live_execution_gate(id,enabled,trading_day,updated_at) VALUES(1,0,NULL,'2026-12-09T00:00:00Z') ON CONFLICT(id) DO UPDATE SET enabled=0,trading_day=NULL")
+ const insert=sql.prepare("INSERT INTO live_order_journal VALUES(?,?,?,?,?,?,?,'UNKNOWN',NULL,0,?,?)")
+ insert.run('manual-buy-today','2026-12-09','025750','BUY',1,890,899,'2026-12-09T01:39:37Z','2026-12-09T01:39:37Z')
+ const db={prepare(query){const stmt=sql.prepare(query);return {
+  first:async()=>stmt.get(),bind(...args){return {first:async()=>stmt.get(...args),run:async()=>({meta:stmt.run(...args)})}}
+ }}}
+ const originalFetch=globalThis.fetch,calls=[]
+ const ctx=env('same-day-comparison-test')
+ const morning=new Date('2026-12-09T03:16:00Z'),close=new Date('2026-12-09T06:40:00Z')
+ const state=()=>sql.prepare("SELECT state FROM live_order_journal WHERE id='manual-buy-today'").get().state
+ const empty=()=>Response.json({dataHeader:{resultCode:'200',processCode:'1861',processFlag:'B',processMessage:'조회할 자료가 없습니다.'}})
+ let answer=empty
+ globalThis.fetch=async(url,init)=>{
+  const path=new URL(url).pathname
+  calls.push(path)
+  if(path==='/oauth2/token')return Response.json({dataBody:{access_token:'mock',expires_in:3600}})
+  assert.equal(path,'/api/v1/ssqm2341')
+  assert.equal(JSON.parse(init.body).dataBody.ordr_dt,'20261209')
+  return answer()
+ }
+ try{
+  assert.equal((await resolveMissingLiveOrder(db,ctx,'manual-buy-today',new Date('2026-12-09T01:40:00Z'))).decision,'too_recent')
+  assert.equal(calls.length,0)
+  assert.equal((await resolveMissingLiveOrder(db,ctx,'manual-buy-today',morning)).decision,'no_record_today')
+  assert.equal(state(),'UNKNOWN')
+  answer=()=>Response.json({dataHeader:{resultCode:'200',processFlag:'A'},dataBody:{Record1:[],nxt_key:'SAME'}})
+  assert.equal((await resolveMissingLiveOrder(db,ctx,'manual-buy-today',close)).decision,'history_unavailable')
+  assert.equal(state(),'UNKNOWN')
+  answer=()=>Response.json({dataHeader:{resultCode:'200',processFlag:'A'},dataBody:{nxt_key:'',Record1:[{
+   ordr_no:'12345',stnd_is_no:'A025750',trd_dl_ccd_nm:'매수',ordr_q:'1',tl_ccls_q:'0',nccls_q:'1',ordr_uprc:'890'
+  }]}})
+  assert.equal((await resolveMissingLiveOrder(db,ctx,'manual-buy-today',close)).decision,'broker_record_found')
+  assert.equal(state(),'UNKNOWN')
+  sql.exec("UPDATE live_execution_gate SET enabled=1 WHERE id=1")
+  assert.equal((await resolveMissingLiveOrder(db,ctx,'manual-buy-today',close)).decision,'locked')
+  sql.exec("UPDATE live_execution_gate SET enabled=0 WHERE id=1")
+  answer=()=>{sql.exec("UPDATE live_execution_gate SET enabled=1 WHERE id=1");return empty()}
+  assert.equal((await resolveMissingLiveOrder(db,ctx,'manual-buy-today',close)).decision,'ineligible')
+  assert.equal(state(),'UNKNOWN')
+  sql.exec("UPDATE live_execution_gate SET enabled=0 WHERE id=1")
+  answer=empty
+  assert.equal((await resolveMissingLiveOrder(db,ctx,'manual-buy-today',close)).decision,'resolved')
+  assert.equal(state(),'REJECTED')
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM live_order_journal WHERE trading_day='2026-12-09' AND side='BUY'").get().n,1)
+  assert.throws(()=>insert.run('second','2026-12-09','025750','BUY',1,890,899,close.toISOString(),close.toISOString()),/UNIQUE/)
+  assert.ok(calls.every(path=>['/oauth2/token','/api/v1/ssqm2341'].includes(path)))
+ }finally{globalThis.fetch=originalFetch;sql.close()}
+})
+
+test('same-day UNKNOWN recovery requires matching original KB number; same-day SENDING remains untouched',async()=>{
+ const sql=new DatabaseSync(':memory:')
+ sql.exec(readFileSync('worker/schema-paper.sql','utf8'))
+ sql.exec("INSERT INTO live_execution_gate(id,enabled,trading_day,updated_at) VALUES(1,0,NULL,'2026-12-09T00:00:00Z') ON CONFLICT(id) DO UPDATE SET enabled=0,trading_day=NULL")
+ sql.prepare("INSERT INTO live_order_journal VALUES(?,?,?,?,?,?,?,'UNKNOWN',NULL,0,?,?)")
+  .run('today','2026-12-09','025750','BUY',1,890,899,'2026-12-09T01:39:37Z','2026-12-09T01:39:37Z')
+ const db={prepare(query){const stmt=sql.prepare(query);return {
+  first:async()=>stmt.get(),bind(...args){return {first:async()=>stmt.get(...args),run:async()=>({meta:stmt.run(...args)})}}
+ }}}
+ const old=globalThis.fetch,calls=[]
+ globalThis.fetch=async(url)=>{
+  const path=new URL(url).pathname
+  calls.push(path)
+  if(path==='/oauth2/token')return Response.json({dataBody:{access_token:'mock',expires_in:3600}})
+  assert.equal(path,'/api/v1/ssqm2341')
+  return Response.json({dataHeader:{resultCode:'200',processFlag:'A'},dataBody:{Record1:[{
+   ordr_no:'12345',stnd_is_no:'A025750',trd_dl_ccd_nm:'매수',ordr_q:'1',tl_ccls_q:'0',nccls_q:'1',ordr_uprc:'890'
+  }],nxt_key:''}})
+ }
+ const ctx=env('same-day-recovery-test'),now=new Date('2026-12-09T03:16:00Z')
+ try{
+  sql.exec("UPDATE live_order_journal SET state='SENDING'")
+  assert.equal((await recoverMissingLiveOrder(db,ctx,'today','12345','',now)).decision,'ineligible')
+  assert.equal(calls.length,0)
+  sql.exec("UPDATE live_order_journal SET state='UNKNOWN'")
+  assert.equal((await recoverMissingLiveOrder(db,ctx,'today','99999','',now)).decision,'ambiguous')
+  assert.equal((await recoverMissingLiveOrder(db,ctx,'today','12345','',now)).decision,'recovered')
+  const row=sql.prepare("SELECT state,broker_order_id FROM live_order_journal WHERE id='today'").get()
+  assert.equal(row.state,'ACCEPTED')
+  assert.equal(row.broker_order_id,'12345')
+  assert.ok(calls.every(path=>['/oauth2/token','/api/v1/ssqm2341'].includes(path)))
+ }finally{globalThis.fetch=old;sql.close()}
 })
