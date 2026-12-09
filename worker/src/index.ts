@@ -8,7 +8,7 @@ import { formatPaperFillNotification } from './paperFillNotice'
 import { liveTrialApi } from './liveTrial'
 import { reconcileLiveOrders, cancelStaleLiveOrders } from './liveExecution'
 import { paperBackupRoute } from './paperBackupEndpoint'
-import { getKbAccessToken, clearKbAccessToken, revokeKbAccessToken, kbBaseUrl, KbAuthError, isKbOpeningWarmup } from './kbToken'
+import { getKbAccessToken, clearKbAccessToken, revokeKbAccessToken, kbBaseUrl, KbAuthError, isKbOpeningWarmup, prepareKbOpeningToken } from './kbToken'
 import {readKbAccountJson,fetchKbObserved,isKbGatewayFailure,isKbReadTransportFailure,accountRead,marketRead,type MarketEgress} from './kbAccountRead'
 import {runAccountBatch} from './kbAccountBatch'
 import {accountSnapshots} from './kbAccountSnapshots'
@@ -1449,8 +1449,12 @@ const service = {
       if(!env.PAPER_DB)return;
       context.waitUntil((async()=>{
         try{
-          await getKbAccessToken(env);
-          console.log(JSON.stringify({event:'kb_opening_oauth_ready',scheduled_at:scheduledAt.toISOString()}));
+          const result=await prepareKbOpeningToken(env,now);
+          console.log(JSON.stringify({
+            event:result.ready?'kb_opening_oauth_ready':'kb_opening_oauth_unavailable',
+            scheduled_at:scheduledAt.toISOString(),reason:result.reason,
+            expires_at:new Date(result.expiresAt).toISOString()
+          }));
         }catch(error){
           console.warn(JSON.stringify({event:'kb_opening_oauth_unavailable',scheduled_at:scheduledAt.toISOString(),
             upstream_status:error instanceof KbAuthError ? error.upstreamStatus??null : null}));
