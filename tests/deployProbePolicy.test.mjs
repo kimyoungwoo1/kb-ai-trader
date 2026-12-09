@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
+import {spawnSync} from 'node:child_process'
 
 const code=readFileSync('scripts/deploy-verified-production.mjs','utf8')
 
@@ -39,4 +40,13 @@ test('deployment inherits secrets from verified active version, never a retired 
  assert.match(code,/required\)\.map\(name=>\(\{name,type:'inherit',version_id:rollbackVersion\}\)\)/)
  assert.match(code,/ensure\(currentVersion===rollbackVersion/)
  assert.match(code,/ensure\(activeAfter===createdId/)
+})
+
+test('explicit API-token mode fails before any network or Wrangler lookup for empty credentials',()=>{
+ const result=spawnSync(process.execPath,['scripts/deploy-verified-production.mjs','--api-token-auth'],{
+  env:{...process.env,CLOUDFLARE_API_TOKEN:' ',CLOUDFLARE_ACCOUNT_ID:'0123456789abcdef0123456789abcdef'},encoding:'utf8',timeout:5000
+ })
+ assert.equal(result.status,1)
+ assert.match(result.stderr,/Cloudflare API 토큰이 비어 있습니다/)
+ assert.doesNotMatch(result.stdout+result.stderr,/Wrangler 인증 토큰 조회|1\/7 운영 버전/)
 })
