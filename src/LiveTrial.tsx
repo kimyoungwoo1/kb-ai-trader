@@ -19,6 +19,7 @@ type OrderResolution=
 const API='/api/live/trial'
 const decisionLabels:Record<string,string>={
  accepted_not_filled:'KB 주문 접수 · 체결 확인 대기', rejected:'KB 주문 거부',
+ order_auth_not_sent:'KB 인증 실패 · 실제 주문 미전송 (당일 시험 주문 제한 유지)',
  unknown_order_result:'주문 접수 여부 미확정 · 원장 확인 필요',
  budget_exceeded:'1주와 현금 여유분이 5만원 한도를 초과해 매수 보류',
  history_unavailable:'KB 주문·체결 조회 미확인 · 신규 매수 보류',
