@@ -15,7 +15,7 @@ const routes:Route[]=[
 let cache:{key:string;expires:number;savedAt:number;result:AccountBatchResult}|null=null
 
 export async function runAccountBatch(key:string,fetchRoute:(route:string,signal:AbortSignal)=>Promise<AccountBatchEntry>,
- now=Date.now(), budgetMs=30_000):Promise<AccountBatchResult>{
+ now=Date.now(), budgetMs=30_000, routeAlreadyRetried=false):Promise<AccountBatchResult>{
  if(cache?.key===key&&now<cache.expires){
   return {...cache.result,cache_age_ms:Math.max(0,now-cache.savedAt)}
  }
@@ -51,7 +51,9 @@ export async function runAccountBatch(key:string,fetchRoute:(route:string,signal
   await Promise.all(routes.map(async ([name,path])=>{
    results[name]=await readEntry(path)
   }))
-  const candidates=routes.filter(([name])=>transient(results[name]))
+  // The Egress account transport already attempted a direct fallback.
+  // Avoid repeating that entire sequence inside the UI batch coordinator.
+  const candidates=routeAlreadyRetried?[]:routes.filter(([name])=>transient(results[name]))
   if(candidates.length&&!Object.values(results).some(authOrLimit)){
    let reachable=Object.values(results).some(entry=>entry.success)
    for(const [name,path] of candidates){

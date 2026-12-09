@@ -191,3 +191,10 @@ test('a repeated holdings timeout does not stop valuation recovery when cash suc
  assert.equal(result.results.valuation.success,true)
  assert.deepEqual([...attempts.values()],[2,2,1])
 })
+
+test('route-level Egress fallback is not repeated by the account batch',async()=>{
+ let calls=0
+ const result=await runAccountBatch('already-retried-test',async()=>{calls++;return {success:false,status:502,http_status:522}},Date.now(),30000,true)
+ assert.equal(calls,3)
+ assert.equal(result.results.holdings.success,false)
+})

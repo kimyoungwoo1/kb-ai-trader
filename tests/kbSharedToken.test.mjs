@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {build} from 'esbuild'
+import {DatabaseSync} from 'node:sqlite'
 
 const artifact=await build({entryPoints:['worker/src/kbToken.ts'],bundle:true,platform:'node',format:'esm',write:false})
 const source=Buffer.from(artifact.outputFiles[0].contents).toString('base64')
@@ -135,4 +136,19 @@ test('a failed early renewal does not erase a still-valid existing token',async 
   assert.equal(await a.getKbAccessToken(env),'old-still-valid')
   assert.equal(grants,2)
  }finally{globalThis.fetch=oldFetch}
+})
+
+test('concurrent isolates use a single D1 OAuth issuer and the encrypted result',async()=>{
+ const sql=new DatabaseSync(':memory:')
+ sql.exec('CREATE TABLE kb_oauth_issue_lease(scope TEXT PRIMARY KEY,owner TEXT NOT NULL,expires_at INTEGER NOT NULL); CREATE TABLE kb_oauth_token_cache(id INTEGER PRIMARY KEY,key_fingerprint TEXT,nonce_b64 TEXT,token_b64 TEXT,expires_at INTEGER)')
+ const store={prepare(query){const stmt=sql.prepare(query);return {first:async()=>stmt.get(),bind(...args){return {first:async()=>stmt.get(...args),run:async()=>({meta:stmt.run(...args)})}}}}}
+ const env={...config,KB_APP_KEY:'lease-isolate-key',PAPER_DB:store}
+ const old=globalThis.fetch;let grants=0
+ globalThis.fetch=async()=>{grants++;await new Promise(resolve=>setTimeout(resolve,50));return Response.json({dataBody:{access_token:'leased-token',expires_in:3600}})}
+ try{
+  const [a,b]=await Promise.all([load('lease-a'),load('lease-b')])
+  assert.deepEqual(await Promise.all([a.getKbAccessToken(env),b.getKbAccessToken(env)]),['leased-token','leased-token'])
+  assert.equal(grants,1)
+  assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM kb_oauth_issue_lease').get().n,0)
+ }finally{globalThis.fetch=old;sql.close()}
 })

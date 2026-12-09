@@ -161,7 +161,7 @@ export async function lookupKbCancelEvidence(
  let nextKey=''
  for(let page=0;page<10;page++){
   const {path,body}=makeOrderInquiry(day,nextKey)
-  const response=await fetch(kbBaseUrl(env)+path,{
+  const response=await fetchKbObserved(kbBaseUrl(env)+path,{
    method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
    body:JSON.stringify(body),signal:AbortSignal.timeout(15000)
   })
@@ -189,7 +189,7 @@ export async function lookupKbOrder(env:KbCredentials,day:string,orderNo:string,
  for(let page=0;page<10;page++){
    const {path,body}=makeOrderInquiry(day,nextKey)
    // Query is read-only. Returned data is filtered to requested order only.
-   const response=await fetch(kbBaseUrl(env)+path,{
+   const response=await fetchKbObserved(kbBaseUrl(env)+path,{
      method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
      body:JSON.stringify(body),signal:AbortSignal.timeout(15000)
    })
@@ -362,14 +362,24 @@ export async function listKbRecentOrders(env:KbCredentials,days:1|3|5=3,now=new 
 
 // Share only simultaneous UI reads within this isolate. Arming and order
 // reconciliation still make their own brokerage checks.
-const pendingOrderViews = new Map<string, ReturnType<typeof listKbRecentOrders>>()
+// UI-only completed results. Do not share a Promise owning another request's
+// network I/O across Cloudflare invocations; actual trade checks never use this.
+const completedOrderViews = new Map<string,{at:number;result:Awaited<ReturnType<typeof listKbRecentOrders>>}>()
 export async function listKbRecentOrdersForView(env:KbCredentials,days:1|3|5,now=new Date()){
  const dates=recentKbTradingDates(now,days)
  const key=JSON.stringify([kbBaseUrl(env),env.KB_APP_KEY,env.KB_APP_SECRET,dates])
- const pending=pendingOrderViews.get(key)
- if(pending)return pending
- const request=listKbRecentOrders(env,days,now)
- pendingOrderViews.set(key,request)
- try{return await request}
- finally{pendingOrderViews.delete(key)}
+ const at=Date.now()
+ for(const [k,value] of completedOrderViews)if(at-value.at>=10_000||at<value.at)completedOrderViews.delete(k)
+ const cached=completedOrderViews.get(key)
+ if(cached){
+  console.log(JSON.stringify({event:'kb_order_view_cache',hit:true,days}))
+  return cached.result
+ }
+ const result=await listKbRecentOrders(env,days,now)
+ if(!result.partial&&result.checkedDates.length===days){
+  if(completedOrderViews.size>=8)completedOrderViews.delete(completedOrderViews.keys().next().value!)
+  completedOrderViews.set(key,{at:Date.now(),result})
+ }
+ console.log(JSON.stringify({event:'kb_order_view_cache',hit:false,days}))
+ return result
 }

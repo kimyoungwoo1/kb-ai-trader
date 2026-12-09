@@ -42,6 +42,7 @@ export async function accountSnapshots(env: KbCredentials, batch: AccountBatchRe
    const aad = utf8.encode(JSON.stringify([scope,item]))
    try {
     if (entry.success) {
+     if(typeof batch.cache_age_ms==='number')return
      const data = displayData(item,entry.data)
      if (!data || typeof entry.checked_at !== 'string') return
      const iv = crypto.getRandomValues(new Uint8Array(12))

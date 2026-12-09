@@ -188,7 +188,8 @@ const service = {
         const response=await service.fetch(subrequest,env)
         const body=await response.json() as Record<string,unknown>
         return {...body,status:response.status,success:body.success===true}
-      })
+      },Date.now(),30_000,!!env.KB_MARKET_EGRESS)
+      console.log(JSON.stringify({event:'kb_account_batch_cache',hit:typeof result.cache_age_ms==='number',requested:3}));
       const last_success = await accountSnapshots(env, result)
       return new Response(JSON.stringify({...result,last_success}),{
         headers:{...corsHeaders,"Cache-Control":"no-store","Content-Type":"application/json"}

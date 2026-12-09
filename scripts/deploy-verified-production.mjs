@@ -383,6 +383,7 @@ async function main(){
       "CREATE TABLE IF NOT EXISTS dart_scan_progress (slot TEXT PRIMARY KEY, window_range TEXT NOT NULL, scan_started_at INTEGER NOT NULL, payload TEXT)",
       "CREATE TABLE IF NOT EXISTS kb_account_display_snapshot (scope TEXT NOT NULL,item TEXT NOT NULL,checked_at TEXT NOT NULL,nonce TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(scope,item))",
       "CREATE TABLE IF NOT EXISTS kb_oauth_token_cache (id INTEGER PRIMARY KEY CHECK(id=1),key_fingerprint TEXT NOT NULL,nonce_b64 TEXT NOT NULL,token_b64 TEXT NOT NULL,expires_at INTEGER NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS kb_oauth_issue_lease (scope TEXT PRIMARY KEY,owner TEXT NOT NULL,expires_at INTEGER NOT NULL)",
       "CREATE TABLE IF NOT EXISTS live_execution_gate (id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)), trading_day TEXT, updated_at TEXT NOT NULL)",
       "CREATE TABLE IF NOT EXISTS live_cancel_journal (order_id TEXT PRIMARY KEY, broker_order_id TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('CLAIMED','ACKNOWLEDGED','UNKNOWN','REJECTED')), cancel_order_no TEXT UNIQUE, claimed_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
     ]){

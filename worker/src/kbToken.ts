@@ -117,6 +117,34 @@ export async function getKbAccessToken(env: KbCredentials, minimumValidUntil=0):
   const load = async (): Promise<string> => {
     const shared=await loadSharedToken(env,key)
     if(shared && cached?.key===key && cached.expiresAt>=minimumValidUntil)return shared
+    // Cross-isolate lease: wait briefly for the issuer's encrypted result.
+    // Older/missing schema or a D1 failure preserves the original fallback.
+    const db=env.PAPER_DB
+    const owner=crypto.randomUUID()
+    let scope:string|undefined,ownsLease=false
+    if(db){
+      try{
+        scope=(await sharedCrypto(env)).fingerprint
+        for(let n=0;n<5;n++){
+          const at=Date.now()
+          const claim=await db.prepare("INSERT INTO kb_oauth_issue_lease(scope,owner,expires_at) VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET owner=excluded.owner,expires_at=excluded.expires_at WHERE kb_oauth_issue_lease.expires_at<=?")
+            .bind(scope,owner,at+45_000,at).run()
+          if(Number(claim?.meta?.changes)===1){ownsLease=true;break}
+          await new Promise(resolve=>setTimeout(resolve,500))
+          const ready=await loadSharedToken(env,key)
+          if(ready&&cached?.key===key&&cached.expiresAt>=minimumValidUntil)return ready
+        }
+        if(!ownsLease)throw new KbAuthError('다른 서버의 KB 토큰 발급 진행 중 · 다음 조회에서 재사용',503)
+      }catch(error){
+        if(error instanceof KbAuthError)throw error
+        scope=undefined
+      }
+    }
+    try{
+    if(ownsLease){
+      const ready=await loadSharedToken(env,key)
+      if(ready&&cached?.key===key&&cached.expiresAt>=minimumValidUntil)return ready
+    }
     const requestId=crypto.randomUUID()
     let response: Response | undefined
     // Retry an explicit gateway 522 or transport failure once. The whole
@@ -168,6 +196,11 @@ export async function getKbAccessToken(env: KbCredentials, minimumValidUntil=0):
     cached = entry
     rejectedToken=null
     return token
+    }finally{
+      if(ownsLease&&scope)try{
+        await db.prepare('DELETE FROM kb_oauth_issue_lease WHERE scope=? AND owner=?').bind(scope,owner).run()
+      }catch{/* Lease expires automatically. */}
+    }
   }
   const promise = load()
   inflight = promise
