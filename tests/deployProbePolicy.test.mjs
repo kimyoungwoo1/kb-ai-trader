@@ -50,3 +50,14 @@ test('explicit API-token mode fails before any network or Wrangler lookup for em
  assert.match(result.stderr,/Cloudflare API 토큰이 비어 있습니다/)
  assert.doesNotMatch(result.stdout+result.stderr,/Wrangler 인증 토큰 조회|1\/7 운영 버전/)
 })
+
+test('post-switch verification and rollback reuse the management API without Wrangler',()=>{
+ assert.match(code,/const activeApiVersion=async\(\)=>parseActiveDeployment\(await api\(deploymentUrl\(\)\)\)\.version_id/)
+ assert.match(code,/const activeAfter=await confirmApiVersion\(candidateVersion,rollbackVersion\)/)
+ assert.match(code,/else if\(now!==candidateVersion\)/)
+ assert.match(code,/try\{await deployVersion\(rollbackVersion\)\}/)
+ assert.match(code,/const restored=await confirmApiVersion\(rollbackVersion,candidateVersion\)/)
+ assert.doesNotMatch(code,/\['wrangler','(?:deployments','status|rollback)'/)
+ const confirm=code.slice(code.indexOf('async function confirmApiVersion'),code.indexOf('async function readProductionHealth'))
+ assert.doesNotMatch(confirm,/deployVersion\(|method:'POST'/)
+})
