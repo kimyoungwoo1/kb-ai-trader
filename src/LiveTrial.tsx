@@ -86,10 +86,10 @@ export function LiveOrderRecovery({order,token,locked,onRefresh}:{order:LiveOrde
  const [absenceOpen,setAbsenceOpen]=useState(false)
  const [absenceConfirmed,setAbsenceConfirmed]=useState(false)
  const today=kstTradingDay()
- const missing=(order.state==='UNKNOWN'||(order.state==='SENDING'&&order.trading_day<today))&&!order.broker_order_id&&
+ const proof=storedOrderProof(order)
+ const missing=(order.state==='UNKNOWN'||(order.state==='SENDING'&&(order.trading_day<today||proof?.outcome==='post_fence_committed')))&&!order.broker_order_id&&
   order.filled_quantity===0&&order.trading_day<=today
  const rejected=canReviewRejection(order)
- const proof=storedOrderProof(order)
  const unsent=order.side==='BUY'&&!order.broker_order_id&&order.filled_quantity===0&&
   (order.state==='RESERVED'||(order.state==='SENDING'&&proof?.outcome==='awaiting_post_fence'&&proof.post_started===false))
  const absence=(missing&&order.state==='UNKNOWN'&&order.side==='BUY')||rejected||unsent

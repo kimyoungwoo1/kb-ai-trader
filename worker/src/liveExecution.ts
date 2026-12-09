@@ -600,6 +600,9 @@ export async function recoverMissingLiveOrder(
  const row=rowFromDb(raw)
  const date=new Date(row.tradingDay+'T03:00:00.000Z')
  const age=now.getTime()-Date.parse(row.updatedAt)
+ let sendProof:BrokerWriteDiagnostic|undefined
+ try{sendProof=JSON.parse(raw.write_diagnostic||'null')??undefined}catch{}
+ const fenced=sendProof?.outcome==='post_fence_committed'&&sendProof.stage==='pre_send'&&sendProof.post_started===true&&sendProof.journal_saved===true&&sendProof.side===row.side&&sendProof.tr===(row.side==='BUY'?'SSAM1802':'SSAM1801')
  const missing=['UNKNOWN','SENDING'].includes(row.state)&&row.brokerOrderId===null&&row.filledQuantity===0
  const known=['ACCEPTED','PARTIAL'].includes(row.state)&&row.brokerOrderId===brokerOrderNo&&!!cancelOrderNo
  if((!missing&&!known)||
@@ -607,8 +610,8 @@ export async function recoverMissingLiveOrder(
     !Number.isSafeInteger(row.quantity)||row.quantity<1||
     !Number.isSafeInteger(row.limitPrice)||row.limitPrice<1||
     !Number.isFinite(date.getTime())||tradingDay(date)!==row.tradingDay||
-    row.tradingDay>tradingDay(now)||(row.state==='SENDING'&&row.tradingDay===tradingDay(now))||!Number.isFinite(age)||age<120_000)
-  return fail('ineligible','응답 미확정 주문 또는 기존 접수 주문의 취소 증빙만 확인할 수 있습니다. 당일 SENDING은 유지합니다.')
+    row.tradingDay>tradingDay(now)||(row.state==='SENDING'&&row.tradingDay===tradingDay(now)&&(!fenced||age<300_000))||!Number.isFinite(age)||age<120_000)
+  return fail('ineligible','응답 미확정 주문 또는 기존 접수 주문의 취소 증빙만 확인할 수 있습니다. 당일 SENDING은 전송 허가 증빙이 있고 5분이 지난 경우에만 복구합니다.')
  // Explicit operator recovery is not permitted while automatic ordering is armed.
  const gate=await db.prepare('SELECT enabled,trading_day FROM live_execution_gate WHERE id=1').first()
  if(gate?.enabled!==0)return fail('locked','실계좌 자동매매를 잠근 뒤 복구해 주세요.')
@@ -640,7 +643,7 @@ export async function recoverMissingLiveOrder(
  else if(original.remainingQuantity>0&&original.filledQuantity+original.remainingQuantity===row.quantity)
   next=original.filledQuantity>0?'PARTIAL':'ACCEPTED'
  else return fail('cancel_unverified','미체결 수량이 0인 것만으로 취소 완료를 판단할 수 없습니다. KB 취소 주문번호를 확인해 주세요.')
- // A previous SENDING row may be recovered only after its trading day ended.
+ // Same-day fenced SENDING may be recovered from positive broker evidence only.
  // Validate via UNKNOWN without persisting an intermediate state.
  const uncertain=row.state==='SENDING'?transitionOrder(row,'UNKNOWN',0,null,now):row
  transitionOrder(uncertain,next,filled,brokerOrderNo,now)

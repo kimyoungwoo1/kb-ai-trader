@@ -645,6 +645,7 @@ test('recover only a pending pre-POST claim, never an already committed fence or
   assert.equal((await resolveMissingLiveOrder(db,ctx,'pending',monday)).decision,'ineligible')
   set(JSON.stringify({...pending,outcome:'post_fence_committed',post_started:true}))
   assert.equal((await resolveMissingLiveOrder(db,ctx,'pending',monday)).decision,'ineligible')
+  assert.equal((await recoverMissingLiveOrder(db,ctx,'pending','12345','',monday)).decision,'ambiguous')
   set(JSON.stringify(pending))
   assert.equal((await resolveMissingLiveOrder(db,ctx,'pending',monday)).decision,'retry_verified')
   const result=sql.prepare("SELECT state,retry_exempt FROM live_order_journal WHERE id='pending'").get()
