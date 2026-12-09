@@ -433,7 +433,12 @@ export async function resolveMissingLiveOrder(db:Db,env:LiveEnv,id:string,now=ne
     !Number.isSafeInteger(row.limitPrice)||row.limitPrice<1||
     !Number.isSafeInteger(row.reservedWon)||row.reservedWon<row.limitPrice||row.reservedWon>MAX_PILOT_WON||
     !Number.isFinite(date.getTime())||
-    tradingDay(date)!==row.tradingDay||row.tradingDay>=tradingDay(now))return {decision:'ineligible'} as const
+    tradingDay(date)!==row.tradingDay||row.tradingDay>tradingDay(now))return {decision:'ineligible'} as const
+ const sameDay=row.tradingDay===tradingDay(now)
+ const age=now.getTime()-Date.parse(row.updatedAt)
+ if(sameDay&&(!Number.isFinite(age)||age<300_000))return {decision:'too_recent'} as const
+ const gate=await db.prepare('SELECT enabled,trading_day FROM live_execution_gate WHERE id=1').first()
+ if(gate?.enabled!==0)return {decision:'locked'} as const
  const day=dateToKb(row.tradingDay)
  try{
   const history=await listKbRecentOrders(env,1,date,env.KB_MARKET_EGRESS)
@@ -448,11 +453,18 @@ export async function resolveMissingLiveOrder(db:Db,env:LiveEnv,id:string,now=ne
   return {decision:'history_unavailable',day:row.tradingDay,
    reason:classifyKbOrderHistoryError(error),businessCode:undefined} as const
  }
+ // A same-day absence is evidence of no visible order, not a definitive
+ // rejection during the session. Keep UNKNOWN until 15:40 KST, then require
+ // a fresh complete history read. The daily claim is retained in all cases.
+ const local=new Date(now.getTime()+9*3_600_000)
+ if(sameDay&&local.getUTCHours()*60+local.getUTCMinutes()<940)
+  return {decision:'no_record_today'} as const
  const resolved=transitionOrder(row,'REJECTED',0,null,now)
  const update=await db.prepare(
   "UPDATE live_order_journal SET state=?,updated_at=? WHERE id=? AND trading_day=? AND code=? "+
   "AND side='BUY' AND quantity=? AND limit_price=? AND reserved_won=? AND state='UNKNOWN' AND broker_order_id IS NULL "+
-  "AND filled_quantity=0 AND updated_at=? AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE order_id=?)"
+  "AND filled_quantity=0 AND updated_at=? AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE order_id=?) "+
+  "AND EXISTS (SELECT 1 FROM live_execution_gate WHERE id=1 AND enabled=0)"
  ).bind(resolved.state,resolved.updatedAt,id,row.tradingDay,row.code,row.quantity,row.limitPrice,row.reservedWon,row.updatedAt,id).run()
  return {decision:changed(update)?'resolved':'ineligible'} as const
 }
@@ -482,8 +494,8 @@ export async function recoverMissingLiveOrder(
     !Number.isSafeInteger(row.quantity)||row.quantity<1||
     !Number.isSafeInteger(row.limitPrice)||row.limitPrice<1||
     !Number.isFinite(date.getTime())||tradingDay(date)!==row.tradingDay||
-    row.tradingDay>tradingDay(now)||(missing&&row.tradingDay===tradingDay(now))||!Number.isFinite(age)||age<120_000)
-  return fail('ineligible','이전 거래일의 미확정 주문 또는 기존 접수 주문의 취소 증빙만 확인할 수 있습니다.')
+    row.tradingDay>tradingDay(now)||(row.state==='SENDING'&&row.tradingDay===tradingDay(now))||!Number.isFinite(age)||age<120_000)
+  return fail('ineligible','응답 미확정 주문 또는 기존 접수 주문의 취소 증빙만 확인할 수 있습니다. 당일 SENDING은 유지합니다.')
  // Explicit operator recovery is not permitted while automatic ordering is armed.
  const gate=await db.prepare('SELECT enabled,trading_day FROM live_execution_gate WHERE id=1').first()
  if(gate?.enabled!==0)return fail('locked','실계좌 자동매매를 잠근 뒤 복구해 주세요.')
