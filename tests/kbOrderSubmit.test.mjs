@@ -105,3 +105,68 @@ test('success-shaped broker body on HTTP 503 never acknowledges any write',async
   assert.equal((await submitKbCancelOnce(env,order.code,'0060000705')).state,'UNKNOWN')
  }finally{globalThis.fetch=orig}
 })
+
+test('OAuth rejection is proven unsent and produces safe diagnostics without an order POST',async()=>{
+ const calls=[],diagnostics=[]
+ globalThis.fetch=async(url)=>{
+  calls.push(String(url))
+  assert.ok(String(url).endsWith(key))
+  return Response.json({dataHeader:{resultCode:'401',processFlag:'E'}},{status:401})
+ }
+ try{
+  const result=await submitKbLimitOnce({...env,KB_APP_KEY:'auth-not-sent-test'},'BUY',
+   {code:'025750',price:890,quantity:1},d=>diagnostics.push(d))
+  assert.equal(result.state,'REJECTED')
+  assert.equal(result.notSent,'authentication')
+  assert.equal(calls.length,1)
+  assert.equal(diagnostics[0].post_started,false)
+  assert.equal(diagnostics[0].http_status,401)
+  assert.equal(diagnostics[0].stage,'authentication')
+ }finally{globalThis.fetch=orig}
+})
+
+test('gate closed after OAuth never starts the broker POST',async()=>{
+ let posts=0
+ const diagnostics=[]
+ globalThis.fetch=async(url)=>{
+  if(String(url).endsWith(key))return tokenReply()
+  posts++
+  throw Error('must not send')
+ }
+ try{
+  const result=await submitKbLimitOnce({...env,KB_APP_KEY:'late-gate-test'},'BUY',
+   {code:'025750',price:890,quantity:1},d=>diagnostics.push(d),async()=>false)
+  assert.equal(result.notSent,'pre_send')
+  assert.equal(posts,0)
+  assert.equal(diagnostics[0].post_started,false)
+ }finally{globalThis.fetch=orig}
+})
+
+test('HTML 522 and unexpected business acknowledgments retain UNKNOWN and expose only safe metadata',async()=>{
+ const diagnostics=[]
+ let posts=0
+ globalThis.fetch=async(url,options)=>{
+  if(String(url).endsWith(key))return tokenReply()
+  posts++
+  assert.equal(options.redirect,'manual')
+  assert.equal(options.headers.Authorization,'Bearer dummy-test-token')
+  return posts===1?new Response('<html>gateway</html>',{status:522}):
+   Response.json({dataHeader:{resultCode:'200',processCode:'1861',processFlag:'B',
+    processMessage:'sensitive raw message'},dataBody:{ordr_no:'',account:'sensitive account'}})
+ }
+ try{
+  const isolated={...env,KB_APP_KEY:'diagnostic-522-test'}
+  const order={code:'025750',price:890,quantity:1}
+  assert.equal((await submitKbLimitOnce(isolated,'BUY',order,d=>diagnostics.push(d))).state,'UNKNOWN')
+  assert.equal(posts,1)
+  assert.equal(diagnostics[0].outcome,'non_json')
+  assert.equal(diagnostics[0].http_status,522)
+  // A separate adapter invocation here is a synthetic test, not an order retry.
+  assert.equal((await submitKbLimitOnce(isolated,'BUY',order,d=>diagnostics.push(d))).state,'UNKNOWN')
+  assert.equal(posts,2)
+  assert.equal(diagnostics[1].process_code,'1861')
+  assert.equal(diagnostics[1].order_number_present,false)
+  assert.ok(!JSON.stringify(diagnostics).includes('dummy-test-token'))
+  assert.ok(!JSON.stringify(diagnostics).includes('sensitive'))
+ }finally{globalThis.fetch=orig}
+})
