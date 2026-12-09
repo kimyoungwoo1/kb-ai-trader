@@ -30,3 +30,13 @@ test('transient KB gateway failures allow longer verification on the same versio
  assert.match(code,/error\?\.gatewayIssue\?maxAttempts:5/)
  assert.doesNotMatch(code,/gatewayIssue&&attempt>=3/)
 })
+
+test('deployment inherits secrets from verified active version, never a retired historical UUID',()=>{
+ assert.doesNotMatch(code,/\bknownGood\b|dafe0360-d736-4bf2-8a82-eb4ed03e48a4/)
+ assert.match(code,/rollbackVersion=active\.version_id/)
+ assert.match(code,/const live=await api\(root\+'\/workers\/workers\/'\+workerId\+'\/versions\/'\+rollbackVersion\)/)
+ assert.match(code,/verifyVersion\(live,'현재 운영 버전'\)/)
+ assert.match(code,/required\)\.map\(name=>\(\{name,type:'inherit',version_id:rollbackVersion\}\)\)/)
+ assert.match(code,/ensure\(currentVersion===rollbackVersion/)
+ assert.match(code,/ensure\(activeAfter===createdId/)
+})
