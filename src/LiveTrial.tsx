@@ -128,7 +128,7 @@ export function LiveOrderRecovery({order,token,locked,onRefresh}:{order:LiveOrde
   {absence&&<button type="button" className="outline-button" disabled={!locked||pending}
    onClick={()=>{setAbsenceOpen(value=>!value);setOpen(false);setFeedback('');setAbsenceConfirmed(false)}}>KB 주문내역 대조</button>}
   {absenceOpen&&absence&&<div style={{display:'grid',gap:8}}>
-   <p className="notification-hint">{order.trading_day} · {order.code} · 동일 계좌의 M-able 전체 주문내역(미체결·거부·체결 포함)을 먼저 확인하세요. KB 전체 조회가 완료된 경우에만 종결할 수 있습니다. {unsent?'예약/전송 전 기록과 KB 전체 내역을 대조합니다. 최소 5분 후 전송 차단을 원자적으로 확정할 수 있는 경우에만 수동 재시험이 가능합니다.':rejected?'명시적 KB 거부 증빙과 전체 주문내역을 대조한 뒤 수동 재시험 예외를 부여합니다. 최소 5분 후 가능하며 당일 접수 1회, 최대 3회 시도 제한은 유지합니다.':'당일 미확정 내역 없음은 15:40 KST 이후 다시 조회해 종결하며 당일 매수 1회 제한은 유지합니다.'}</p>
+   <p className="notification-hint">{order.trading_day} · {order.code} · 동일 계좌의 M-able 전체 주문내역(미체결·거부·체결 포함)을 먼저 확인하세요. KB 전체 조회가 완료된 경우에만 종결할 수 있습니다. {unsent?'예약/전송 전 기록과 KB 전체 내역을 대조합니다. 최소 5분 후 전송 차단을 원자적으로 확정할 수 있는 경우에만 수동 재시험이 가능합니다.':rejected?'명시적 KB 거부 증빙과 전체 주문내역을 대조한 뒤 수동 재시험 예외를 부여합니다. 최소 5분 후 가능하며 수동 접수 횟수 제한은 없지만 당일 실패 3회 제한은 유지합니다.':'당일 미확정 내역 없음은 15:40 KST 이후 다시 조회해 종결하며 자동매매의 당일 매수 제한은 유지합니다.'}</p>
    <label><input type="checkbox" checked={absenceConfirmed} disabled={pending} onChange={e=>setAbsenceConfirmed(e.target.checked)}/> M-able 전체 주문내역에 해당 종목 주문이 없습니다.</label>
    <button type="button" className="outline-button" disabled={!locked||!absenceConfirmed||pending} onClick={()=>void compareAbsence()}>
     {pending?'KB 전체 주문내역 대조 중…':'내역 없음 확인 · KB 대조 시작'}</button>

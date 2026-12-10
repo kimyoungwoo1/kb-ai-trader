@@ -407,9 +407,12 @@ async function main(){
       await journalQuery('ALTER TABLE live_order_journal ADD COLUMN write_diagnostic TEXT')
     if(!columns.some(c=>c.name==='retry_exempt'))
       await journalQuery("ALTER TABLE live_order_journal ADD COLUMN retry_exempt INTEGER NOT NULL DEFAULT 0 CHECK(retry_exempt IN (0,1) AND (retry_exempt=0 OR (side='BUY' AND state='REJECTED' AND broker_order_id IS NULL AND filled_quantity=0)))")
-    await journalQuery("CREATE UNIQUE INDEX IF NOT EXISTS idx_live_order_one_blocking_buy_per_day ON live_order_journal(trading_day) WHERE side='BUY' AND retry_exempt=0")
-    const indexes=await journalQuery("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_live_order_one_blocking_buy_per_day'")
-    ensure(indexes.length===1&&indexes[0].sql.includes("WHERE side='BUY' AND retry_exempt=0")&&indexes[0].sql.includes('UNIQUE INDEX'),'D1 신규 매수 고유 제약 검증 실패')
+    await journalQuery("CREATE UNIQUE INDEX IF NOT EXISTS idx_live_order_one_blocking_buy_per_day_v2 ON live_order_journal(trading_day) WHERE side='BUY' AND retry_exempt=0 AND (state<>'CANCELED' OR filled_quantity>0)")
+    const indexes=await journalQuery("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_live_order_one_blocking_buy_per_day_v2'")
+    ensure(indexes.length===1&&indexes[0].sql.includes("WHERE side='BUY' AND retry_exempt=0 AND (state<>'CANCELED' OR filled_quantity>0)")&&indexes[0].sql.includes('UNIQUE INDEX'),'D1 신규 매수 고유 제약 검증 실패')
+    // Create and verify the stricter active-order uniqueness before dropping
+    // the legacy index. Old runtime versions still retain their daily guard.
+    await journalQuery('DROP INDEX IF EXISTS idx_live_order_one_blocking_buy_per_day')
     await journalQuery('DROP INDEX IF EXISTS idx_live_order_one_buy_per_day')
     console.log('✓ D1 기존 주문 보존 · 미전송 증빙 및 매수 고유 제약 검증 완료')
     console.log('✓ D1 가상매매 백업 데이터베이스 및 테이블 검증 완료')

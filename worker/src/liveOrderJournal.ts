@@ -71,12 +71,13 @@ export const LIVE_ORDER_API_CONTRACT={
  verified:false,
 } as const
 
-// Automatic orders still count all attempts. Manual tests can only reuse a
-// proven empty slot, up to three total attempts. The unique index is independent.
-export const MAX_MANUAL_BUY_ATTEMPTS=3
+// Automatic orders still count every buy attempt. Manual buys do not have
+// a daily accepted-order count cap. Keep a separate three-failure safety cap
+// and require evidence before releasing any rejected or uncertain attempt.
+export const MAX_MANUAL_BUY_FAILURES=3
 export async function readLiveBuyJournalSummary(db:any,day:string,manual=false){
  const daily=manual
-  ? "SELECT CASE WHEN COUNT(*)>="+MAX_MANUAL_BUY_ATTEMPTS+" THEN COUNT(*) ELSE COALESCE(SUM(CASE WHEN retry_exempt=0 THEN 1 ELSE 0 END),0) END AS n FROM live_order_journal WHERE trading_day=? AND side='BUY'"
+  ? "SELECT CASE WHEN COUNT(*)>="+MAX_MANUAL_BUY_FAILURES+" THEN COUNT(*) ELSE COALESCE(SUM(CASE WHEN retry_exempt=0 THEN 1 ELSE 0 END),0) END AS n FROM live_order_journal WHERE trading_day=? AND side='BUY' AND state='REJECTED'"
   : "SELECT COUNT(*) AS n FROM live_order_journal WHERE trading_day=? AND side='BUY'"
  const [buy,active,held,principal]=await Promise.all([
   db.prepare(daily).bind(day).first(),

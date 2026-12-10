@@ -200,7 +200,7 @@ export default function ManualLimitOrder({ token }: { token: string }) {
   const orders = status?.orders?.filter(order => order.id.startsWith('manual-buy-')) ?? []
   return <section className="notification-page">
     <div className="page-heading"><div><div className="eyebrow">MANUAL LIMIT ORDER</div><h1>지정가 주문</h1>
-      <p>정규장 국내주식 지정가 매수 · 수수료 여유금 포함 5만 원 · 자동매매와 당일 매수 1회 한도 공유 · 미전송/검증된 거부만 수동 최대 3회 시도</p>
+      <p>정규장 국내주식 지정가 매수 · 수수료 여유금 포함 5만 원 · 수동 매수 일일 접수 횟수 제한 없음 · 동시 1종목 · 주문당 1주 · 미확정 주문 차단 · 당일 실패 3회 제한</p>
     </div><button className="outline-button" onClick={() => void refresh()}>새로고침</button></div>
     <div className="panel" style={{ padding: 20, display: 'grid', gap: 12 }}>
       <p className="notification-hint">{statusError || !status ? '서버 주문 상태 확인 필요' :

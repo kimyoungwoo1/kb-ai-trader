@@ -92,7 +92,14 @@ class Db {
       async first(){
         if(sql.startsWith('SELECT enabled,trading_day'))return self.gate
         if(sql.includes('FROM server_paper_state'))return self.paper
-        if(sql.includes("trading_day=? AND side='BUY'"))return {n:self.rows.filter(x=>x.trading_day===this.params[0]&&x.side==='BUY').length}
+        if(sql.includes("trading_day=? AND side='BUY'")){
+          const daily=self.rows.filter(x=>x.trading_day===this.params[0]&&x.side==='BUY')
+          if(sql.includes("AND state='REJECTED'")){
+            const rejected=daily.filter(x=>x.state==='REJECTED')
+            return {n:rejected.length>=3?rejected.length:rejected.filter(x=>x.retry_exempt!==1).length}
+          }
+          return {n:daily.length}
+        }
         if(sql.includes('FROM live_cancel_journal')&&sql.includes('COUNT(*)'))return {n:0}
         if(sql.includes('state IN')&&sql.includes('COUNT(*)'))return {n:self.rows.filter(x=>activeStates.has(x.state)).length}
         if(sql.includes('COUNT(DISTINCT code)'))return {n:new Set(self.rows.filter(x=>x.side==='BUY'&&!['REJECTED','CANCELED'].includes(x.state)).map(x=>x.code)).size}
@@ -253,7 +260,7 @@ test('wrong confirmation or market closure blocks arming',async()=>{
  assert.equal((await getLiveGate(db,env('arm-key'),monday)).enabled,false)
 })
 
-test('manual limit buys require auto OFF, share the daily claim and preserve confirmed quantity',async()=>{
+test('manual limit buys require auto OFF, preserve active-order claim and confirmed quantity',async()=>{
  const revert=holdClock(),network=mockBroker(),db=new Db()
  const input={id:'4f835176-818a-4b7c-8f10-1b55beaa00ab',code:'005930',quantity:1,price:45000}
  const config=env('mock-manual-limit')
@@ -576,7 +583,7 @@ test('manual retry preserves original failure and rechecks broker history; only 
   assert.equal(posts,2)
  }finally{network.restore();restoreClock();sql.close()}
 })
-test('proven unsent manual attempts retain audit; daily three-attempt ceiling stops further reservations',async()=>{
+test('proven unsent manual attempts retain audit; daily three-failure ceiling stops further reservations',async()=>{
  const sql=new DatabaseSync(':memory:'),restoreClock=holdClock(),network=mockBroker(),baseFetch=globalThis.fetch
  sql.exec(readFileSync('worker/schema-paper.sql','utf8'))
  sql.exec("INSERT INTO live_execution_gate(id,enabled,trading_day,updated_at) VALUES(1,0,NULL,'2026-11-09T00:00:00Z')")
@@ -663,4 +670,38 @@ test('daily journal block avoids every KB read for both manual and automatic buy
   db.gate={enabled:0,trading_day:null}
   assert.equal(await submitManualLimitBuy(db,env('early-block-manual'),{id:'4f835176-818a-4b7c-8f10-1b55beaa00af',code:'005930',price:9000,quantity:1},monday),'risk_blocked')
  }finally{globalThis.fetch=originalFetch;restoreClock()}
+})
+
+test('verified zero-fill cancellation permits another manual order but never a new automatic buy on the same day',async()=>{
+ const sql=new DatabaseSync(':memory:'),restoreClock=holdClock(),network=mockBroker(),baseFetch=globalThis.fetch
+ sql.exec(readFileSync('worker/schema-paper.sql','utf8'))
+ sql.exec("INSERT INTO live_execution_gate(id,enabled,trading_day,updated_at) VALUES(1,0,NULL,'2026-11-09T00:00:00Z')")
+ const db={prepare(query){const stmt=sql.prepare(query);return {
+  first:async()=>stmt.get(),all:async()=>({results:stmt.all()}),bind(...args){return {first:async()=>stmt.get(...args),all:async()=>({results:stmt.all(...args)}),run:async()=>({meta:stmt.run(...args)})}}
+ }}}
+ const first={id:'4f835176-818a-4b7c-8f10-1b55beaa00a1',code:'005930',price:9000,quantity:1}
+ const second={...first,id:'4f835176-818a-4b7c-8f10-1b55beaa00a2'}
+ let posts=0
+ globalThis.fetch=async(url,options)=>{
+  if(new URL(String(url)).pathname==='/api/v1/ssqm2341')return Response.json({dataHeader:{resultCode:'200',processCode:'1861',processFlag:'B',processMessage:'조회할 자료가 없습니다.'}})
+  if(new URL(String(url)).pathname==='/api/v1/ssam1802')return Response.json({dataHeader:{resultCode:'200',processFlag:'A',processCode:'0005'},dataBody:{ordr_no:String(++posts+10000)}})
+  return baseFetch(url,options)
+ }
+ const ctx=env('manual-repeat-after-cancel')
+ try{
+  assert.equal(await submitManualLimitBuy(db,ctx,first,monday),'accepted_not_filled')
+  assert.equal(await submitManualLimitBuy(db,ctx,second,monday),'risk_blocked')
+  // Fixture represents an independently verified terminal cancellation.
+  sql.prepare("UPDATE live_order_journal SET state='CANCELED' WHERE id=?").run('manual-buy-'+first.id)
+  sql.exec("UPDATE live_execution_gate SET enabled=1,trading_day='PERSISTENT_50000' WHERE id=1")
+  assert.equal(await processLiveFill(db,ctx,fill,monday),'risk_blocked')
+  sql.exec("UPDATE live_execution_gate SET enabled=0,trading_day=NULL WHERE id=1")
+  const results=await Promise.all([submitManualLimitBuy(db,ctx,second,monday),submitManualLimitBuy(db,ctx,second,monday)])
+  assert.equal(results.filter(x=>x==='accepted_not_filled').length,1)
+  assert.equal(posts,2)
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM live_order_journal").get().n,2)
+  sql.prepare("UPDATE live_order_journal SET state='FILLED',filled_quantity=1 WHERE id=?").run('manual-buy-'+second.id)
+  assert.equal(await submitManualLimitBuy(db,ctx,{...second,id:'4f835176-818a-4b7c-8f10-1b55beaa00a3'},monday),'risk_blocked')
+  assert.equal(posts,2)
+ }finally{network.restore();restoreClock();sql.close()}
 })

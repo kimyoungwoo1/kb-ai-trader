@@ -10,7 +10,7 @@ import {readKbBuyingPower,evaluateBuyPreview} from './liveRiskPreflight'
 import {lookupKbOrder,lookupKbCancelEvidence,listKbRecentOrders,classifyKbOrderHistoryError,confirmKbCancelLines,makeLimitOrder} from './kbOrderContract'
 import {submitKbLimitOnce,submitKbCancelOnce,type BrokerWriteDiagnostic,type BrokerWriteObserver} from './kbOrderSubmit'
 import {getKbAccessToken,kbBaseUrl,type KbCredentials} from './kbToken'
-import {readLiveBuyJournalSummary,transitionOrder,MAX_MANUAL_BUY_ATTEMPTS,type OrderRecord} from './liveOrderJournal'
+import {readLiveBuyJournalSummary,transitionOrder,MAX_MANUAL_BUY_FAILURES,type OrderRecord} from './liveOrderJournal'
 
 type Db=any
 export type LiveEnv=KbCredentials&KbAccountEgress&{LIVE_TRADING_HARD_ENABLE?:string}
@@ -77,7 +77,7 @@ export async function diagnoseManualBuy(db:Db,env:LiveEnv,input:{code:string;pri
   journal=await readLiveBuyJournalSummary(db,tradingDay(now),true)
   const cancel=await db.prepare("SELECT COUNT(*) AS n FROM live_cancel_journal WHERE status IN ('CLAIMED','UNKNOWN','REJECTED')").first()
   const remaining=journal.dailyBuys===0&&journal.active===0&&journal.symbols===0&&num(cancel?.n)===0
-  add('D1 원장 및 재시험 제한',remaining?'PASS':'BLOCKED', '당일 차단 건수 '+journal.dailyBuys+' · 진행 주문 '+journal.active+' · 시험 종목 '+journal.symbols+' · 미확정 취소 '+String(cancel?.n??'미확인'))
+  add('D1 원장 및 실패 안전 제한',remaining?'PASS':'BLOCKED', '당일 차단 건수 '+journal.dailyBuys+' · 진행 주문 '+journal.active+' · 시험 종목 '+journal.symbols+' · 미확정 취소 '+String(cancel?.n??'미확인'))
  }catch{add('D1 원장 및 재시험 제한','BLOCKED','원장 또는 취소 상태 읽기 실패')}
  let auth=false
  if(payloadValid){
@@ -99,7 +99,7 @@ export async function diagnoseManualBuy(db:Db,env:LiveEnv,input:{code:string;pri
   add('KB 주문가능금액',balances&&balances.orderableCash>=liveBuyRequiredCash(price)&&balances.buyingPower>=liveBuyRequiredCash(price)?'PASS':'BLOCKED',balances?'주문가능금액 실조회 완료':'SSQM1802 조회 실패')
   add('KB 보유수량 교차 확인',holding.status==='fulfilled'&&holding.value===0?'PASS':'BLOCKED',holding.status==='fulfilled'?'해당 종목 보유 '+holding.value+'주':'SSQM2952/SSQM1801 교차 조회 실패')
  }
- const preview=evaluateBuyPreview(code,price,quantity,balances,{now,dailyBuys:journal?.dailyBuys,activeTrialOrders:journal?.active,otherTrialSymbols:journal?.symbols})
+ const preview=evaluateBuyPreview(code,price,quantity,balances,{now,manual:true,dailyBuys:journal?.dailyBuys,activeTrialOrders:journal?.active,otherTrialSymbols:journal?.symbols})
  if(!journal||journal.principal+preview.requiredCash>MAX_PILOT_WON){preview.permitted=false;preview.reasons.push('원장 예약금 포함 한도 검증 필요')}
  for(const check of checks)if(check.status!=='PASS'){preview.permitted=false;if(!preview.reasons.includes(check.label+' · '+check.detail))preview.reasons.push(check.label+' · '+check.detail)}
  add('실제 매수 API 접수·체결','UNVERIFIED','실제 SSAM1802 POST는 보내지 않았습니다. 통과해도 접수/체결 보장은 아닙니다.')
@@ -301,7 +301,7 @@ async function inspectLiveBuy(db:Db,env:LiveEnv,fill:Pick<LiveFill,'code'|'price
  let summary
  try{summary=await readLiveBuyJournalSummary(db,tradingDay(now),manual)}catch{return 'journal_unavailable'}
  const preview=evaluateBuyPreview(fill.code,fill.price,quantity,balances,{
-  now,dailyBuys:summary.dailyBuys,activeTrialOrders:summary.active,otherTrialSymbols:summary.symbols
+  now,manual,dailyBuys:summary.dailyBuys,activeTrialOrders:summary.active,otherTrialSymbols:summary.symbols
  })
  if(!preview.permitted||summary.principal+preview.requiredCash>MAX_PILOT_WON)return 'risk_blocked'
  // Persistent consent replaces the daily click, so check the current day's
@@ -352,13 +352,14 @@ async function submitLiveBuy(db:Db,env:LiveEnv,fill:LiveFill,now:Date,mode:'pers
  const id=manual?'manual-buy-'+fill.id:identity('BUY',fill.id)
  const gate=manual?manualGateSql:automaticGateSql
  const cancelGuard=manual?" AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE status IN ('CLAIMED','UNKNOWN','REJECTED'))":''
- // Single D1 INSERT ... SELECT, protected by the unique blocking BUY index.
- const dailyGuard=manual?" AND retry_exempt=0":''
- const attemptGuard=manual?" AND (SELECT COUNT(*) FROM live_order_journal WHERE trading_day=? AND side='BUY')<"+MAX_MANUAL_BUY_ATTEMPTS:''
+ // Automatic counts all daily attempts. Manual checks unreviewed failures
+ // and the failure ceiling, not accepted orders that were fully canceled.
+ const dailyGuard=manual?" AND state='REJECTED' AND retry_exempt=0":''
+ const attemptGuard=manual?" AND (SELECT COUNT(*) FROM live_order_journal WHERE trading_day=? AND side='BUY' AND state='REJECTED')<"+MAX_MANUAL_BUY_FAILURES:''
  const sql="INSERT OR IGNORE INTO live_order_journal (id,trading_day,code,side,quantity,limit_price,reserved_won,state,broker_order_id,filled_quantity,created_at,updated_at) "+
    "SELECT ?,?,?, 'BUY',?,?,?,'RESERVED',NULL,0,?,? WHERE "+gate+" "+
    "AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE trading_day=? AND side='BUY'"+dailyGuard+") "+
-   "AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE state NOT IN ('REJECTED','CANCELED'))"+cancelGuard+attemptGuard
+   "AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE state NOT IN ('REJECTED','CANCELED') OR (side='BUY' AND state='CANCELED' AND filled_quantity>0))"+cancelGuard+attemptGuard
  const saved=await db.prepare(sql).bind(id,day,fill.code,quantity,fill.price,requiredCash,stamp,stamp,...(manual?[]:[persistentApproval]),day,...(manual?[day]:[])).run()
  if(!changed(saved))return 'duplicate_or_blocked'
  return claimAndSubmit(db,env,id,fill.code,'BUY',quantity,fill.price,now,manual,observe)
