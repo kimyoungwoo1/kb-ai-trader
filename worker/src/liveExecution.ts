@@ -578,13 +578,13 @@ export async function resolveMissingLiveOrder(db:Db,env:LiveEnv,id:string,now=ne
   if(history.partial||history.checkedDates.length!==1||history.checkedDates[0]!==day){
    const status=history.failedBusinessCodes[day]
    return {decision:'history_unavailable',day:row.tradingDay,
-    reason:history.failedReasons[day]??'INCOMPLETE',
+    reason:history.failedReasons[day]??'INCOMPLETE',attempts:history.failedAttempts[day],
     businessCode:status?[status.resultCode,status.processCode,status.processFlag].join('/'):undefined} as const
   }
   if(history.orders.some(order=>order.code===row.code))return {decision:'broker_record_found'} as const
  }catch(error){
   return {decision:'history_unavailable',day:row.tradingDay,
-   reason:classifyKbOrderHistoryError(error),businessCode:undefined} as const
+   reason:classifyKbOrderHistoryError(error),attempts:undefined,businessCode:undefined} as const
  }
  if(unsentPending){
   // Atomic competition with the claim and the pre-POST fence. Neither an

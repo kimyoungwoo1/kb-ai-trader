@@ -49,11 +49,11 @@ test('past unknown buy with a fee-buffer reservation closes only after a complet
  try{
   response=()=>new Response(null,{status:502})
   assert.deepEqual(await resolveMissingLiveOrder(db,ctx,'target',now),
-   {decision:'history_unavailable',day:'2026-11-18',reason:'HTTP_5XX',businessCode:undefined})
+   {decision:'history_unavailable',day:'2026-11-18',reason:'HTTP_5XX',attempts:['직접 HTTP 502','직접 HTTP 502'],businessCode:undefined})
   assert.deepEqual(states(),['UNKNOWN','UNKNOWN'])
   response=()=>Response.json({dataHeader:{resultCode:'200',processFlag:'B',processCode:'1861',processMessage:'조회 실패'}})
   assert.deepEqual(await resolveMissingLiveOrder(db,ctx,'target',now),
-   {decision:'history_unavailable',day:'2026-11-18',reason:'BUSINESS_REJECTED',businessCode:'200/1861/B'})
+   {decision:'history_unavailable',day:'2026-11-18',reason:'BUSINESS_REJECTED',attempts:undefined,businessCode:'200/1861/B'})
   assert.deepEqual(states(),['UNKNOWN','UNKNOWN'])
   response=()=>Response.json({dataHeader:{resultCode:'200',processFlag:'A'},dataBody:{Record1:[{
    ordr_no:'12345',stnd_is_no:'A028670',trd_dl_ccd_nm:'매수',ordr_q:'1',ordr_uprc:'5130',tl_ccls_q:'0',nccls_q:'1'

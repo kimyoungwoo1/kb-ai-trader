@@ -254,3 +254,27 @@ test('a transient HTTP 522 is retried and history must still be fully verified',
   assert.deepEqual(found.checkedDates,['20261106'])
  }finally{globalThis.fetch=before}
 })
+
+test('one-day reconciliation survives Seoul and direct gateway failures and reports each failed route',async()=>{
+ const previous=globalThis.fetch,now=new Date('2026-11-09T02:00:00Z')
+ let direct=[],seoul=0
+ const egress={fetch:async()=>{seoul++;return new Response('down',{status:500})}}
+ globalThis.fetch=async url=>{
+  if(String(url).endsWith('/oauth2/token'))return Response.json({dataBody:{access_token:'mock-reconcile',expires_in:3600}})
+  const status=direct.shift()
+  return status===200?Response.json({dataHeader:{resultCode:'200',processFlag:'A'},dataBody:{Record1:[],nxt_key:''}}):new Response('down',{status})
+ }
+ const env={KB_APP_KEY:'reconcile-routes',KB_APP_SECRET:'mock'}
+ try{
+  direct=[522,200]
+  const found=await listKbRecentOrders(env,1,now,egress)
+  assert.equal(found.partial,false)
+  assert.deepEqual(found.checkedDates,['20261109'])
+  assert.deepEqual([seoul,direct.length],[1,0])
+  direct=[522,503,200]
+  const failed=await listKbRecentOrders(env,1,now,egress)
+  assert.equal(failed.failedReasons['20261109'],'HTTP_5XX')
+  assert.deepEqual(failed.failedAttempts['20261109'],['서울 HTTP 500','직접 HTTP 522','직접 HTTP 503'])
+  assert.equal(direct.length,1)
+ }finally{globalThis.fetch=previous}
+})
