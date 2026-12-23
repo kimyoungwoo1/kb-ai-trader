@@ -193,7 +193,8 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
       if(!env?.KB_APP_KEY||!env?.KB_APP_SECRET)
         return reply({success:false,enabled:false,message:'KB 주문조회 인증 정보가 없습니다.'},423)
       try {
-        const verified=await listKbRecentOrders(env,1)
+        // Seoul route first, then direct. Every buy still repeats its own direct check.
+        const verified=await listKbRecentOrders(env,1,new Date(),env.KB_MARKET_EGRESS)
         if(verified.partial||verified.checkedDates.length!==1){
           const date=verified.failedDates[0]
           const reason=date?verified.failedReasons[date]:'INCOMPLETE'
@@ -201,7 +202,7 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
           const code=business?
             ' · 업무코드 '+business.resultCode+'/'+business.processCode+'/'+business.processFlag+' · '+String(business.processMessage||'미제공'):''
           return reply({success:false,enabled:false,
-            message:'KB 주문·체결조회 미완료 ('+String(reason||'UNKNOWN')+code+') · 실주문 차단. 상태를 확인하고 재시도하세요.'},423)
+            message:'KB 주문·체결조회 미완료 ('+String(reason||'UNKNOWN')+code+(date&&verified.failedAttempts[date]?' · '+verified.failedAttempts[date].join(' / '):'')+') · 실주문 차단. 상태를 확인하고 재시도하세요.'},423)
         }
       }catch(error){
         const reason=error instanceof KbAuthError?
