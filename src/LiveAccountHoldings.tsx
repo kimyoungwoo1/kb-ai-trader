@@ -43,8 +43,8 @@ export default function LiveAccountHoldings({
    <span>실주문 원장 예약금 <strong>{fmt(reserved)}</strong></span>
    <span>한도 잔여(예약금 기준) <strong>{fmt(trialLeft)}</strong></span>
   </div>
-  <p className="notification-hint">주문 가능 현금은 실제 계좌 잔고이고, 5만 원은 자동매매와 지정가 주문이 공유하는 상한입니다. 시험 예약금은 증권사 체결금액이나 실제 인출액을 뜻하지 않아.</p>
-  {!haveAccountData&&<p role="status" className="live-trial-inline-error">아직 이 화면에 계좌 데이터가 없어. ‘실계좌 새로고침’을 눌러 보유종목과 현금을 조회해 줘. 조회되지 않은 값을 0원으로 표시하지 않아.</p>}
+  <p className="notification-hint">주문 가능 현금은 실제 계좌 잔고이고, 5만 원은 자동매매와 지정가 주문이 공유하는 상한입니다. 시험 예약금은 증권사 체결금액이나 실제 인출액을 뜻하지 않습니다.</p>
+  {!haveAccountData&&<p role="status" className="live-trial-inline-error">아직 이 화면에 계좌 데이터가 없습니다. ‘실계좌 새로고침’을 눌러 보유종목과 현금을 조회해 주세요. 조회되지 않은 값은 0원으로 표시하지 않습니다.</p>}
   {accountMessage.includes('실패')&&<p className="live-trial-inline-error" role="status">일부 계좌 데이터 확인 필요 · {accountMessage.slice(0,200)}</p>}
   {deposit===null&&haveAccountData&&<p className="notification-hint">주문 가능 현금: {depositMessage}</p>}
   <div className="panel-heading" style={{marginTop:18}}><div><h3>보유종목별 수량 · 평가금액</h3><span>기존 실계좌 보유종목</span></div>
@@ -54,12 +54,12 @@ export default function LiveAccountHoldings({
    <thead><tr><th>종목</th><th>보유 수량</th><th>주문 가능 수량</th><th>평균 매입가</th><th>현재가</th><th>평가금액</th><th>평가손익</th></tr></thead>
    <tbody>{holdings.map((item,i)=><tr key={domesticCode(item.code)+'-'+i}>
     <td><strong>{item.name}</strong><span className="live-holding-code">{item.code}</span></td>
-    <td>{Number.isFinite(item.quantity)?item.quantity.toLocaleString('ko-KR')+'주':'조회되지 않음'}</td>
-    <td>{Number.isFinite(item.orderable)?item.orderable.toLocaleString('ko-KR')+'주':'조회되지 않음'}</td>
-    <td>{fmt(item.averagePrice)}</td><td>{fmt(item.currentPrice)}</td>
-    <td>{fmt(item.valuation)}</td>
-    <td className={typeof item.profitLoss==='number'?'balance-'+(item.profitLoss>=0?'gain':'loss'):''}>{signed(item.profitLoss)}</td>
+    <td data-label="보유 수량">{Number.isFinite(item.quantity)?item.quantity.toLocaleString('ko-KR')+'주':'조회되지 않음'}</td>
+    <td data-label="주문 가능 수량">{Number.isFinite(item.orderable)?item.orderable.toLocaleString('ko-KR')+'주':'조회되지 않음'}</td>
+    <td data-label="평균 매입가">{fmt(item.averagePrice)}</td><td data-label="현재가">{fmt(item.currentPrice)}</td>
+    <td data-label="평가금액">{fmt(item.valuation)}</td>
+    <td data-label="평가손익" className={typeof item.profitLoss==='number'?'balance-'+(item.profitLoss>=0?'gain':'loss'):''}>{signed(item.profitLoss)}</td>
    </tr>)}</tbody>
-  </table></div>:<p className="notification-hint">표시할 보유종목이 없어. 보유하지 않았다는 확정 정보는 아니며, 계좌 새로고침 후 확인해 줘.</p>}
+  </table></div>:<p className="notification-hint">표시할 보유종목이 없습니다. 보유하지 않았다는 확정 정보는 아니며, 계좌 새로고침 후 확인해 주세요.</p>}
  </div>
 }

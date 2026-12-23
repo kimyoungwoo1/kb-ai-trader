@@ -19,18 +19,18 @@ export default function LiveReadiness({token}:{token:string}){
    const body=await response.json() as ReadinessResult
    if(!response.ok||!body.success)throw Error(body.message||'준비 상태 점검 실패')
    setResult(body)
-  }catch(e){setError(e instanceof Error?e.message:'점검 요청에 실패했어.')}
+  }catch(e){setError(e instanceof Error?e.message:'점검 요청에 실패했습니다.')}
   finally{setBusy(false)}
  }
  return <section className="panel" style={{padding:20,display:'grid',gap:12}}>
   <div className="panel-heading">
-   <div><h3>실거래 준비 점검</h3><span>READ ONLY · D1 원장 + KB SSQM2341 실제 조회</span></div>
+   <div><h3>실거래 준비 점검</h3><span>조회 전용 · 주문 원장과 KB증권 실제 조회</span></div>
    <button className="outline-button" type="button" disabled={busy} onClick={()=>void inspect()}
     style={{display:'inline-flex',alignItems:'center',gap:7}}>
     <RefreshCw size={14}/>{busy?'KB증권 확인 중...':'실거래 준비 점검 실행'}
    </button>
   </div>
-  <p className="notification-hint">서버 주문 잠금과 진행 중인 실주문을 확인하고 KB증권의 실제 주문·체결조회 API를 한 번 호출해. 매수·매도·취소 주문이나 D1 데이터 변경은 하지 않아.</p>
+  <p className="notification-hint">서버 주문 잠금과 진행 중인 실주문을 확인하고 KB증권의 실제 주문·체결조회 API를 한 번 호출합니다. 매수·매도·취소 주문이나 D1 데이터 변경은 하지 않습니다.</p>
   {result&&<div style={{display:'grid',gap:11}} aria-live="polite">
    <div style={{display:'flex',alignItems:'center',gap:8}}>
     {result.readOnlyChecksPassed?<ShieldCheck size={17} color="#8ee1bd"/>:<ShieldAlert size={17} color="#ffd39a"/>}
@@ -43,7 +43,7 @@ export default function LiveReadiness({token}:{token:string}){
      <p>{check.detail}</p>
     </div>)}
    </div>
-   <p className="notification-hint">점검 시각: {new Date(result.checkedAt).toLocaleString('ko-KR')} · 실제 주문 API 검증을 완료했거나 실거래가 허용됐다는 의미는 아니야.</p>
+   <p className="notification-hint">점검 시각: {new Date(result.checkedAt).toLocaleString('ko-KR')} · 실제 주문 API 검증을 완료했거나 실거래가 허용됐다는 의미는 아닙니다.</p>
   </div>}
   {error&&<p className="live-trial-inline-error" role="alert">{error}</p>}
  </section>
