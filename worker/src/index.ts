@@ -1,13 +1,11 @@
-import {runLiveStrategy} from './liveStrategy'
+import {runLiveExits,runLiveEntries} from './liveStrategy'
 import {fetchDartScan} from './dartScan'
 import {kbQuotePrice} from './kbQuotePrice'
-import { KbWatchUnavailable, serverPaperApi } from './serverPaper'
-import { runMonitoredPaperCron, readServerCronMonitor, readServerCronLastTick, paperCronPhase } from './serverPaperMonitor'
+import {KbWatchUnavailable} from './marketScan'
+import {runMonitoredScan,cronPhase} from './scanMonitor'
 import { handleNotifications, publishNotification } from './notifications'
-import { formatPaperFillNotification } from './paperFillNotice'
 import { liveTrialApi } from './liveTrial'
-import { reconcileLiveOrders, cancelStaleLiveOrders } from './liveExecution'
-import { paperBackupRoute } from './paperBackupEndpoint'
+import { getLiveGate, reconcileLiveOrders, cancelStaleLiveOrders } from './liveExecution'
 import { getKbAccessToken, clearKbAccessToken, revokeKbAccessToken, kbBaseUrl, KbAuthError, isKbOpeningWarmup, prepareKbOpeningToken } from './kbToken'
 import {readKbAccountJson,fetchKbObserved,isKbGatewayFailure,isKbReadTransportFailure,accountRead,marketRead,type MarketEgress} from './kbAccountRead'
 import {runAccountBatch} from './kbAccountBatch'
@@ -172,7 +170,7 @@ const service = {
       return json({ success: true, token: env.DASHBOARD_API_KEY });
     }
 
-    if ((url.pathname === "/api/news" || url.pathname === "/api/market/research" || url.pathname === "/api/market/disclosures" || url.pathname === "/api/ai/compare" || url.pathname === "/api/kb/auth-check" || url.pathname === "/api/kb/account-batch" || url.pathname === "/api/kb/holdings" || url.pathname === "/api/kb/deposit" || url.pathname === "/api/kb/valuation" || url.pathname === "/api/kb/quote" || url.pathname === "/api/kb/quotes" || url.pathname === "/api/kb/search-stocks" || url.pathname === "/api/market/investor-flow" || url.pathname === "/api/market/discover" || url.pathname === "/api/paper/backup" || url.pathname === "/api/paper/server" || url.pathname === "/api/notifications" || url.pathname === "/api/live/trial") && request.method === "POST") {
+    if ((url.pathname === "/api/news" || url.pathname === "/api/market/research" || url.pathname === "/api/market/disclosures" || url.pathname === "/api/ai/compare" || url.pathname === "/api/kb/auth-check" || url.pathname === "/api/kb/account-batch" || url.pathname === "/api/kb/holdings" || url.pathname === "/api/kb/deposit" || url.pathname === "/api/kb/valuation" || url.pathname === "/api/kb/quote" || url.pathname === "/api/kb/quotes" || url.pathname === "/api/kb/search-stocks" || url.pathname === "/api/market/investor-flow" || url.pathname === "/api/market/discover" || url.pathname === "/api/notifications" || url.pathname === "/api/live/trial") && request.method === "POST") {
       const authorization = request.headers.get("Authorization") || "";
       if (!env.DASHBOARD_API_KEY || authorization !== `Bearer ${env.DASHBOARD_API_KEY}`) {
         return json({ success: false, message: "로그인이 필요합니다." }, 401);
@@ -214,46 +212,6 @@ const service = {
       for(const [name,value] of Object.entries(corsHeaders))headers.set(name,value);
       return new Response(response.body,{status:response.status,headers});
     }
-    if (url.pathname === "/api/paper/server" && request.method === "POST") {
-      let action = "", signature = "", knownRevision = -1;
-      try {
-        const body = await request.json() as {action?:string;signature?:string;revision?:number};
-        action = String(body.action || "");
-        signature = String(body.signature || "").slice(0,800);
-        if (action === 'status' && Number.isSafeInteger(body.revision) && Number(body.revision) >= 0)
-          knownRevision = Number(body.revision);
-      } catch { return json({ success:false, message:"요청 JSON 오류" },400); }
-      const response = await serverPaperApi(env.PAPER_DB,action,signature,knownRevision);
-      if (action === 'status' && response.ok && env.PAPER_DB) {
-        // Do not parse/stringify the full D1 journal twice on every poll.
-        const raw = await response.text();
-        let monitor:unknown = null, available = false;
-        try { monitor = await readServerCronMonitor(env.PAPER_DB); available = true; }
-        catch { /* Monitoring never blocks the paper account read. */ }
-        const extra = ',"cron_observed_at":'+JSON.stringify(new Date().toISOString())+',"cron_monitor_available":'+JSON.stringify(available)+
-          (available ? ',"cron":'+JSON.stringify(monitor) : '');
-        return new Response(raw.slice(0,-1)+extra+'}', {status:200,
-          headers:{...corsHeaders,'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'}});
-      }
-      if (action === 'heartbeat' && response.ok && env.PAPER_DB) {
-        try {
-          const lastTick=await readServerCronLastTick(env.PAPER_DB);
-          const status=await response.json() as Record<string,unknown>;
-          return json({...status,cron_latest_tick:lastTick,cron_observed_at:new Date().toISOString()});
-        } catch { /* Keep the account heartbeat available when monitoring is unavailable. */ }
-      }
-      const headers = new Headers(response.headers);
-      for (const [k,v] of Object.entries(corsHeaders)) headers.set(k,v);
-      return new Response(response.body,{status:response.status,headers});
-    }
-    if (url.pathname === "/api/paper/backup" && request.method === "POST") {
-      const response = await paperBackupRoute(request, env.PAPER_DB);
-      const headers = new Headers(response.headers);
-      for (const [key, val] of Object.entries(corsHeaders)) headers.set(key, val);
-      headers.set("Cache-Control", "no-store");
-      return new Response(response.body, { status: response.status, headers });
-    }
-
     if (url.pathname === "/api/kb/auth-check" && request.method === "POST") {
       if (!env.KB_APP_KEY || !env.KB_APP_SECRET) {
         return json({
@@ -1506,7 +1464,7 @@ const service = {
       })());
       return;
     }
-    const phase=paperCronPhase(scheduledAt,now);
+    const phase=cronPhase(scheduledAt,now);
     if(phase==='off')return;
     const cronQuotes: CronQuotes = new Map();
     const post = async (path: string, body: unknown): Promise<any> => {
@@ -1525,19 +1483,19 @@ const service = {
       return result;
     };
     context.waitUntil((async()=>{
-      const outcome=phase==='market'?await runMonitoredPaperCron(env.PAPER_DB,post,now):null;
-      if(outcome?.fills?.length){
-        for(const fill of outcome.fills){
-          const notice=formatPaperFillNotification(fill);
-          await publishNotification(env,{
-            eventKey:'fill:'+fill.id,kind:'trade',...notice
-          });
-        }
+      let outcome:Awaited<ReturnType<typeof runMonitoredScan>>|null=null;
+      if(phase==='market'&&env.PAPER_DB){
+        // Exits come first: a slow or failed candidate scan must never delay a stop loss.
+        let exits={held:0,failed:1};
+        try{exits=await runLiveExits(env.PAPER_DB,env,post)}
+        catch{console.warn('Live exit check unavailable')}
+        const gate=await getLiveGate(env.PAPER_DB,env,now);
+        outcome=await runMonitoredScan(env.PAPER_DB,post,gate.enabled,exits,now);
       }
       if(env.PAPER_DB){
         if(phase==='market'){
-          try {await runLiveStrategy(env.PAPER_DB,env,post);}
-          catch {console.warn('Live strategy account or quote read unavailable')}
+          try{await runLiveEntries(env.PAPER_DB,env,post)}
+          catch{console.warn('Live entry account or quote read unavailable')}
         }
         // Reconcile only known KB order IDs; never infer that an unanswered
         // order was rejected and never submit a duplicate order.
@@ -1553,49 +1511,32 @@ const service = {
           // A successful scan immediately after an error streak triggers recovery.
           try{
             const rows=await env.PAPER_DB.prepare(
-              "SELECT slot,result,message FROM server_paper_cron_runs WHERE result <> 'kb_cooldown' ORDER BY slot DESC LIMIT 5"
+              "SELECT slot,result,message FROM server_paper_cron_runs WHERE result NOT IN ('kb_cooldown','idle','busy') ORDER BY slot DESC LIMIT 5"
             ).all();
             const recent=(rows.results||[]) as Array<{slot:number;result:string;message:string}>;
             const current=recent[0];
-            if(outcome?.result==='error'&&current?.result==='error'&&recent.length>=3&&recent.slice(0,3).every(x=>x.result==='error')){
+            if(current?.result==='error'&&recent.length>=3&&recent.slice(0,3).every(x=>x.result==='error')){
               const cooldownAt=new Date(Date.now()-30*60_000).toISOString();
               const recentAlert=await env.PAPER_DB.prepare("SELECT id FROM paper_notifications WHERE kind='error' AND created_at>? ORDER BY id DESC LIMIT 1")
                 .bind(cooldownAt).first();
               if(!recentAlert)await publishNotification(env,{eventKey:'error:'+current.slot,kind:'error',
                 title:'KB AI TRADER · 서버/API 연속 오류',
-                body:'최근 3회 서버 실행 실패 · '+current.message.slice(0,160)+' · 가상매수 보호 상태를 확인하세요.'});
+                body:'최근 3회 서버 실행 실패 · '+current.message.slice(0,160)+' · 보유 종목은 M-able에서 직접 확인해 주세요.'});
             }
-            if((outcome?.result==='scanned'||outcome?.result==='watched')&&!outcome.partial&&
+            if(outcome?.result==='scanned'&&!outcome.partial&&
               current?.result===outcome.result&&recent[1]?.result==='error'){
               await publishNotification(env,{eventKey:'recovery:'+current.slot,kind:'recovery',
                 title:'KB AI TRADER · 서버 검사 복구',
-                body:'KB증권 시세/전략 서버 검사 재개 · '+current.message.slice(0,150)});
+                body:'매수 후보 검사 재개 · '+current.message.slice(0,150)});
             }
           }catch {console.warn('Notification monitoring event failed')}
         }
-        // Daily summary is recorded once after the regular session and never triggers orders.
         if(phase==='close'){
           const kst=new Date(scheduledAt.getTime()+9*3600_000);
           try{
             await env.PAPER_DB.prepare('DELETE FROM server_paper_cron_runs WHERE slot < ?')
               .bind(Math.floor(scheduledAt.getTime()/60_000)-14*24*60).run();
           }catch {console.warn('Cron history pruning failed')}
-          try{
-            const server=await env.PAPER_DB.prepare('SELECT snapshot_json FROM server_paper_state WHERE id=1').first();
-            if(server?.snapshot_json){
-              const snapshot=JSON.parse(server.snapshot_json);
-              const dateKey=kst.toISOString().slice(0,10);
-              const fills=(snapshot.account?.fills||[]).filter((f:any)=>{
-                const ms=Date.parse(String(f.at||''));
-                return Number.isFinite(ms)&&new Date(ms+9*3600_000).toISOString().slice(0,10)===dateKey;
-              });
-              const closed=fills.filter((f:any)=>f.side==='SELL'&&!f.test);
-              const realized=closed.reduce((n:number,f:any)=>n+(Number(f.pnl)||0),0);
-              await publishNotification(env,{eventKey:'daily:'+dateKey,kind:'daily',
-                title:'KB AI TRADER · '+dateKey+' 가상매매 요약',
-                body:'보유종목 '+(snapshot.ledger?.positions?.length||0)+'개 · 누적 거래 '+(snapshot.ledger?.trades?.length||0)+'건 · 당일 가상매도 손익 '+Math.round(realized).toLocaleString('ko-KR')+'원 · 실주문 없음'});
-            }
-          }catch {console.warn('Daily notification failed')}
         }
       }
     })());

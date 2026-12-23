@@ -27,7 +27,6 @@ export type CatalystSnapshot = {
   dartReported: number
   message: string
 }
-export const CATALYST_STORAGE_KEY = 'kb-trader-market-catalysts-v1'
 const MAX_AGE_MS = 15 * 60_000
 const NEWS_AGE_MS = 8 * 60 * 60_000
 const FILING_AGE_MS = 3 * 24 * 60 * 60_000
@@ -53,18 +52,6 @@ function articleMatchesCompany(title: string, name: string): boolean {
 export function catalystReady(snapshot: CatalystSnapshot | null, now = new Date()): boolean {
   return !!snapshot && snapshot.newsOk && snapshot.dartOk && snapshot.dartComplete
     && validTime(snapshot.checkedAt, now, MAX_AGE_MS)
-}
-/** Used by the faster price-only watch: no new entry if fresh context is missing. */
-export function catalystAllowsPending(
-  code: string, name: string, snapshot: CatalystSnapshot | null, now = new Date(),
-): boolean {
-  if (!catalystReady(snapshot, now)) return false
-  const badNews = snapshot!.articles.some(article =>
-    validTime(article.published_at, now, NEWS_AGE_MS)
-    && articleMatchesCompany(article.title, name) && severe.test(article.title))
-  const badFilings = snapshot!.disclosures.some(item =>
-    item.stock_code === code && recentFiling(item.date, now) && severe.test(item.title))
-  return !badNews && !badFilings
 }
 export function applyCatalystGate(signals: TradeSignal[], snapshot: CatalystSnapshot | null, now = new Date()): {
   signals: TradeSignal[]
@@ -98,7 +85,7 @@ export function applyCatalystGate(signals: TradeSignal[], snapshot: CatalystSnap
         ...signal, status: '위험 주의' as const, entryTrigger: null, stopReference: null,
         maxQuantity: 0,
         reasons: [...signal.reasons,
-          !ready ? '뉴스·공시 검증 불가/미완료 · 신규 가상매수 보류'
+          !ready ? '뉴스·공시 검증 불가/미완료 · 신규 매수 보류'
             : '해당 종목에 중대 위험 키워드가 확인되어 신규 진입 보류 (기사·공시 원문 확인 필요)',
           ...extraReasons],
       }
@@ -109,15 +96,4 @@ export function applyCatalystGate(signals: TradeSignal[], snapshot: CatalystSnap
       ...extraReasons] }
   })
   return { signals: processed, allowed, blocked, matched, ready }
-}
-export function readCatalystSnapshot(): CatalystSnapshot | null {
-  try {
-    const value = JSON.parse(localStorage.getItem(CATALYST_STORAGE_KEY) || 'null') as CatalystSnapshot | null
-    if (value && typeof value.checkedAt === 'string' && Array.isArray(value.articles)
-      && Array.isArray(value.disclosures) && typeof value.newsOk === 'boolean') return value
-  } catch { /* empty or older local storage */ }
-  return null
-}
-export function writeCatalystSnapshot(value: CatalystSnapshot): void {
-  localStorage.setItem(CATALYST_STORAGE_KEY, JSON.stringify(value))
 }

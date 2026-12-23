@@ -8,11 +8,11 @@ import LiveReadiness from './LiveReadiness'
 import {isPositionClosed,type AccountHolding,type AccountValuation} from './liveAccountView'
 export type LiveOrder={id:string;code:string;side:'BUY'|'SELL';trading_day:string;quantity:number;limit_price:number;reserved_won:number;filled_quantity:number;state:string;broker_order_id:string|null;cancel_status?:string|null;cancel_order_no?:string|null;updated_at:string;retry_exempt?:number;write_diagnostic?:string|null}
 type LiveProgress={
- paperMode:string|null;tick:{result:string;message:string;finished_at:string;scanned:number;filled:number}|null;
+ scan:{checkedAt:string;candidates:number}|null;tick:{result:string;message:string;finished_at:string;scanned:number}|null;
  decisions:{event_id:string;code:string;side:string;decision:string;checked_at:string}[]
 }
 type TrialStatus={enabled:boolean;armed?:boolean;hardEnabled?:boolean;mode:string;message:string;limits:{budget:number;maxDailyBuys:number;maxSymbols:number;orderType:string};orders?:LiveOrder[];progress?:LiveProgress|null}
-type AutoDiagnostic={decision:string;checkedAt:string;sample?:{name:string;code:string;price:number;scanAt?:string}}
+type AutoDiagnostic={decision:string;rangeSource?:'ok'|'unavailable';checkedAt:string;sample?:{name:string;code:string;price:number;scanAt?:string}}
 const API='/api/live/trial'
 const decisionLabels:Record<string,string>={
  accepted_not_filled:'KB 주문 접수 · 체결 확인 대기', rejected:'KB 주문 거부',
@@ -229,7 +229,7 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
     </div>
     <div className="panel" style={{padding:20,display:'grid',gap:14}}>
       <div style={{display:'flex',gap:10,alignItems:'center'}}><Lock size={21}/><strong>{!status||statusError?'실주문 상태 확인 필요':armed?(status.enabled?'실계좌 자동매매 활성화':'실계좌 자동매매 · 정규장 대기'):'실주문 잠금 · 기본 비활성화'}</strong></div>
-      <p className="notification-hint">{status?.message||'서버 설정과 실주문 승인 모두 확인되기 전에는 실주문이 발송되지 않습니다. 기존 계좌 조회와 가상매매는 독립적으로 동작합니다.'}</p>
+      <p className="notification-hint">{status?.message||'서버 설정과 실주문 승인 모두 확인되기 전에는 실주문이 발송되지 않습니다. 계좌 조회는 잠금 상태에서도 동작합니다.'}</p>
       <div className="notification-meta">
         <span>총 매수 한도: 50,000원</span><span>하루 매수: 최대 {LIVE_DAILY_BUYS}회</span><span>동시 종목: 최대 {LIVE_MAX_POSITIONS}개</span>
         <span>주문 방식: 지정가</span><span>중복 후보: 서버 D1에서 차단</span>
@@ -251,20 +251,22 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
         <button type="button" className="outline-button" disabled={checkingDiagnostic}
           onClick={()=>void runDiagnostic()}>{checkingDiagnostic?'진단 중…':'자동매매 진단'}</button>
       </div>
-      <p className="notification-hint">최근 서버 스캔의 종목으로 가상 매수 신호 1건을 점검합니다. 실주문은 전송하지 않습니다.</p>
+      <p className="notification-hint">최근 매수 후보 1건으로 주문 직전 검사까지만 점검합니다. 실주문은 전송하지 않습니다.</p>
       {diagnosticError&&<p role="alert">{diagnosticError}</p>}
       {diagnostic&&<div role="status" className="notification-item">
         {diagnostic.sample&&<p>{diagnostic.sample.name} ({diagnostic.sample.code}) · 1주 · 진단 지정가 {diagnostic.sample.price.toLocaleString('ko-KR')}원
           {diagnostic.sample.scanAt&&' · 스캔 '+new Date(diagnostic.sample.scanAt).toLocaleString('ko-KR')}</p>}
         <p>{({prechecks_passed:'매수 사전 검사 통과 · 주문 예약 및 전송 단계는 진단 범위에서 제외됩니다.',
-          locked:'자동매매 잠금 또는 정규장 대기',paper_stopped:'서버 자동 가상매매가 중지돼 있습니다.',
-          no_sample:'아직 진단에 사용할 서버 스캔 종목이 없습니다.'} as Record<string,string>)[diagnostic.decision]
+          locked:'자동매매 잠금 또는 정규장 대기',
+          no_sample:'최근 검사에서 매수 조건을 충족한 후보가 없습니다. 오류가 아닙니다.'} as Record<string,string>)[diagnostic.decision]
           ?? decisionLabels[diagnostic.decision] ?? '진단 결과 확인 필요'}</p>
+        {diagnostic.rangeSource&&<p>{diagnostic.rangeSource==='ok'?'변동폭 자료 연결 정상':'변동폭 자료 연결 실패 · 신규 자동매수 중단, 매도 감시는 계속'}</p>}
       </div>}
       {!status?.progress?<p className="notification-hint">{status||statusError?'서버 진행 기록을 확인할 수 없습니다.':'서버 진행 상황 조회 중'}</p>:<>
-        <p className="notification-hint">{statusError?'상태 조회 실패 · 아래는 마지막으로 확인한 기록':!armed?'실주문 잠금 상태':!status.enabled?'자동매매 승인 유지 · 정규장 대기':status.progress.paperMode!=='running'?'서버 자동 가상매매가 중지돼 새 실주문 신호를 받지 않습니다.':'실주문 활성화 · 서버 정밀검사에서 5만원 한도에 맞는 후보를 선정하고, 후속 시세로 진입 조건을 검사합니다.'}</p>
+        <p className="notification-hint">{statusError?'상태 조회 실패 · 아래는 마지막으로 확인한 기록':!armed?'실주문 잠금 상태':!status.enabled?'자동매매 승인 유지 · 정규장 대기':'실주문 활성화 · 서버 정밀검사에서 5만원 한도에 맞는 후보를 선정하고, 후속 시세로 진입 조건을 검사합니다.'}</p>
+        {status.progress.scan&&<p className="notification-hint">최근 매수 후보 검사 {new Date(status.progress.scan.checkedAt).toLocaleString('ko-KR')} · 조건을 충족한 후보 {status.progress.scan.candidates}종목</p>}
         {status.progress.tick&&<p className="notification-hint">
-          최근 서버 감시 {new Date(status.progress.tick.finished_at).toLocaleString('ko-KR')} · {status.progress.tick.message} · 가상 체결 {status.progress.tick.filled}건
+          최근 서버 감시 {new Date(status.progress.tick.finished_at).toLocaleString('ko-KR')} · {status.progress.tick.message}
         </p>}
         {status.progress.decisions.length?<div className="notification-list">{status.progress.decisions.map(item=>
           <article key={item.event_id} className="notification-item">

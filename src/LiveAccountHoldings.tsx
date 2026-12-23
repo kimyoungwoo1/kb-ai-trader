@@ -47,7 +47,7 @@ export default function LiveAccountHoldings({
   {!haveAccountData&&<p role="status" className="live-trial-inline-error">아직 이 화면에 계좌 데이터가 없어. ‘실계좌 새로고침’을 눌러 보유종목과 현금을 조회해 줘. 조회되지 않은 값을 0원으로 표시하지 않아.</p>}
   {accountMessage.includes('실패')&&<p className="live-trial-inline-error" role="status">일부 계좌 데이터 확인 필요 · {accountMessage.slice(0,200)}</p>}
   {deposit===null&&haveAccountData&&<p className="notification-hint">주문 가능 현금: {depositMessage}</p>}
-  <div className="panel-heading" style={{marginTop:18}}><div><h3>보유종목별 수량 · 평가금액</h3><span>기존 실계좌 보유종목 · 가상매매와 구분</span></div>
+  <div className="panel-heading" style={{marginTop:18}}><div><h3>보유종목별 수량 · 평가금액</h3><span>기존 실계좌 보유종목</span></div>
    <span>{holdings.length>0?holdings.length+'개 종목':'목록 확인 필요'}</span>
   </div>
   {holdings.length?<div className="table-wrap"><table className="live-balance-table">

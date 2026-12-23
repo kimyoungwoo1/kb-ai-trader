@@ -17,7 +17,9 @@ const bundle=await build({
    'export const observePaperFill=async()=>{};export const recordLiveDecision=async(db,fill,decision)=>{globalThis.liveStrategyDecisions.push(decision)}'}))
  }}],
 })
-const {runLiveStrategy}=await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].contents).toString('base64'))
+const {runLiveExits,runLiveEntries}=await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].contents).toString('base64'))
+// The Cron runs the exit check first and the entry check after the market scan.
+const runLiveStrategy=async(...args)=>{const exits=await runLiveExits(...args);await runLiveEntries(...args);return exits}
 const now=new Date()
 // Daily bars from the independent price history: 25 sessions ending yesterday.
 let history
@@ -33,10 +35,10 @@ globalThis.fetch=async url=>{
 test.beforeEach(()=>{history=bars(5100,2)})
 const scanAt=new Date(now.getTime()-60_000).toISOString()
 const candidate={code:'028670',name:'test',trigger:5140,scanAt}
-const snapshot={account:{positions:[],fills:[]},liveScreening:{checkedAt:scanAt,candidates:[candidate]}}
+const snapshot={scan:{checkedAt:scanAt,candidates:[candidate]}}
 const db={
- enabled:true,row:{mode:'running',snapshot_json:JSON.stringify(snapshot)},owned:[],
- prepare(){const self=this;return {async first(){return self.row},async all(){return {results:self.owned}}}},
+ enabled:true,scanReads:0,row:{state_json:JSON.stringify(snapshot)},owned:[],
+ prepare(sql){const self=this;return {async first(){assert.match(sql,/FROM live_market_scan/);self.scanReads++;return self.row},async all(){return {results:self.owned}}}},
 }
 test('live buys run without any paper fill and retain a separate signal identity',async()=>{
  calls.length=0
@@ -48,16 +50,16 @@ test('live buys run without any paper fill and retain a separate signal identity
 })
 test('a newer incomplete scan cancels an old live entry while the quote is pending',async()=>{
  calls.length=0
- db.row.snapshot_json=JSON.stringify(snapshot)
+ db.row.state_json=JSON.stringify(snapshot)
  await runLiveStrategy(db,{},async()=>{
-  db.row.snapshot_json=JSON.stringify({...snapshot,liveScreening:undefined})
+  db.row.state_json=JSON.stringify({})
   return {results:[{code:candidate.code,price:5150,checked_at:new Date().toISOString()}]}
  },now)
  assert.equal(calls.length,0)
 })
 test('confirmed live holdings get exit quotes even when paper has no position or live candidates',async()=>{
  calls.length=0
- db.row.snapshot_json=JSON.stringify({account:{positions:[],fills:[]}})
+ db.row.state_json=JSON.stringify({})
  db.owned=[{code:'028670',limit_price:5000,filled_quantity:1,created_at:scanAt}]
  await runLiveStrategy(db,{},async()=>({results:[{code:'028670',price:5260,checked_at:new Date().toISOString()}]}),now)
  assert.equal(calls.length,1)
@@ -74,7 +76,7 @@ test('an unapproved gate performs no market reads or broker submission',async()=
 
 test('blocked daily buy does not query entry quotes but retains exit monitoring',async()=>{
  calls.length=0
- db.enabled=true;db.blockBuys=true;db.row.snapshot_json=JSON.stringify(snapshot)
+ db.enabled=true;db.blockBuys=true;db.row.state_json=JSON.stringify(snapshot)
  db.owned=[{code:'028670',limit_price:5000,filled_quantity:1,created_at:scanAt}]
  let reads=0
  try{
@@ -89,7 +91,7 @@ test('blocked daily buy does not query entry quotes but retains exit monitoring'
 test('one failed quote does not stop exit monitoring of the other holdings',async()=>{
  calls.length=0
  db.enabled=true
- db.row.snapshot_json=JSON.stringify({account:{positions:[],fills:[]}})
+ db.row.state_json=JSON.stringify({})
  db.owned=['000660','000270','035720'].map(code=>({code,limit_price:5000,filled_quantity:1,created_at:scanAt}))
  try{
   await runLiveStrategy(db,{},async(_path,body)=>{
@@ -103,7 +105,7 @@ test('one failed quote does not stop exit monitoring of the other holdings',asyn
 
 const buyQuote=async()=>({results:[{code:candidate.code,price:5150,checked_at:new Date().toISOString()}]})
 test('a live buy is refused for wide, unverified or implausible daily prices',async()=>{
- db.enabled=true;db.owned=[];db.row.snapshot_json=JSON.stringify(snapshot)
+ db.enabled=true;db.owned=[];db.row.state_json=JSON.stringify(snapshot)
  for(const [source,expected] of [[bars(5100,4),'range_too_wide'],[null,'range_unverified'],['<chart/>','range_unverified'],[bars(1400,2),'price_suspect']]){
   calls.length=0;decisions.length=0;history=source
   await runLiveStrategy(db,{},buyQuote,now)
@@ -112,7 +114,7 @@ test('a live buy is refused for wide, unverified or implausible daily prices',as
  }
 })
 test('an exit ignores an impossible price but never waits for missing history',async()=>{
- db.enabled=true;db.row.snapshot_json=JSON.stringify({account:{positions:[],fills:[]}})
+ db.enabled=true;db.row.state_json=JSON.stringify({})
  db.owned=[{code:'028670',limit_price:5000,filled_quantity:1,created_at:scanAt}]
  const at=price=>async()=>({results:[{code:'028670',price,checked_at:new Date().toISOString()}]})
  try{
@@ -126,4 +128,18 @@ test('an exit ignores an impossible price but never waits for missing history',a
   await runLiveStrategy(db,{},at(4_800),now)
   assert.deepEqual(calls.map(x=>x.side),['SELL','SELL'])
  }finally{db.owned=[]}
+})
+
+test('exits run without reading the market scan and report holdings they could not check',async()=>{
+ calls.length=0;db.enabled=true;db.row=null;db.scanReads=0
+ db.owned=['000660','000270'].map(code=>({code,limit_price:5000,filled_quantity:1,created_at:scanAt}))
+ try{
+  const result=await runLiveExits(db,{},async(_path,body)=>{
+   if(body.stocks[0].code==='000660')throw Error('quote unavailable')
+   return {results:[{code:'000270',price:4800,checked_at:new Date().toISOString()}]}
+  },now)
+  assert.deepEqual(result,{held:2,failed:1})
+  assert.deepEqual(calls.map(x=>[x.code,x.side]),[['000270','SELL']])
+  assert.equal(db.scanReads,0)
+ }finally{db.owned=[];db.row={state_json:JSON.stringify(snapshot)}}
 })

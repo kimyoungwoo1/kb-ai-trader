@@ -1,3 +1,4 @@
+import {readLiveScan} from './marketScan'
 import {isKrxRegularSession as inSession,kstTradingDay as tradingDay} from '../../src/marketSession'
 import {LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS,LIVE_BUY_CONFIRMATION,isLiveOrderTick,liveBuyRequiredCash,liveOrderTick} from '../../src/livePilotLimits'
 /**
@@ -325,21 +326,14 @@ async function inspectLiveBuy(db:Db,env:LiveEnv,fill:Pick<LiveFill,'code'|'price
 }
 export async function diagnoseAutoBuy(db:Db,env:LiveEnv,now=new Date()){
  const gate=await getLiveGate(db,env,now)
- const row=await db.prepare('SELECT mode,snapshot_json FROM server_paper_state WHERE id=1').first()
- if(row?.mode!=='running')return {decision:'paper_stopped'}
  if(!gate.enabled)return {decision:'locked'}
- const snapshot=JSON.parse(row.snapshot_json)
- const screening=snapshot.liveScreening ? {
-  checkedAt:snapshot.liveScreening.checkedAt,
-  signals:snapshot.liveScreening.candidates.map((item:any)=>({...item,price:item.trigger})),
- } : snapshot.screening
- const signals=Array.isArray(screening?.signals)?screening.signals:[]
- const valid=signals.filter((item:any)=>/^\d{6}$/.test(item?.code)&&Number.isSafeInteger(item.price)&&item.price>0)
- const item=valid.find((signal:any)=>liveBuyRequiredCash(signal.price)<=MAX_PILOT_WON)??valid[0]
- if(!item)return {decision:'no_sample'}
- const tick=liveOrderTick(item.price)
+ const scan=await readLiveScan(db)
+ const item=scan?.candidates.find(candidate=>/^\d{6}$/.test(candidate?.code)&&
+  Number.isSafeInteger(candidate.trigger)&&liveBuyRequiredCash(candidate.trigger)<=MAX_PILOT_WON)
+ if(!scan||!item)return {decision:'no_sample'}
+ const tick=liveOrderTick(item.trigger)
  const sample={code:item.code,name:typeof item.name==='string'?item.name.slice(0,80):item.code,
-  price:Math.floor(item.price/tick)*tick,quantity:1,scanAt:screening.checkedAt}
+  price:Math.floor(item.trigger/tick)*tick,quantity:1,scanAt:scan.checkedAt}
  const check=await inspectLiveBuy(db,env,sample,now,false,gate.persistent)
  return {sample,decision:typeof check==='string'?check:'prechecks_passed'}
 }

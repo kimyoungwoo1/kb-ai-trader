@@ -12,7 +12,7 @@ Cloudflare production was restored by rollback after a manual Wrangler deploymen
 - The preflight checks only that selected Secret names exist; it cannot guarantee that Wrangler will retain bindings during a deploy. Confirm current production bindings and a rollback version before deployment.
 - Build from repository root with `npm run build`; validate frontend changes and unit tests before preview.
 - Prefer a preview/staging Worker with separate non-production secrets and API limits for feature verification.
-- After any approved production deployment, verify login, holdings, deposit, market data and manual/auto paper trading before considering it complete.
+- After any approved production deployment, verify login, holdings, deposit, market data and the live trading status page before considering it complete.
 
 ## Market scan feature
-Only research/paper trading. Discover a broad market universe, rotate through up to 30 candidates per scan and call the existing KB API in batches of 10. The first successful batch's timestamp is intentionally used for paper-trading freshness checks; prolonged scans do not count as fresh quotes. Partial failures are surfaced in the UI. No live orders are enabled.
+The Worker screens 7 of up to 50 candidates every five minutes during regular hours and only while live trading is armed. The resulting candidates feed live buys, so incomplete quotes, news or disclosures must keep producing no candidate. Holdings are checked for exits before each scan.
