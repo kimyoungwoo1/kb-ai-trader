@@ -24,7 +24,7 @@ export type ScanOutcome={
 export class KbWatchUnavailable extends Error {}
 
 // Reserve Free-plan subrequests for full DART pagination, news and retries.
-const SCAN_SYMBOLS=7
+const SCAN_SYMBOLS=14
 const CANDIDATE_POOL=50
 const SCAN_EVERY_MINUTES=5
 const LEASE_MS=180_000
@@ -123,7 +123,7 @@ export async function runMarketScan(db:Db|undefined,post:Post,date=new Date()):P
   const known=new Map<string,any>((resumed?.quotes??[]).map(quote=>[quote.code,quote]))
   progress={startedAt:resumed?.startedAt??date.getTime(),symbols,quotes:[...known.values()]}
   const remaining=symbols.filter(symbol=>!complete(known.get(symbol.code)))
-  const reply=remaining.length?await post('/api/market/investor-flow',{stopOnUpstream:true,
+  const reply=remaining.length?await post('/api/market/investor-flow',{stopOnUpstream:true,quoteOnly:true,
    stocks:remaining.map(symbol=>known.has(symbol.code)?{...symbol,prior:known.get(symbol.code)}:symbol)})
    :{success:true,results:[]}
   if(!reply.success||!Array.isArray(reply.results))throw Error('KB 정밀 시세 조회 실패')

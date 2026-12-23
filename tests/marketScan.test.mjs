@@ -148,12 +148,13 @@ test('the scan reads the affordable low-range list instead of the flow ranking',
  const list=basis=>JSON.stringify({list:{date:'2026-12-23',basis,total:900,unverified:0,
   stocks:[{code:'030200',name:'KT',turnover:20_000_000_000}]}})
  const put=db.sql.prepare("INSERT OR REPLACE INTO live_universe(id,updated_at,state_json) VALUES(1,'',?)")
- put.run(list('50000:3'))
+ put.run(list('50000:4'))
  await runMarketScan(db,market.post,start)
  assert.ok(!market.paths().includes('/api/market/discover'))
  assert.deepEqual(market.calls[0].body.stocks.map(item=>item.code),['030200'])
- // A list built under another limit is ignored.
- put.run(list('100000:3'))
+ assert.equal(market.calls[0].body.quoteOnly,true)
+ // A list built under other limits is ignored.
+ put.run(list('50000:3'))
  ctx.mock.timers.setTime(at(5).getTime())
  await runMarketScan(db,market.post,at(5))
  assert.ok(market.paths().includes('/api/market/discover'))

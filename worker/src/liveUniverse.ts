@@ -1,6 +1,6 @@
 import {kstTradingDay} from '../../src/marketSession'
-import {LIVE_BUY_LIMIT_WON,liveBuyRequiredCash} from '../../src/livePilotLimits'
-import {LIVE_MAX_DAILY_RANGE_PCT,checkDailyRange,type DailyRange} from './dailyRange'
+import {LIVE_BUY_LIMIT_WON,LIVE_MAX_DAILY_RANGE_PCT,liveBuyRequiredCash} from '../../src/livePilotLimits'
+import {checkDailyRange,type DailyRange} from './dailyRange'
 
 /**
  * Lists the stocks the live rules could buy at all: affordable within the pilot
@@ -124,6 +124,6 @@ export function pickUniverse(stocks:UniverseStock[],turn:number,size:number):Uni
  }
  const active=stocks.filter(stock=>stock.turnover>=ACTIVE_TURNOVER_WON)
  const quiet=stocks.filter(stock=>stock.turnover<ACTIVE_TURNOVER_WON)
- const quietSlots=Math.min(quiet.length,Math.max(size-active.length,2))
+ const quietSlots=Math.min(quiet.length,Math.max(size-active.length,Math.ceil(size/4)))
  return [...rotate(active,size-quietSlots),...rotate(quiet,quietSlots)]
 }

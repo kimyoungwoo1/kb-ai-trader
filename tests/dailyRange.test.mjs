@@ -30,8 +30,9 @@ test('short, halted, unordered or old histories are not verified',()=>{
  assert.equal(parseDailyRange('',now),null)
  assert.equal(entryRangeDecision(10000,null),'range_unverified')
 })
-test('3% is excluded and prices beyond the daily limit are suspect',()=>{
- assert.equal(entryRangeDecision(10000,{averagePct:3,previousClose:10000}),'range_too_wide')
+test('4% is excluded and prices beyond the daily limit are suspect',()=>{
+ assert.equal(entryRangeDecision(10000,{averagePct:4,previousClose:10000}),'range_too_wide')
+ assert.equal(entryRangeDecision(10000,{averagePct:3.99,previousClose:10000}),'pass')
  assert.equal(isPriceSuspect(13000,{averagePct:2,previousClose:10000}),false)
  assert.equal(isPriceSuspect(7000,{averagePct:2,previousClose:10000}),false)
  // The recorded paper fill that prompted this check.

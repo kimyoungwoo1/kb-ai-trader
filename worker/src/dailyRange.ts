@@ -1,7 +1,6 @@
 import {kstTradingDay} from '../../src/marketSession'
+import {LIVE_MAX_DAILY_RANGE_PCT} from '../../src/livePilotLimits'
 
-/** Live buys are limited to stocks whose average daily range stays below this. */
-export const LIVE_MAX_DAILY_RANGE_PCT = 3
 const RANGE_DAYS = 20
 /** KRX daily price limit is 30%; the extra point absorbs tick rounding. */
 const PRICE_LIMIT_PCT = 31
