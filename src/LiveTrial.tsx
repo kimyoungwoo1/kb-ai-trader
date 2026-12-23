@@ -72,6 +72,7 @@ export function LiveOrderEvidence({order}:{order:LiveOrder}){
   typeof d.http_status==='number'?'HTTP '+d.http_status:'',
   [d.result_code,d.process_code,d.process_flag].filter(Boolean).join('/'),
   d.process_message?'KB 안내: '+d.process_message:'',
+  d.outcome==='unverified_ack'?(d.order_number_absent===true?'응답에 주문번호 없음':d.order_number_absent===false?'응답에 주문번호 값 있음':''):'',
   typeof d.duration_ms==='number'?d.duration_ms+'ms':'',
   d.request_id?'진단 ID '+d.request_id:'',
   order.retry_exempt===1?'수동 재시험 예외 확인 · 접수 및 시도 한도 재검사 필요':'',

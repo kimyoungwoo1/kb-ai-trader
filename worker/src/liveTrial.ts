@@ -96,7 +96,8 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
       const {decision}=result
       if(result.decision==='history_unavailable'){
         const business=result.businessCode?' · KB 업무코드 '+result.businessCode:''
-        return reply({success:false,message:result.day+' KB 주문내역 조회 미완료 ('+result.reason+')'+business},409)
+        const attempts=result.attempts?.length?' · '+result.attempts.join(' / '):''
+        return reply({success:false,message:result.day+' KB 주문내역 조회 미완료 ('+result.reason+')'+business+attempts+' · 원장 유지, 잠시 후 다시 대조해 주세요.'},409)
       }
       const messages={
         retry_verified:'미전송 또는 KB 거부·주문번호 없는 비정상 응답 증빙 및 전체 내역 대조 완료 · 수동 재시험 가능 (당일 실패 3회 제한, 자동매매 일일 제한 유지).',

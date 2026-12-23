@@ -252,13 +252,18 @@ export const classifyKbOrderHistoryError=(error:unknown):RecentKbIssue=>{
 export type RecentKbOrder=OrderLine&{orderDate:string}
 export async function listKbRecentOrders(env:KbCredentials,days:1|3|5=3,now=new Date(),egress?:MarketEgress):Promise<{
  orders:RecentKbOrder[];checkedDates:string[];failedDates:string[];partial:boolean;
- failedReasons:Record<string,RecentKbIssue>;failedBusinessCodes:Record<string,{resultCode:string;processCode:string;processFlag:string;processMessage?:string}>
+ failedReasons:Record<string,RecentKbIssue>;failedBusinessCodes:Record<string,{resultCode:string;processCode:string;processFlag:string;processMessage?:string}>;
+ failedAttempts:Record<string,string[]>
 }>{
  const dates=recentKbTradingDates(now,days)
  const token=await getKbAccessToken(env)
  const checkedDates:string[]=[],failedDates:string[]=[]
  const failedReasons:Record<string,RecentKbIssue>={}
  const failedBusinessCodes:Record<string,{resultCode:string;processCode:string;processFlag:string;processMessage?:string}>={}
+ const failedAttempts:Record<string,string[]>={}
+ // One-day reconciliation blocks new buys until it completes, so it gets one
+ // more direct read. Multi-day views keep the shorter budget.
+ const maxAttempts=egress&&days===1?3:2
  // Only vendor status fields pass through. Never output dataBody or messages.
  const safeStatus=(value:unknown)=>typeof value==='string'&&/^[A-Za-z0-9_-]{1,16}$/.test(value)?value:
    typeof value==='number'&&Number.isSafeInteger(value)&&value>=0&&value<=999999999999?String(value):'미제공'
@@ -268,13 +273,16 @@ export async function listKbRecentOrders(env:KbCredentials,days:1|3|5=3,now=new 
   let nextKey=''
   const visited=new Set<string>()
   let dayComplete=false
+  let attempts:string[]=[]
   try{
    for(let page=0;page<3;page++){
     const {path,body}=makeOrderInquiry(day,nextKey)
-    // Retry a read-only history page once on transport or gateway failure.
+    // Retry a read-only history page on transport or gateway failure.
     const requestId=crypto.randomUUID()
     let response:Response|undefined
-    for(let attempt=1;attempt<=2;attempt++){
+    attempts=[]
+    for(let attempt=1;attempt<=maxAttempts;attempt++){
+     const route=egress&&attempt===1?'서울':'직접'
      try{
       const endpoint=kbBaseUrl(env)+path
       const init:RequestInit={
@@ -283,13 +291,17 @@ export async function listKbRecentOrders(env:KbCredentials,days:1|3|5=3,now=new 
       }
       const trace={requestId,attempt}
       response=egress
-       ? await marketRead(endpoint,{...init,redirect:'manual'},trace,attempt===1?10_000:20_000,egress,750)
+       ? await marketRead(endpoint,{...init,redirect:'manual'},trace,attempt===1?10_000:attempt===2?20_000:15_000,egress,750)
        : await fetchKbObserved(endpoint,{...init,signal:AbortSignal.timeout(attempt===1?20_000:10_000)},trace)
      }catch(error){
-      if(attempt===2||!isKbReadTransportFailure(error))throw error
+      attempts.push(route+' '+(error instanceof Error&&['TimeoutError','AbortError'].includes(error.name)?'시간 초과':'연결 오류'))
+      if(attempt===maxAttempts||!isKbReadTransportFailure(error))throw error
       continue
      }
-     if(attempt===2||(!isKbGatewayFailure(response.status)&&!(egress&&response.status===404)))break
+     if(!response.ok)attempts.push(route+' HTTP '+response.status)
+     // The Seoul route can fail on its own, so any server error there earns a direct read.
+     const retry=isKbGatewayFailure(response.status)||(!!egress&&(response.status===404||response.status>=500))
+     if(attempt===maxAttempts||!retry)break
      await response.body?.cancel().catch(()=>{})
     }
     if(!response)throw Error('KB_ORDER_NO_RESPONSE')
@@ -340,6 +352,7 @@ export async function listKbRecentOrders(env:KbCredentials,days:1|3|5=3,now=new 
   }catch(error){
    failedDates.push(day)
    failedReasons[day]=classifyKbOrderHistoryError(error)
+   if(attempts.length)failedAttempts[day]=attempts
    partial=true
    continue
   }
@@ -357,7 +370,7 @@ export async function listKbRecentOrders(env:KbCredentials,days:1|3|5=3,now=new 
    seen.add(key);return true
  }).slice(0,100)
  if(orders.length<records.length)partial=true
- return {orders,checkedDates,failedDates,failedReasons,failedBusinessCodes,partial}
+ return {orders,checkedDates,failedDates,failedReasons,failedBusinessCodes,failedAttempts,partial}
 }
 
 // UI-only completed results. Do not share a Promise owning another request's
