@@ -18,7 +18,7 @@ export type BrokerWriteDiagnostic={
  request_id:string;tr:string;side:'BUY'|'SELL'|'CANCEL';
  stage:'authentication'|'pre_send'|'transport'|'response';
  outcome:string;duration_ms:number;http_status?:number;
- result_code?:string;process_code?:string;process_flag?:string;
+ result_code?:string;process_code?:string;process_flag?:string;process_message?:string;
  cf_ray?:string;order_number_present?:boolean;order_number_absent?:boolean;post_started:boolean;
  journal_saved?:boolean
 }
@@ -26,6 +26,13 @@ export type BrokerWriteObserver=(diagnostic:BrokerWriteDiagnostic)=>void
 const safeCode=(value:unknown)=>{
  const code=String(value??'').trim()
  return /^[A-Za-z0-9_-]{1,16}$/.test(code)?code:undefined
+}
+// KB's short Korean explanation of a declined order. Mask anything shaped like
+// an account or order number, and drop text that is not a Korean message.
+const safeMessage=(value:unknown)=>{
+ const text=String(value??'').replace(/[^가-힣A-Za-z0-9 .,()\[\]·:_%/-]/g,' ')
+  .replace(/\d[\d-]{4,}/g,'***').replace(/\s+/g,' ').trim().slice(0,120)
+ return /[가-힣]{2}/.test(text)?text:undefined
 }
 function classifyResponse(value:unknown,httpStatus:number,side:'BUY'|'SELL'|'CANCEL'):BrokerWriteResult{
  const payload=value as any
@@ -108,6 +115,7 @@ async function once(env:KbCredentials,path:string,body:unknown,side:'BUY'|'SELL'
    result_code:safeCode(payload?.dataHeader?.resultCode),
    process_code:safeCode(payload?.dataHeader?.processCode),
    process_flag:safeCode(payload?.dataHeader?.processFlag),
+   ...(result.state==='ACCEPTED'?{}:{process_message:safeMessage(payload?.dataHeader?.processMessage)}),
    order_number_present:/^\d{1,15}$/.test(String(payload?.dataBody?.ordr_no??'').trim()),
    order_number_absent:String(payload?.dataBody?.ordr_no??'').trim()===''})
  return result

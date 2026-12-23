@@ -703,3 +703,44 @@ test('verified zero-fill cancellation permits another manual order, and a held s
   assert.equal(posts,2)
  }finally{network.restore();restoreClock();sql.close()}
 })
+
+test('a KB-declined answer without an order number is released the same day only after a full history check',async()=>{
+ const sql=new DatabaseSync(':memory:'),originalFetch=globalThis.fetch
+ sql.exec(readFileSync('worker/schema-paper.sql','utf8'))
+ sql.exec("INSERT INTO live_execution_gate(id,enabled,trading_day,updated_at) VALUES(1,0,NULL,'2026-11-09T00:00:00Z')")
+ const bound=(stmt,args=[])=>({first:async()=>stmt.get(...args),all:async()=>({results:stmt.all(...args)}),run:async()=>({meta:stmt.run(...args)})})
+ const db={prepare(query){const stmt=sql.prepare(query);return {...bound(stmt),bind:(...args)=>bound(stmt,args)}}}
+ const at=new Date(monday.getTime()-600_000).toISOString()
+ const proof={request_id:'t',tr:'SSAM1802',side:'BUY',stage:'response',outcome:'unverified_ack',duration_ms:100,post_started:true,
+  http_status:200,result_code:'200',process_code:'L545',process_flag:'B',order_number_present:false,order_number_absent:true,journal_saved:true}
+ const reset=(diagnostic,updated=at)=>{
+  sql.exec('DELETE FROM live_order_journal')
+  sql.prepare("INSERT INTO live_order_journal(id,trading_day,code,side,quantity,limit_price,reserved_won,state,broker_order_id,filled_quantity,created_at,updated_at,write_diagnostic) VALUES('declined','2026-11-09','025750','BUY',1,877,886,'UNKNOWN',NULL,0,?,?,?)")
+   .run(at,updated,JSON.stringify(diagnostic))
+ }
+ let records=[]
+ globalThis.fetch=async url=>{
+  if(String(url).endsWith('/oauth2/token'))return Response.json({dataBody:{access_token:'mock-declined',expires_in:3600}})
+  assert.ok(String(url).endsWith('/ssqm2341'))
+  return Response.json({dataHeader:{resultCode:'200',processFlag:'A'},dataBody:{Record1:records,nxt_key:''}})
+ }
+ const decide=async()=>(await resolveMissingLiveOrder(db,env('declined-review'),'declined',monday)).decision
+ const row=()=>({...sql.prepare('SELECT state,retry_exempt FROM live_order_journal').get()})
+ try{
+  reset(proof)
+  assert.equal(await decide(),'retry_verified')
+  assert.deepEqual(row(),{state:'REJECTED',retry_exempt:1})
+  reset(proof,monday.toISOString())
+  assert.equal(await decide(),'too_recent')
+  // Any other ambiguous answer keeps waiting for the end of the session.
+  for(const change of [{process_flag:'A'},{order_number_absent:false},{outcome:'timeout',stage:'transport'},{process_code:'0005'},{journal_saved:false}]){
+   reset({...proof,...change})
+   assert.equal(await decide(),'no_record_today')
+   assert.equal(row().state,'UNKNOWN')
+  }
+  reset(proof)
+  records=[{ordr_no:'10001',stnd_is_no:'A025750',trd_dl_ccd_nm:'매수',ordr_q:'1',tl_ccls_q:'0',nccls_q:'1',ordr_uprc:'877',crct_cncl_ccd:'',orgn_ordr_no:''}]
+  assert.equal(await decide(),'broker_record_found')
+  assert.equal(row().state,'UNKNOWN')
+ }finally{globalThis.fetch=originalFetch;sql.close()}
+})

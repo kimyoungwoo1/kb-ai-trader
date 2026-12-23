@@ -99,7 +99,7 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
         return reply({success:false,message:result.day+' KB 주문내역 조회 미완료 ('+result.reason+')'+business},409)
       }
       const messages={
-        retry_verified:'미전송 또는 명시적 KB 거부 증빙 및 전체 내역 대조 완료 · 수동 재시험 가능 (당일 실패 3회 제한, 자동매매 일일 제한 유지).',
+        retry_verified:'미전송 또는 KB 거부·주문번호 없는 비정상 응답 증빙 및 전체 내역 대조 완료 · 수동 재시험 가능 (당일 실패 3회 제한, 자동매매 일일 제한 유지).',
         resolved:'해당 주문일 KB 전체 조회에서 일치 종목의 주문이 없어 미확정 기록을 종결했습니다. 자동매매의 당일 매수 제한은 유지됩니다.',
         no_record_today:'KB 전체 주문내역에도 해당 종목 없음 · 15:40 KST 이후 다시 대조하여 종결할 수 있습니다. 현재 미확정 주문 차단 유지.',
         too_recent:'주문 갱신 후 5분이 지나면 내역 대조를 할 수 있습니다.',
