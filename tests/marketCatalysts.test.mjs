@@ -7,7 +7,7 @@ const buildOutput = await build({
   format: 'esm', write: false,
 })
 const url = 'data:text/javascript;base64,' + Buffer.from(buildOutput.outputFiles[0].contents).toString('base64')
-const { applyCatalystGate, catalystReady, catalystAllowsPending } = await import(url)
+const { applyCatalystGate, catalystReady } = await import(url)
 const now = new Date('2026-11-06T03:00:00.000Z')
 const candidate = {
   code: '035720', name: '카카오', status: '관찰 후보', score: 5, price: 32000,
@@ -37,7 +37,6 @@ test('news or DART outage blocks NEW entries without creating false reassurance'
     assert.equal(result.signals[0].status, '위험 주의')
     assert.equal(result.signals[0].entryTrigger, null)
     assert.equal(result.signals[0].maxQuantity, 0)
-    assert.equal(catalystAllowsPending(candidate.code, candidate.name, snapshot, now), false)
   }
 })
 
@@ -46,14 +45,12 @@ test('an exact stock-code DART adverse filing is sufficient to stop entry', () =
   const result = applyCatalystGate([candidate], snapshot, now)
   assert.equal(result.blocked, 1)
   assert.match(result.signals[0].reasons.join(' '), /DART.*유상증자/)
-  assert.equal(catalystAllowsPending(candidate.code, candidate.name, snapshot, now), false)
 })
 
 test('a freshly published matching adverse news headline blocks entry', () => {
   const snapshot = { ...original(), articles: [article('카카오 배임 의혹 수사')] }
   const result = applyCatalystGate([candidate], snapshot, now)
   assert.equal(result.blocked, 1)
-  assert.equal(catalystAllowsPending(candidate.code, candidate.name, snapshot, now), false)
 })
 
 test('unrelated disclosures and vague company mentions do NOT block the candidate', () => {
@@ -63,7 +60,6 @@ test('unrelated disclosures and vague company mentions do NOT block the candidat
   assert.equal(result.allowed, 1)
   assert.equal(result.blocked, 0)
   assert.equal(result.signals[0].status, '관찰 후보')
-  assert.equal(catalystAllowsPending(candidate.code, candidate.name, snapshot, now), true)
 })
 
 test('a favorable headline is research-only, not a mechanical score or buy signal', () => {

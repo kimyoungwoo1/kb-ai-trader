@@ -135,3 +135,6 @@ CREATE TABLE IF NOT EXISTS kb_account_display_snapshot (scope TEXT NOT NULL,item
 CREATE TABLE IF NOT EXISTS dart_scan_progress (slot TEXT PRIMARY KEY, window_range TEXT NOT NULL, scan_started_at INTEGER NOT NULL, payload TEXT);
 
 CREATE TABLE IF NOT EXISTS kb_oauth_issue_lease (scope TEXT PRIMARY KEY,owner TEXT NOT NULL,expires_at INTEGER NOT NULL);
+
+-- Latest market scan that supplies live buy candidates. Holds no trades.
+CREATE TABLE IF NOT EXISTS live_market_scan (id INTEGER PRIMARY KEY CHECK(id=1), cycle_slot INTEGER NOT NULL DEFAULT -1, busy_until INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, state_json TEXT NOT NULL);

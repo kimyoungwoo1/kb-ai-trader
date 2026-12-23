@@ -91,7 +91,7 @@ class Db {
       bind(...params){this.params=params;return this},
       async first(){
         if(sql.startsWith('SELECT enabled,trading_day'))return self.gate
-        if(sql.includes('FROM server_paper_state'))return self.paper
+        if(sql.includes('FROM live_market_scan'))return self.scan
         if(sql.includes("trading_day=? AND side='BUY'")){
           const daily=self.rows.filter(x=>x.trading_day===this.params[0]&&x.side==='BUY')
           if(sql.includes("AND state='REJECTED'")){
@@ -199,8 +199,8 @@ function mockBroker(opts={loseAck:false}){
 }
 test('automatic buy diagnostics use account reads without reserving or submitting an order',async()=>{
  const db=new Db(),broker=mockBroker(),restoreClock=holdClock()
- db.paper={mode:'running',snapshot_json:JSON.stringify({screening:{
-  checkedAt:stamp,signals:[{code:'005930',name:'테스트',price:9000}]
+ db.scan={state_json:JSON.stringify({scan:{
+  checkedAt:stamp,candidates:[{code:'005930',name:'테스트',trigger:9000,scanAt:stamp}]
  }})}
  try{
   const result=await diagnoseAutoBuy(db,env('mock-auto-diagnostic'),monday)

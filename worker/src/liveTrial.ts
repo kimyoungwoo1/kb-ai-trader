@@ -1,6 +1,7 @@
 import {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/marketSession'
 export {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/marketSession'
 import {entryRangeDecision,readDailyRange} from './dailyRange'
+import {readLiveScan} from './marketScan'
 import {readLiveBuyJournalSummary} from './liveOrderJournal'
 import {LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS,LIVE_BUY_CONFIRMATION,liveBuyRequiredCash} from '../../src/livePilotLimits'
 import { getLiveGate, disarmLiveTrading, armLiveTrading, submitManualLimitBuy, diagnoseManualBuy, diagnoseAutoBuy, resolveMissingLiveOrder, recoverMissingLiveOrder, closeManualPosition, type LiveEnv } from './liveExecution'
@@ -53,7 +54,7 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
         mode:gate.armed?'ARMED_PILOT':'LOCKED_PILOT',limits,updatedAt:settings?.updated_at||null,
         ...(full?{candidates:rows?.results||[],progress}:{}),orders:journal.results||[],gate,
         message:gate.armed?(gate.persistent?'자동매매 승인 유지 · 정규장에만 주문':'기존 당일 승인 · 계속 유지하려면 잠금 후 다시 활성화')+
-        (gate.enabled?'':' · 정규장 대기'):'실주문 잠금 상태 · 보유·예수금 조회와 자동 가상매매는 기존대로 동작합니다.'})
+        (gate.enabled?'':' · 정규장 대기'):'실주문 잠금 상태 · 보유·예수금 조회만 동작합니다.'})
     }
     if(action==='manualBuy'){
       if(body.confirmation!=='지정가 실매수 확인'||!env?.KB_APP_KEY||!env.KB_APP_SECRET)
@@ -73,12 +74,13 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
       return reply(await diagnoseManualBuy(db,env,{code:typeof body.code==='string'?body.code:'',quantity:typeof body.quantity==='number'?body.quantity:NaN,price:typeof body.limitPrice==='number'?body.limitPrice:NaN}))
     }
     if(action==='autoDiagnostic'){
-      const result=await diagnoseAutoBuy(db,env||{})
+      // A large, always-listed stock shows whether the price history source is reachable at all.
+      const [result,reference]=await Promise.all([diagnoseAutoBuy(db,env||{}),readDailyRange('005930')])
       if(result.decision==='prechecks_passed'&&result.sample){
         const range=entryRangeDecision(result.sample.price,await readDailyRange(result.sample.code))
         if(range!=='pass')result.decision=range
       }
-      return reply({success:true,...result,checkedAt:new Date().toISOString()})
+      return reply({success:true,...result,rangeSource:reference?'ok':'unavailable',checkedAt:new Date().toISOString()})
     }
     if(action==='recoverOrder'){
       if(body.confirmation!=='M-able 원주문 일치 확인'||!env?.KB_APP_KEY||!env.KB_APP_SECRET)
@@ -245,12 +247,12 @@ export async function observePaperFill(db:Db|undefined,fill:any,now=new Date()):
 
 async function readLiveProgress(db:Db){
   try{
-    const [paper,tick,decisions]=await Promise.all([
-      db.prepare('SELECT mode FROM server_paper_state WHERE id=1').first(),
-      db.prepare('SELECT result,message,finished_at,scanned,filled FROM server_paper_cron_runs ORDER BY slot DESC LIMIT 1').first(),
+    const [scan,tick,decisions]=await Promise.all([
+      readLiveScan(db),
+      db.prepare("SELECT result,message,finished_at,scanned FROM server_paper_cron_runs WHERE result<>'idle' ORDER BY slot DESC LIMIT 1").first(),
       db.prepare('SELECT event_id,code,side,decision,checked_at FROM live_trial_activity ORDER BY checked_at DESC,event_id DESC LIMIT 10').all(),
     ])
-    return {paperMode:paper?.mode??null,tick:tick??null,decisions:decisions.results??[]}
+    return {scan:scan?{checkedAt:scan.checkedAt,candidates:scan.candidates.length}:null,tick:tick??null,decisions:decisions.results??[]}
   }catch{return null}
 }
 
