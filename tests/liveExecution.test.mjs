@@ -730,10 +730,12 @@ test('a KB-declined answer without an order number is released the same day only
   reset(proof)
   assert.equal(await decide(),'retry_verified')
   assert.deepEqual(row(),{state:'REJECTED',retry_exempt:1})
+  reset({...proof,order_number_absent:false})
+  assert.equal(await decide(),'retry_verified','L545 is a refusal even when KB fills the number field')
   reset(proof,monday.toISOString())
   assert.equal(await decide(),'too_recent')
   // Any other ambiguous answer keeps waiting for the end of the session.
-  for(const change of [{process_flag:'A'},{order_number_absent:false},{outcome:'timeout',stage:'transport'},{process_code:'0005'},{journal_saved:false}]){
+  for(const change of [{process_flag:'A'},{process_code:'L999',order_number_absent:false},{outcome:'timeout',stage:'transport'},{process_code:'0005'},{journal_saved:false}]){
    reset({...proof,...change})
    assert.equal(await decide(),'no_record_today')
    assert.equal(row().state,'UNKNOWN')

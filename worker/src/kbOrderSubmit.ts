@@ -116,8 +116,9 @@ async function once(env:KbCredentials,path:string,body:unknown,side:'BUY'|'SELL'
    process_code:safeCode(payload?.dataHeader?.processCode),
    process_flag:safeCode(payload?.dataHeader?.processFlag),
    ...(result.state==='ACCEPTED'?{}:{process_message:safeMessage(payload?.dataHeader?.processMessage)}),
-   order_number_present:/^\d{1,15}$/.test(String(payload?.dataBody?.ordr_no??'').trim()),
-   order_number_absent:String(payload?.dataBody?.ordr_no??'').trim()===''})
+   // KB pads empty numbers with zeros, so an all-zero value is not an order number.
+   order_number_present:/^(?!0+$)\d{1,15}$/.test(String(payload?.dataBody?.ordr_no??'').trim()),
+   order_number_absent:/^0*$/.test(String(payload?.dataBody?.ordr_no??'').trim())})
  return result
 }
 export async function submitKbLimitOnce(env:KbCredentials,side:'BUY'|'SELL',

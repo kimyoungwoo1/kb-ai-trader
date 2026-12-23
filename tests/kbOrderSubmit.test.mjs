@@ -186,10 +186,12 @@ test('contradictory rejection with a broker order number cannot release a retry 
 test('a declined order keeps the KB explanation but masks account-like numbers',async()=>{
  const previous=globalThis.fetch,diagnostics=[]
  globalThis.fetch=async url=>String(url).endsWith('/oauth2/token')?tokenReply():
-  Response.json({dataHeader:{resultCode:'200',processCode:'L545',processFlag:'B',processMessage:'[L545] 주문 불가 계좌 123-45-678901 입니다.'},dataBody:{}})
+  Response.json({dataHeader:{resultCode:'200',processCode:'L545',processFlag:'B',processMessage:'[L545] 주문 불가 계좌 123-45-678901 입니다.'},dataBody:{ordr_no:'0000000000'}})
  try{
   const result=await submitKbLimitOnce({...env,KB_APP_KEY:'declined-message'},'BUY',{code:'025750',price:877,quantity:1},d=>diagnostics.push(d))
   assert.equal(result.state,'UNKNOWN')
   assert.equal(diagnostics[0].process_message,'[L545] 주문 불가 계좌 *** 입니다.')
+  assert.equal(diagnostics[0].order_number_absent,true)
+  assert.equal(diagnostics[0].order_number_present,false)
  }finally{globalThis.fetch=previous}
 })

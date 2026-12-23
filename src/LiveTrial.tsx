@@ -71,7 +71,7 @@ export function LiveOrderEvidence({order}:{order:LiveOrder}){
   d.outcome==='post_fence_committed'?'POST 실행 여부 미확정':d.outcome==='awaiting_post_fence'?'미전송 확정 전 대기':d.post_started===false?'실제 주문 POST 미전송':d.post_started===true?'주문 POST 시도':'',
   typeof d.http_status==='number'?'HTTP '+d.http_status:'',
   [d.result_code,d.process_code,d.process_flag].filter(Boolean).join('/'),
-  d.process_message?'KB 안내: '+d.process_message:'',
+  d.process_message?'KB 안내: '+d.process_message:d.process_code==='L545'?'NXT에서 거래할 수 없는 종목이라 KB가 거절':'',
   d.outcome==='unverified_ack'?(d.order_number_absent===true?'응답에 주문번호 없음':d.order_number_absent===false?'응답에 주문번호 값 있음':''):'',
   typeof d.duration_ms==='number'?d.duration_ms+'ms':'',
   d.request_id?'진단 ID '+d.request_id:'',
@@ -94,7 +94,7 @@ export function LiveOrderRecovery({order,token,locked,onRefresh}:{order:LiveOrde
  const missing=(order.state==='UNKNOWN'||(order.state==='SENDING'&&(order.trading_day<today||proof?.outcome==='post_fence_committed')))&&!order.broker_order_id&&
   order.filled_quantity===0&&order.trading_day<=today
  const rejected=canReviewRejection(order)
- const declined=order.state==='UNKNOWN'&&proof?.outcome==='unverified_ack'&&proof.process_flag==='B'&&proof.order_number_absent===true
+ const declined=order.state==='UNKNOWN'&&proof?.outcome==='unverified_ack'&&proof.process_flag==='B'&&(proof.order_number_absent===true||proof.process_code==='L545')
  const unsent=order.side==='BUY'&&!order.broker_order_id&&order.filled_quantity===0&&
   (order.state==='RESERVED'||(order.state==='SENDING'&&proof?.outcome==='awaiting_post_fence'&&proof.post_started===false))
  const absence=(missing&&order.state==='UNKNOWN'&&order.side==='BUY')||rejected||unsent
@@ -133,7 +133,7 @@ export function LiveOrderRecovery({order,token,locked,onRefresh}:{order:LiveOrde
   {absence&&<button type="button" className="outline-button" disabled={!locked||pending}
    onClick={()=>{setAbsenceOpen(value=>!value);setOpen(false);setFeedback('');setAbsenceConfirmed(false)}}>KB 주문내역 대조</button>}
   {absenceOpen&&absence&&<div style={{display:'grid',gap:8}}>
-   <p className="notification-hint">{order.trading_day} · {order.code} · 동일 계좌의 M-able 전체 주문내역(미체결·거부·체결 포함)을 먼저 확인하세요. KB 전체 조회가 완료된 경우에만 종결할 수 있습니다. {unsent?'예약/전송 전 기록과 KB 전체 내역을 대조합니다. 최소 5분 후 전송 차단을 원자적으로 확정할 수 있는 경우에만 수동 재시험이 가능합니다.':rejected?'명시적 KB 거부 증빙과 전체 주문내역을 대조한 뒤 수동 재시험 예외를 부여합니다. 최소 5분 후 가능하며 수동 접수 횟수 제한은 없지만 당일 실패 3회 제한은 유지합니다.':declined?'KB가 주문번호 없이 비정상 접수로 응답한 기록입니다. 최소 5분 후 KB 전체 주문내역에 해당 종목이 없으면 바로 종결하고 수동 재시험이 가능합니다. 당일 실패 3회 제한은 유지합니다.':'당일 미확정 내역 없음은 15:40 KST 이후 다시 조회해 종결하며 자동매매의 당일 매수 제한은 유지합니다.'}</p>
+   <p className="notification-hint">{order.trading_day} · {order.code} · 동일 계좌의 M-able 전체 주문내역(미체결·거부·체결 포함)을 먼저 확인하세요. KB 전체 조회가 완료된 경우에만 종결할 수 있습니다. {unsent?'예약/전송 전 기록과 KB 전체 내역을 대조합니다. 최소 5분 후 전송 차단을 원자적으로 확정할 수 있는 경우에만 수동 재시험이 가능합니다.':rejected?'명시적 KB 거부 증빙과 전체 주문내역을 대조한 뒤 수동 재시험 예외를 부여합니다. 최소 5분 후 가능하며 수동 접수 횟수 제한은 없지만 당일 실패 3회 제한은 유지합니다.':declined?'KB가 접수를 거절한 것으로 보이는 기록입니다. 최소 5분 후 KB 전체 주문내역에 해당 종목이 없으면 바로 종결하고 수동 재시험이 가능합니다. 만약 원주문이 뒤늦게 접수되면 재시험과 겹쳐 1주가 더 체결될 수 있습니다. 당일 실패 3회 제한은 유지합니다.':'당일 미확정 내역 없음은 15:40 KST 이후 다시 조회해 종결하며 자동매매의 당일 매수 제한은 유지합니다.'}</p>
    <label><input type="checkbox" checked={absenceConfirmed} disabled={pending} onChange={e=>setAbsenceConfirmed(e.target.checked)}/> M-able 전체 주문내역에 해당 종목 주문이 없습니다.</label>
    <button type="button" className="outline-button" disabled={!locked||!absenceConfirmed||pending} onClick={()=>void compareAbsence()}>
     {pending?'KB 전체 주문내역 대조 중…':'내역 없음 확인 · KB 대조 시작'}</button>

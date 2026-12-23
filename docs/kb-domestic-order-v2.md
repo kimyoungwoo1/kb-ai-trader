@@ -19,7 +19,7 @@
 
 주문(SSAM1801/1802): `ordr_uprc`(지정가), `ordr_ccd='00'`,
 `mkt_tm_clsf='1'`, `is_cd`(6자리 종목코드), `ordr_q`(수량),
-`sor_ordr_ccd='S'`. 공통 `dataHeader`에 `ipAddr`, `macAddr` 필요.
+`sor_ordr_ccd='K'`(KRX). `S`(SOR)는 NXT 비대상 종목에서 `200/L545/B`로 거절됨. 공통 `dataHeader`에 `ipAddr`, `macAddr` 필요.
 
 주문 접수 응답: `dataHeader.resultCode='200'`, `processFlag='A'`,
 매수 `processCode='0005'` / 매도 `processCode='0004'`,
