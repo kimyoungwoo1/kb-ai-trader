@@ -31,9 +31,10 @@ export function makeLimitOrder(side:'BUY'|'SELL',input:Input){
  if(side==='BUY'&&liveBuyRequiredCash(input.price)>LIVE_BUY_LIMIT_WON)throw Error('수수료 여유금 포함 5만 원 매수 한도 초과')
  if(!isLiveOrderTick(input.price))throw Error('거래소 호가단위에 맞지 않는 지정가')
  const path=side==='BUY'?'/api/v1/ssam1802':'/api/v1/ssam1801'
+ // K = KRX. Smart routing (S) is refused with L545 for symbols not listed on NXT.
  return {path,body:{dataHeader:header(),dataBody:{
    ordr_uprc:String(input.price),ordr_ccd:'00',mkt_tm_clsf:'1',
-   is_cd:input.code,ordr_q:String(input.quantity),sor_ordr_ccd:'S'
+   is_cd:input.code,ordr_q:String(input.quantity),sor_ordr_ccd:'K'
  }}}
 }
 export function makeCancelOrder(code:string,brokerOrderNo:string){
