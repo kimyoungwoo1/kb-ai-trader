@@ -32,7 +32,7 @@ function db(){
 test('hard budget, single lot size and fresh KST market session',()=>{
  assert.equal(validateTrialCandidate(candidate(),now),null)
  assert.match(validateTrialCandidate(candidate({quantity:2}),now),/수량/)
- assert.match(validateTrialCandidate(candidate({limitPrice:49505}),now),/5만 원/)
+ assert.match(validateTrialCandidate(candidate({limitPrice:49505}),now),/5만원/)
  assert.match(validateTrialCandidate(candidate({limitPrice:9000.5}),now),/지정가/)
  assert.match(validateTrialCandidate(candidate({side:'SELL'}),now),/실매수/)
  assert.match(validateTrialCandidate(candidate({code:'INVALID'}),now),/종목코드/)

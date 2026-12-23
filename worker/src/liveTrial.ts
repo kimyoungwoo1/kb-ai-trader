@@ -2,8 +2,9 @@ import {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/m
 export {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/marketSession'
 import {entryRangeDecision,readDailyRange} from './dailyRange'
 import {readLiveScan} from './marketScan'
+import {readUniverseStatus} from './liveUniverse'
 import {readLiveBuyJournalSummary} from './liveOrderJournal'
-import {LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS,LIVE_BUY_CONFIRMATION,liveBuyRequiredCash} from '../../src/livePilotLimits'
+import {LIVE_BUY_LIMIT_LABEL,LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS,LIVE_BUY_CONFIRMATION,liveBuyRequiredCash} from '../../src/livePilotLimits'
 import { getLiveGate, disarmLiveTrading, armLiveTrading, submitManualLimitBuy, diagnoseManualBuy, diagnoseAutoBuy, resolveMissingLiveOrder, recoverMissingLiveOrder, closeManualPosition, type LiveEnv } from './liveExecution'
 import { evaluateBuyPreview, readKbBuyingPower } from './liveRiskPreflight'
 import { lookupKbOrder, listKbRecentOrders, listKbRecentOrdersForView } from './kbOrderContract'
@@ -30,7 +31,7 @@ export function validateTrialCandidate(value:TrialCandidate,now=new Date()):stri
   if(!/^[0-9]{6}$/.test(value.code))return '유효하지 않은 종목코드'
   if(value.quantity!==1)return '수량 오류'
   if(!Number.isSafeInteger(value.limitPrice)||value.limitPrice<1)return '지정가 오류'
-  if(liveBuyRequiredCash(value.limitPrice)>LIVE_TRIAL_BUDGET)return '5만 원 한도 초과'
+  if(liveBuyRequiredCash(value.limitPrice)>LIVE_TRIAL_BUDGET)return LIVE_BUY_LIMIT_LABEL+' 한도 초과'
   if(!isRegularSession(now))return '정규장 외 주문 금지'
   if(!value.eventId||value.eventId.length>140)return '후보 ID 오류'
   const age=now.getTime()-Date.parse(value.createdAt)
@@ -130,7 +131,7 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
       if(!/^[0-9]{6}$/.test(code)||quantity!==1||
         !Number.isSafeInteger(limitPrice)||limitPrice<1||
         liveBuyRequiredCash(limitPrice)>LIVE_TRIAL_BUDGET)
-        return reply({success:false,locked:true,message:'종목코드·주문 수량·지정가·5만 원 한도를 확인해 주세요.'},400)
+        return reply({success:false,locked:true,message:'종목코드·주문 수량·지정가·'+LIVE_BUY_LIMIT_LABEL+' 한도를 확인해 주세요.'},400)
       const day=kstTradingDay()
       // Read authoritative order journal first. Never infer safety from a
       // browser-local balance or uncommitted simulated position.
@@ -148,7 +149,7 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
       })
       if(journal.principal+preview.requiredCash>LIVE_TRIAL_BUDGET){
         preview.permitted=false
-        preview.reasons.push('기존 시험 주문 예약금 포함 5만 원 한도 초과')
+        preview.reasons.push('기존 시험 주문 예약금 포함 '+LIVE_BUY_LIMIT_LABEL+' 한도 초과')
       }
       return reply({success:true,locked:true,executionEnabled:false,mode:'READ_ONLY_PREFLIGHT',
         preview,message:preview.permitted?
@@ -189,7 +190,7 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
       // Even with the explicit deployment flag, do not arm on a stale
       // or unreachable KB order-history service. This check does not submit.
       if(String(body.confirmation||'')!==LIVE_BUY_CONFIRMATION)
-        return reply({success:false,enabled:false,message:'5만원 실거래 실행 확인 문구가 일치하지 않습니다.'},423)
+        return reply({success:false,enabled:false,message:LIVE_BUY_LIMIT_LABEL+' 실거래 실행 확인 문구가 일치하지 않습니다.'},423)
       if(!env?.KB_APP_KEY||!env?.KB_APP_SECRET)
         return reply({success:false,enabled:false,message:'KB 주문조회 인증 정보가 없습니다.'},423)
       try {
@@ -248,12 +249,13 @@ export async function observePaperFill(db:Db|undefined,fill:any,now=new Date()):
 
 async function readLiveProgress(db:Db){
   try{
-    const [scan,tick,decisions]=await Promise.all([
+    const [scan,universe,tick,decisions]=await Promise.all([
       readLiveScan(db),
+      readUniverseStatus(db).catch(()=>null),
       db.prepare("SELECT result,message,finished_at,scanned FROM server_paper_cron_runs WHERE result<>'idle' ORDER BY slot DESC LIMIT 1").first(),
       db.prepare('SELECT event_id,code,side,decision,checked_at FROM live_trial_activity ORDER BY checked_at DESC,event_id DESC LIMIT 10').all(),
     ])
-    return {scan:scan?{checkedAt:scan.checkedAt,candidates:scan.candidates.length}:null,tick:tick??null,decisions:decisions.results??[]}
+    return {scan:scan?{checkedAt:scan.checkedAt,candidates:scan.candidates.length}:null,universe,tick:tick??null,decisions:decisions.results??[]}
   }catch{return null}
 }
 

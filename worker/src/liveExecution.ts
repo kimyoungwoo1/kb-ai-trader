@@ -1,6 +1,6 @@
 import {readLiveScan} from './marketScan'
 import {isKrxRegularSession as inSession,kstTradingDay as tradingDay} from '../../src/marketSession'
-import {LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS,LIVE_BUY_CONFIRMATION,isLiveOrderTick,liveBuyRequiredCash,liveOrderTick} from '../../src/livePilotLimits'
+import {LIVE_BUY_LIMIT_LABEL,LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS,LIVE_BUY_CONFIRMATION,isLiveOrderTick,liveBuyRequiredCash,liveOrderTick} from '../../src/livePilotLimits'
 /**
  * Real-account trial engine. HARD LOCKED by default: Cloudflare has no
  * LIVE_TRADING_HARD_ENABLE binding; D1 live_execution_gate defaults to OFF.
@@ -25,8 +25,8 @@ const identity=(side:'BUY'|'SELL',eventId:string)=>'trial-'+side.toLowerCase()+'
 const rowFromDb=(r:any):OrderRecord=>({id:String(r.id),tradingDay:String(r.trading_day),code:String(r.code),side:r.side,
  quantity:Number(r.quantity),limitPrice:Number(r.limit_price),reservedWon:Number(r.reserved_won),
  state:r.state,brokerOrderId:r.broker_order_id??null,filledQuantity:Number(r.filled_quantity),updatedAt:String(r.updated_at)})
-// A 50,000 KRW approval is distinct from the previous date and persistent markers.
-const persistentApproval='PERSISTENT_50000'
+// The approval names its limit, so a different limit always needs a new approval.
+const persistentApproval='PERSISTENT_'+LIVE_BUY_LIMIT_WON
 const automaticGateSql="EXISTS (SELECT 1 FROM live_execution_gate WHERE id=1 AND enabled=1 AND trading_day=?)"
 const manualGateSql='EXISTS (SELECT 1 FROM live_execution_gate WHERE id=1 AND enabled=0)'
 async function manualGateOpen(db:Db,env:LiveEnv,now:Date){
@@ -67,7 +67,7 @@ export async function diagnoseManualBuy(db:Db,env:LiveEnv,input:{code:string;pri
   const built=makeLimitOrder('BUY',input)
   payloadValid=true
   add('SSAM1802 요청 구조','PASS',built.path+' · 지정가 / 수량 1 / 거래소 호가 검증 · 전송하지 않음')
- }catch{add('SSAM1802 요청 구조','BLOCKED','종목코드, 수량, 호가, 수수료 포함 5만 원 한도 확인 필요')}
+ }catch{add('SSAM1802 요청 구조','BLOCKED','종목코드, 수량, 호가, 수수료 포함 '+LIVE_BUY_LIMIT_LABEL+' 한도 확인 필요')}
  const gate=await getLiveGate(db,env,now)
  let rawGate:any
  try{rawGate=await db.prepare('SELECT enabled,trading_day FROM live_execution_gate WHERE id=1').first()}catch{}

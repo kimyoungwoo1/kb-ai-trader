@@ -7,14 +7,14 @@ const RANGE_DAYS = 20
 const PRICE_LIMIT_PCT = 31
 const MAX_BAR_AGE_MS = 14 * 24 * 3600_000
 
-export type DailyRange = {averagePct: number; previousClose: number}
+export type DailyRange = {averagePct: number; previousClose: number; turnover: number}
 export type RangeDecision = 'pass' | 'range_too_wide' | 'price_suspect' | 'range_unverified'
 
-/** Average daily range over the last 20 completed sessions, gaps included. Null when unverifiable. */
+/** Average daily range and usual (median) turnover over the last 20 completed sessions, gaps included. Null when unverifiable. */
 export function parseDailyRange(xml: string, now: Date): DailyRange | null {
  const today = kstTradingDay(now).replaceAll('-', '')
- const bars = [...xml.matchAll(/data="(\d{8})\|(\d+)\|(\d+)\|(\d+)\|(\d+)\|\d+"/g)]
-  .map(([, day, , high, low, close]) => ({day, high: Number(high), low: Number(low), close: Number(close)}))
+ const bars = [...xml.matchAll(/data="(\d{8})\|(\d+)\|(\d+)\|(\d+)\|(\d+)\|(\d+)"/g)]
+  .map(([, day, , high, low, close, volume]) => ({day, high: Number(high), low: Number(low), close: Number(close), volume: Number(volume)}))
   .filter(bar => bar.day < today)
   .slice(-(RANGE_DAYS + 1))
  if (bars.length !== RANGE_DAYS + 1) return null
@@ -29,17 +29,25 @@ export function parseDailyRange(xml: string, now: Date): DailyRange | null {
   const previous = bars[index - 1].close
   sum += Math.max(bars[index].high, previous) / Math.min(bars[index].low, previous) - 1
  }
- return {averagePct: sum / RANGE_DAYS * 100, previousClose: last.close}
+ // The median ignores one-day volume spikes.
+ const turnovers = bars.slice(1).map(bar => bar.close * bar.volume).sort((a, b) => a - b)
+ return {averagePct: sum / RANGE_DAYS * 100, previousClose: last.close, turnover: turnovers[RANGE_DAYS / 2]}
 }
 
-export async function readDailyRange(code: string, now = new Date()): Promise<DailyRange | null> {
+/** 'no_history' means the source answered but the stock is halted or newly listed; null means no usable answer. */
+export async function checkDailyRange(code: string, now = new Date()): Promise<DailyRange | 'no_history' | null> {
  if (!/^\d{6}$/.test(code)) return null
  try {
   const response = await fetch('https://fchart.stock.naver.com/sise.nhn?symbol=' + code +
    '&timeframe=day&count=40&requestType=0', {signal: AbortSignal.timeout(4_000)})
   if (!response.ok) return null
-  return parseDailyRange(await response.text(), now)
+  const chart = await response.text()
+  return parseDailyRange(chart, now) ?? (/data="\d{8}\|/.test(chart) ? 'no_history' : null)
  } catch { return null }
+}
+export async function readDailyRange(code: string, now = new Date()): Promise<DailyRange | null> {
+ const range = await checkDailyRange(code, now)
+ return range === 'no_history' ? null : range
 }
 
 /** A price outside the daily limit around an independent previous close cannot be real. */

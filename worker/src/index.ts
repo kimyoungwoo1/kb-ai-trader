@@ -3,6 +3,7 @@ import {fetchDartScan} from './dartScan'
 import {kbQuotePrice} from './kbQuotePrice'
 import {KbWatchUnavailable} from './marketScan'
 import {runMonitoredScan,cronPhase} from './scanMonitor'
+import {buildLiveUniverse,isUniverseBuildTime} from './liveUniverse'
 import { handleNotifications, publishNotification } from './notifications'
 import { liveTrialApi } from './liveTrial'
 import { getLiveGate, reconcileLiveOrders, cancelStaleLiveOrders } from './liveExecution'
@@ -658,6 +659,7 @@ const service = {
       // Used only for candidate discovery. Trade simulation needs fresh KB quotes.
       const endpoint = "https://raw.githubusercontent.com/james-brand/korea-market-data/main/data/foreign-flows-aggregates.csv";
       const diagnostics: string[] = [];
+      const input = await request.json().catch(() => null) as { universe?: boolean } | null;
       try {
         const response = await fetchKbObserved(endpoint, {
           headers: { Accept: "text/csv", "User-Agent": "kb-ai-trader/0.1" },
@@ -708,6 +710,9 @@ const service = {
           success: false, message: "수급 데이터의 유효 종목이 1,000개 미만이라 후보 탐색을 중단합니다.",
           diagnostics: ["유효 종목 " + rows.length, "자료 기준일 " + asOf],
         }, 502);
+        // The live universe builder checks every listed stock itself, outside market hours.
+        if (input?.universe === true) return json({ success: true, market_as_of: asOf,
+          candidates: rows.map(({ code, name, close }) => ({ code, name, close })) });
         // Stage one surveys every valid stock IN THIS PUBLIC SOURCE, then
         // interleaves multiple daily-flow rankings before KB intraday verification.
         // Do NOT claim KRX-complete intraday market coverage.
@@ -716,12 +721,12 @@ const service = {
           { rank: "기관 5일 순매수", stocks: [...rows].sort((a, b) => b.i5 - a.i5) },
           { rank: "외국인 1일 순매수", stocks: [...rows].sort((a, b) => b.f1 - a.f1) },
         ];
-        const found = new Map<string, { code: string; name: string; rankSource: string }>();
+        const found = new Map<string, { code: string; name: string; close: number; rankSource: string }>();
         for (let position = 0; position < rows.length && found.size < 150; position++) {
           for (const pool of pools) {
             const item = pool.stocks[position];
             if (item && !found.has(item.code)) found.set(item.code, {
-              code: item.code, name: item.name, rankSource: pool.rank,
+              code: item.code, name: item.name, close: item.close, rankSource: pool.rank,
             });
             if (found.size >= 150) break;
           }
@@ -1465,7 +1470,8 @@ const service = {
       return;
     }
     const phase=cronPhase(scheduledAt,now);
-    if(phase==='off')return;
+    const buildUniverse=isUniverseBuildTime(scheduledAt)&&isUniverseBuildTime(now);
+    if(phase==='off'&&!buildUniverse)return;
     const cronQuotes: CronQuotes = new Map();
     const post = async (path: string, body: unknown): Promise<any> => {
       if (!env.DASHBOARD_API_KEY) throw Error('서버 API 인증 설정 없음');
@@ -1482,6 +1488,12 @@ const service = {
       }
       return result;
     };
+    if(buildUniverse){
+      if(env.PAPER_DB)context.waitUntil(buildLiveUniverse(env.PAPER_DB,post,now)
+        .then(result=>{if(result!=='current')console.log(JSON.stringify({event:'live_universe',result}))})
+        .catch(()=>console.warn('Live universe build unavailable')));
+      return;
+    }
     context.waitUntil((async()=>{
       let outcome:Awaited<ReturnType<typeof runMonitoredScan>>|null=null;
       if(phase==='market'&&env.PAPER_DB){

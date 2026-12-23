@@ -127,7 +127,7 @@ export function generateTradeSignals(stocks: SignalInput[], maxPositionWon = 200
     const stopReference = entryTrigger !== null ? Math.floor(entryTrigger * 0.97) : null
     const maxQuantity = entryTrigger !== null ? Math.floor(maxPositionWon / entryTrigger) : 0
     if (entryTrigger !== null) reasons.push('진입 +0.5% / 손절 -3%는 참고값 (호가단위·체결불확실성 주의)')
-    if (entryTrigger !== null && maxQuantity === 0) reasons.push('종목당 20만원 한도에서 1주 매수 불가')
+    if (entryTrigger !== null && maxQuantity === 0) reasons.push('매수 한도에서 1주 매수 불가')
     return { code: stock.code, name: stock.name, status, score, price, volumeRatio, volumePaceEstimate,
       foreignToday, foreignPositiveDays, flowReliable, entryTrigger, stopReference, maxQuantity, reasons }
   }).sort((a, b) => b.score - a.score)

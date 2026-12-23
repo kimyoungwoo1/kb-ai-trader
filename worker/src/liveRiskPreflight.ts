@@ -1,7 +1,7 @@
 import {accountRead,fetchKbObserved,type KbAccountEgress} from './kbAccountRead'
 import {isKrxRegularSession} from '../../src/marketSession'
 import {dailyBuysBlocked} from './liveOrderJournal'
-import {LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS,isLiveOrderTick,liveBuyRequiredCash} from '../../src/livePilotLimits'
+import {LIVE_BUY_LIMIT_LABEL,LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS,isLiveOrderTick,liveBuyRequiredCash} from '../../src/livePilotLimits'
 /**
  * Read-only real-account preflight. No trade endpoint, no D1 writes.
  * Uses the user-supplied KB V2 SSQM1802 sample ("is_no" input,
@@ -45,8 +45,8 @@ export function evaluateBuyPreview(code:string,price:number,quantity:number,
     price*quantity:0
   const requiredCash=liveBuyRequiredCash(notional)
   const reserve=requiredCash-notional
-  if(!Number.isSafeInteger(notional)||notional<=0||notional>PILOT_LIMIT_WON)reasons.push('5만 원 원금 한도 초과/금액 오류')
-  if(requiredCash>PILOT_LIMIT_WON)reasons.push('수수료 여유금 포함 총 5만 원 한도 초과')
+  if(!Number.isSafeInteger(notional)||notional<=0||notional>PILOT_LIMIT_WON)reasons.push(LIVE_BUY_LIMIT_LABEL+' 원금 한도 초과/금액 오류')
+  if(requiredCash>PILOT_LIMIT_WON)reasons.push('수수료 여유금 포함 총 '+LIVE_BUY_LIMIT_LABEL+' 한도 초과')
   if(options.dailyBuys===null||!Number.isSafeInteger(options.dailyBuys)||options.dailyBuys<0)
     reasons.push('당일 매수건수 검증 실패')
   else if(dailyBuysBlocked(options.dailyBuys,options.manual===true))reasons.push(options.manual?'당일 매수 '+LIVE_DAILY_BUYS+'회 체결, 미검증 주문 거부 또는 당일 실패 3회 제한':'당일 매수 '+LIVE_DAILY_BUYS+'회 제한')

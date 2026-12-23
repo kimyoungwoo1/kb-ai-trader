@@ -1,4 +1,4 @@
-import {LIVE_BUY_CONFIRMATION,LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS} from './livePilotLimits'
+import {LIVE_BUY_CONFIRMATION,LIVE_BUY_LIMIT_LABEL,LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS} from './livePilotLimits'
 import {kstTradingDay} from './marketSession'
 import { useCallback, useEffect, useState } from 'react'
 import { AlertTriangle, CheckCircle2, ChevronDown, Lock, RefreshCw, ShieldCheck, Clock } from 'lucide-react'
@@ -8,7 +8,7 @@ import LiveReadiness from './LiveReadiness'
 import {isPositionClosed,domesticCode,reservedPilotAmount,type AccountHolding,type AccountValuation} from './liveAccountView'
 export type LiveOrder={id:string;code:string;side:'BUY'|'SELL';trading_day:string;quantity:number;limit_price:number;reserved_won:number;filled_quantity:number;state:string;broker_order_id:string|null;cancel_status?:string|null;cancel_order_no?:string|null;updated_at:string;retry_exempt?:number;write_diagnostic?:string|null}
 type LiveProgress={
- scan:{checkedAt:string;candidates:number}|null;tick:{result:string;message:string;finished_at:string;scanned:number}|null;
+ scan:{checkedAt:string;candidates:number}|null;universe?:{date:string|null;count:number;total:number;ready:boolean;building:boolean;error:string|null}|null;tick:{result:string;message:string;finished_at:string;scanned:number}|null;
  decisions:{event_id:string;code:string;side:string;decision:string;checked_at:string}[]
 }
 type TrialStatus={enabled:boolean;armed?:boolean;hardEnabled?:boolean;mode:string;message:string;limits:{budget:number;maxDailyBuys:number;maxSymbols:number;orderType:string};orders?:LiveOrder[];candidates?:{code:string;name?:string|null}[];progress?:LiveProgress|null}
@@ -18,7 +18,7 @@ const decisionLabels:Record<string,string>={
  accepted_not_filled:'KB 주문 접수 · 체결 확인 대기', rejected:'KB 주문 거부',
  order_auth_not_sent:'KB 인증 실패 · 실제 주문 미전송 (자동매매 재시도 없음)',
  unknown_order_result:'주문 접수 여부 미확정 · 원장 확인 필요',
- budget_exceeded:'1주와 현금 여유분이 5만원 한도를 초과해 매수 보류',
+ budget_exceeded:`1주와 현금 여유분이 ${LIVE_BUY_LIMIT_LABEL} 한도를 초과해 매수 보류`,
  history_unavailable:'KB 주문·체결 조회 미확인 · 신규 매수 보류',
  buying_power_unverified:'주문 미전송 · KB 주문가능금액 확인 실패',
  buy_holdings_unverified:'주문 미전송 · KB 보유수량 교차 확인 실패',
@@ -289,7 +289,7 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
       {status?.hardEnabled&&!armed&&<div className="live-arm">
         <div role="alert"><h3><AlertTriangle size={18}/> 켜면 실제 KB 계좌에서 자동 주문이 발생할 수 있습니다</h3>
           <ul>
-            <li>하루 최대 {LIVE_DAILY_BUYS}회, 주문당 1주, 동시 {LIVE_MAX_POSITIONS}종목, 수수료 여유금 포함 총 5만 원 상한입니다.</li>
+            <li>하루 최대 {LIVE_DAILY_BUYS}회, 주문당 1주, 동시 {LIVE_MAX_POSITIONS}종목, 수수료 여유금 포함 총 {LIVE_BUY_LIMIT_LABEL} 상한입니다.</li>
             <li>정밀검사 후보 중 예산에 맞는 종목의 후속 시세를 확인합니다.</li>
             <li><b>직접 잠글 때까지 다음 정규장에도 자동 주문이 전송될 수 있습니다.</b></li>
             <li>KB 주문번호와 체결을 증권사 앱에서 반드시 확인해 주세요.</li>
@@ -345,6 +345,9 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
         <div className="live-pulse">
           <div><small>최근 매수 후보 검사</small>{status.progress.scan?<>
             <strong>조건 충족 {status.progress.scan.candidates}종목</strong><time dateTime={status.progress.scan.checkedAt}>{shortTime(status.progress.scan.checkedAt)}</time></>:<strong>기록 없음</strong>}</div>
+          <div><small>살 수 있는 종목 목록</small>{status.progress.universe?.ready?<>
+            <strong>{status.progress.universe.total.toLocaleString('ko-KR')}종목 중 {status.progress.universe.count}종목</strong><span>{status.progress.universe.date} 기준</span></>
+            :<strong>{status.progress.universe?.error??(status.progress.universe?.building?'작성 중 · 수급 상위 종목으로 검사':'아직 없음 · 수급 상위 종목으로 검사')}</strong>}</div>
           <div><small>최근 서버 감시</small>{status.progress.tick?<>
             <strong>{status.progress.tick.message}</strong><time dateTime={status.progress.tick.finished_at}>{shortTime(status.progress.tick.finished_at)}</time></>:<strong>기록 없음</strong>}</div>
         </div>

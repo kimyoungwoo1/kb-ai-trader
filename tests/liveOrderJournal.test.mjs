@@ -8,7 +8,7 @@ const base={id:'trial:2026-11-09:buy:1',tradingDay:'2026-11-09',side:'BUY',code:
 const reserved={...base,state:'RESERVED',brokerOrderId:null,filledQuantity:0,updatedAt:'2026-11-09T00:01:00Z'}
 test('rejects budget exceed and mismatched reservation, and allows only safe intent',()=>{
  assert.equal(validateOrderIntent(base),null)
- assert.match(validateOrderIntent({...base,quantity:2,reservedWon:98000}),/5만 원/)
+ assert.match(validateOrderIntent({...base,quantity:2,reservedWon:98000}),/5만원/)
  assert.match(validateOrderIntent({...base,reservedWon:48000}),/예약 금액/)
  assert.match(validateOrderIntent({...base,limitPrice:49000.1}),/지정가/)
  assert.equal(canSendBrokerOrder(reserved),true)

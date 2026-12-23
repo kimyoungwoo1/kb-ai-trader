@@ -648,10 +648,10 @@ footer{display:flex;justify-content:space-between;padding:19px 2px 0;color:#6574
 .live-evidence .notification-hint{margin-top:4px}
 .live-empty{margin:0;padding:22px 16px;text-align:center;color:#a9b8cc;border:1px dashed var(--line);border-radius:9px}
 
-.live-pulse{display:grid;grid-template-columns:1fr 1.6fr;gap:12px}
+.live-pulse{display:grid;grid-template-columns:1fr 1.2fr 1.6fr;gap:12px}
 .live-pulse>div{display:grid;gap:2px;align-content:start;padding:14px 16px;border:1px solid var(--line);border-radius:9px;background:#111c2c}
 .live-pulse strong{font-size:15px;color:#f0f6ff}
-.live-pulse time{font-size:13px;color:#a9b8cc}
+.live-pulse time,.live-pulse span{font-size:13px;color:#a9b8cc}
 .live-page .notification-item+.live-pulse{margin-top:14px}
 .live-subheading{margin:20px 0 4px;font-size:15px;color:#e6eefb}
 .live-log{list-style:none}
