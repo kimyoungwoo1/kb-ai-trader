@@ -101,6 +101,7 @@ class Db {
           return {n:daily.length}
         }
         if(sql.includes('FROM live_cancel_journal')&&sql.includes('COUNT(*)'))return {n:0}
+        if(sql.includes("side='SELL' AND code=?"))return {n:self.rows.filter(x=>x.side==='SELL'&&x.code===this.params[0]).length}
         if(sql.includes('state IN')&&sql.includes('COUNT(*)'))return {n:self.rows.filter(x=>activeStates.has(x.state)).length}
         if(sql.includes('COUNT(DISTINCT code)'))return {n:new Set(self.rows.filter(x=>x.side==='BUY'&&!['REJECTED','CANCELED'].includes(x.state)).map(x=>x.code)).size}
         if(sql.includes('COALESCE(SUM(reserved_won)'))return {n:self.rows.filter(x=>x.side==='BUY'&&!['REJECTED','CANCELED'].includes(x.state)).reduce((n,x)=>n+x.reserved_won,0)}

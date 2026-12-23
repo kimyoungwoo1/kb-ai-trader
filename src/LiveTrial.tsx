@@ -25,6 +25,7 @@ const decisionLabels:Record<string,string>={
  buy_account_checks_failed:'주문 미전송 · KB 주문가능금액과 보유수량 모두 확인 실패',
  account_not_verified:'주문 미전송 · KB 계좌 또는 주문가능금액 조회 실패',
  already_held_in_real_account:'실계좌에 이미 보유한 종목',
+ symbol_already_traded:'자동매매로 이미 매도 주문한 종목 · 재매수 제외',
  journal_unavailable:'서버 주문 원장 확인 실패', risk_blocked:'주문 한도 또는 위험 조건 미충족',
  duplicate_or_blocked:'중복 주문 또는 원장 제한으로 보류', not_claimed:'서버 주문 전송권 미확보',
  disarmed_after_claim:'전송 직전 잠금 또는 정규장 종료', stale_signal:'신호 유효시간 초과',
