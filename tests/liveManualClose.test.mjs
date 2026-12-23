@@ -72,3 +72,26 @@ test('missing evidence, remaining shares or an armed gate keep the slot blocked'
   assert.equal(r.proof.position_closed_at,undefined)
  }
 })
+
+test('arming succeeds through the Seoul route while direct KB reads time out, and never orders',async t=>{
+ const {liveTrialApi}=await load('worker/src/liveTrial.ts')
+ t.mock.timers.enable({apis:['Date'],now:new Date('2026-11-10T02:00:00Z')})
+ const sql=new DatabaseSync(':memory:'),originalFetch=globalThis.fetch
+ sql.exec(readFileSync('worker/schema-paper.sql','utf8'))
+ const bound=(stmt,args=[])=>({first:async()=>stmt.get(...args),all:async()=>({results:stmt.all(...args)}),run:async()=>({meta:stmt.run(...args)})})
+ const db={prepare(query){const stmt=sql.prepare(query);return {...bound(stmt),bind:(...args)=>bound(stmt,args)}},batch:async list=>Promise.all(list.map(item=>item.run()))}
+ globalThis.fetch=async url=>{
+  if(String(url).endsWith('/oauth2/token'))return Response.json({dataBody:{access_token:'mock',expires_in:3600}})
+  assert.ok(String(url).endsWith('/ssqm2341'))
+  throw new DOMException('late','TimeoutError')
+ }
+ const env={KB_APP_KEY:'arm-route',KB_APP_SECRET:'test',LIVE_TRADING_HARD_ENABLE:'ALLOW_REAL_50000_TRIAL_2026'}
+ const arm=async egress=>(await liveTrialApi(db,{action:'arm',confirmation:'5만원 실주문 시작'},{...env,KB_MARKET_EGRESS:egress})).json()
+ try{
+  const failed=await arm({fetch:async()=>new Response(null,{status:502,headers:{'X-KB-Egress-Error':'timeout'}})})
+  assert.equal(failed.success,false)
+  assert.match(failed.message,/TIMEOUT · 서울 시간 초과 \/ 직접 시간 초과 \/ 직접 시간 초과/)
+  const armed=await arm({fetch:async()=>reply({nxt_key:'',Record1:[]})})
+  assert.equal(armed.success,true,armed.message)
+ }finally{globalThis.fetch=originalFetch;sql.close()}
+})
