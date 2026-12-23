@@ -54,6 +54,6 @@ export async function runLiveStrategy(db:any,env:LiveEnv,post:Post,now=new Date(
   const decision=await processLiveFill(db,env,fill)
   await recordLiveDecision(db,fill,decision)
   // An ambiguous or accepted request must be reconciled before considering another symbol.
-  if(!['budget_exceeded','already_held_in_real_account'].includes(decision))break
+  if(!['budget_exceeded','already_held_in_real_account','symbol_already_traded'].includes(decision))break
  }
 }

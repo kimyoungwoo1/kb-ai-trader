@@ -10,7 +10,7 @@ import {readKbBuyingPower,evaluateBuyPreview} from './liveRiskPreflight'
 import {lookupKbOrder,lookupKbCancelEvidence,listKbRecentOrders,classifyKbOrderHistoryError,confirmKbCancelLines,makeLimitOrder} from './kbOrderContract'
 import {submitKbLimitOnce,submitKbCancelOnce,type BrokerWriteDiagnostic,type BrokerWriteObserver} from './kbOrderSubmit'
 import {getKbAccessToken,kbBaseUrl,type KbCredentials} from './kbToken'
-import {readLiveBuyJournalSummary,transitionOrder,MAX_MANUAL_BUY_FAILURES,type OrderRecord} from './liveOrderJournal'
+import {readLiveBuyJournalSummary,transitionOrder,MAX_MANUAL_BUY_FAILURES,openBuySql,type OrderRecord} from './liveOrderJournal'
 
 type Db=any
 export type LiveEnv=KbCredentials&KbAccountEgress&{LIVE_TRADING_HARD_ENABLE?:string}
@@ -286,6 +286,14 @@ async function inspectLiveBuy(db:Db,env:LiveEnv,fill:Pick<LiveFill,'code'|'price
  if(quantity!==1||liveBuyRequiredCash(fill.price)>MAX_PILOT_WON)return 'budget_exceeded'
  const early=await inspectBuyJournal(db,now,manual,liveBuyRequiredCash(fill.price))
  if(typeof early==='string')return early
+ if(!manual){
+  // Exit tracking allows one automatic round trip per symbol. Never buy a
+  // symbol again when the engine could not sell it afterwards.
+  try{
+   const sold=await db.prepare("SELECT COUNT(*) AS n FROM live_order_journal WHERE side='SELL' AND code=?").bind(fill.code).first()
+   if(num(sold?.n)!==0)return 'symbol_already_traded'
+  }catch{return 'journal_unavailable'}
+ }
  if(manual){
   const history=await inspectManualHistory(db,env,fill.code,now)
   if(history.decision!=='pass')return history.decision
@@ -356,11 +364,12 @@ async function submitLiveBuy(db:Db,env:LiveEnv,fill:LiveFill,now:Date,mode:'pers
  // and the failure ceiling, not accepted orders that were fully canceled.
  const dailyGuard=manual?" AND state='REJECTED' AND retry_exempt=0":''
  const attemptGuard=manual?" AND (SELECT COUNT(*) FROM live_order_journal WHERE trading_day=? AND side='BUY' AND state='REJECTED')<"+MAX_MANUAL_BUY_FAILURES:''
+ const tradedGuard=manual?'':" AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE side='SELL' AND code=?)"
  const sql="INSERT OR IGNORE INTO live_order_journal (id,trading_day,code,side,quantity,limit_price,reserved_won,state,broker_order_id,filled_quantity,created_at,updated_at) "+
    "SELECT ?,?,?, 'BUY',?,?,?,'RESERVED',NULL,0,?,? WHERE "+gate+" "+
    "AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE trading_day=? AND side='BUY'"+dailyGuard+") "+
-   "AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE state NOT IN ('REJECTED','CANCELED') OR (side='BUY' AND state='CANCELED' AND filled_quantity>0))"+cancelGuard+attemptGuard
- const saved=await db.prepare(sql).bind(id,day,fill.code,quantity,fill.price,requiredCash,stamp,stamp,...(manual?[]:[persistentApproval]),day,...(manual?[day]:[])).run()
+   "AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE "+openBuySql+" OR (side='SELL' AND state NOT IN ('REJECTED','CANCELED','FILLED')))"+tradedGuard+cancelGuard+attemptGuard
+ const saved=await db.prepare(sql).bind(id,day,fill.code,quantity,fill.price,requiredCash,stamp,stamp,...(manual?[]:[persistentApproval]),day,...(manual?[day]:[fill.code])).run()
  if(!changed(saved))return 'duplicate_or_blocked'
  return claimAndSubmit(db,env,id,fill.code,'BUY',quantity,fill.price,now,manual,observe)
 }

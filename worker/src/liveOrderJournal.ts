@@ -75,6 +75,12 @@ export const LIVE_ORDER_API_CONTRACT={
 // a daily accepted-order count cap. Keep a separate three-failure safety cap
 // and require evidence before releasing any rejected or uncertain attempt.
 export const MAX_MANUAL_BUY_FAILURES=3
+// A pilot buy stops occupying the one-symbol slot only when KB-confirmed sells
+// cover every filled share. Manual buys have no tracked sell and stay open.
+const closedBuySql="(live_order_journal.id NOT LIKE 'manual-buy-%' AND live_order_journal.state IN ('FILLED','CANCELED') AND EXISTS ("+
+ "SELECT 1 FROM live_order_journal sold WHERE sold.side='SELL' AND sold.state='FILLED' AND sold.code=live_order_journal.code "+
+ "AND sold.created_at>=live_order_journal.created_at AND sold.filled_quantity>=live_order_journal.filled_quantity))"
+export const openBuySql="(side='BUY' AND (state NOT IN ('REJECTED','CANCELED') OR (state='CANCELED' AND filled_quantity>0)) AND NOT "+closedBuySql+")"
 export async function readLiveBuyJournalSummary(db:any,day:string,manual=false){
  const daily=manual
   ? "SELECT CASE WHEN COUNT(*)>="+MAX_MANUAL_BUY_FAILURES+" THEN COUNT(*) ELSE COALESCE(SUM(CASE WHEN retry_exempt=0 THEN 1 ELSE 0 END),0) END AS n FROM live_order_journal WHERE trading_day=? AND side='BUY' AND state='REJECTED'"
@@ -82,8 +88,8 @@ export async function readLiveBuyJournalSummary(db:any,day:string,manual=false){
  const [buy,active,held,principal]=await Promise.all([
   db.prepare(daily).bind(day).first(),
   db.prepare("SELECT COUNT(*) AS n FROM live_order_journal WHERE state IN ('RESERVED','SENDING','UNKNOWN','ACCEPTED','PARTIAL','CANCEL_REQUESTED')").first(),
-  db.prepare("SELECT COUNT(DISTINCT code) AS n FROM live_order_journal WHERE side='BUY' AND (state NOT IN ('REJECTED','CANCELED') OR (state='CANCELED' AND filled_quantity>0))").first(),
-  db.prepare("SELECT COALESCE(SUM(reserved_won),0) AS n FROM live_order_journal WHERE side='BUY' AND (state NOT IN ('REJECTED','CANCELED') OR (state='CANCELED' AND filled_quantity>0))").first()
+  db.prepare("SELECT COUNT(DISTINCT code) AS n FROM live_order_journal WHERE "+openBuySql).first(),
+  db.prepare("SELECT COALESCE(SUM(reserved_won),0) AS n FROM live_order_journal WHERE "+openBuySql).first()
  ])
  const values=[buy?.n,active?.n,held?.n,principal?.n].map(value=>{
   if(value===null||value===undefined||value==='')return NaN
