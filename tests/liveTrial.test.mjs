@@ -50,7 +50,7 @@ test('user cannot arm, buy, sell, cancel or bypass locked real-trading mode',asy
  assert.equal(status.enabled,false)
  assert.equal(status.brokerOrdersVerified,false)
  assert.equal(status.limits.budget,50000)
- assert.equal(status.limits.maxDailyBuys,1)
+ assert.equal(status.limits.maxDailyBuys,3)
 })
 test('audit only uses committed BUY fill, one unique candidate per day, never brokers',async()=>{
  const state=db()

@@ -1,3 +1,4 @@
+import {LIVE_DAILY_BUYS} from '../../src/livePilotLimits'
 /**
  * Real order safety journal — preparation only.
  * State validation only: no broker HTTP requests belong in this module. An acknowledged order,
@@ -72,21 +73,28 @@ export const LIVE_ORDER_API_CONTRACT={
 } as const
 
 // Automatic orders still count every buy attempt. Manual buys do not have
-// a daily accepted-order count cap. Keep a separate three-failure safety cap
+// a daily accepted-order count cap, but filled buys share the same daily limit. Keep a separate three-failure safety cap
 // and require evidence before releasing any rejected or uncertain attempt.
 export const MAX_MANUAL_BUY_FAILURES=3
 // A pilot buy stops occupying the one-symbol slot only when KB-confirmed sells
-// cover every filled share. Manual buys have no tracked sell and stay open.
+// cover every filled share. A manual buy is sold outside this engine, so it stays
+// open until the operator closes it against KB evidence (closeManualPosition).
 const closedBuySql="(live_order_journal.id NOT LIKE 'manual-buy-%' AND live_order_journal.state IN ('FILLED','CANCELED') AND EXISTS ("+
  "SELECT 1 FROM live_order_journal sold WHERE sold.side='SELL' AND sold.state='FILLED' AND sold.code=live_order_journal.code "+
  "AND sold.created_at>=live_order_journal.created_at AND sold.filled_quantity>=live_order_journal.filled_quantity))"
-export const openBuySql="(side='BUY' AND (state NOT IN ('REJECTED','CANCELED') OR (state='CANCELED' AND filled_quantity>0)) AND NOT "+closedBuySql+")"
+const closedManualSql="(live_order_journal.id LIKE 'manual-buy-%' AND live_order_journal.state IN ('FILLED','CANCELED') AND "+
+ "CASE WHEN json_valid(live_order_journal.write_diagnostic) THEN json_extract(live_order_journal.write_diagnostic,'$.position_closed_at') IS NOT NULL ELSE 0 END)"
+export const openBuySql="(side='BUY' AND (state NOT IN ('REJECTED','CANCELED') OR (state='CANCELED' AND filled_quantity>0)) AND NOT "+closedBuySql+" AND NOT "+closedManualSql+")"
+// Automatic: every attempt today, capped at LIVE_DAILY_BUYS. Manual: unreviewed
+// failures, plus today's fills once they reach the limit, so any count blocks.
+export const dailyBuysBlocked=(count:number,manual:boolean)=>count>=(manual?1:LIVE_DAILY_BUYS)
 export async function readLiveBuyJournalSummary(db:any,day:string,manual=false){
  const daily=manual
-  ? "SELECT CASE WHEN COUNT(*)>="+MAX_MANUAL_BUY_FAILURES+" THEN COUNT(*) ELSE COALESCE(SUM(CASE WHEN retry_exempt=0 THEN 1 ELSE 0 END),0) END AS n FROM live_order_journal WHERE trading_day=? AND side='BUY' AND state='REJECTED'"
+  ? "SELECT CASE WHEN COUNT(*)>="+MAX_MANUAL_BUY_FAILURES+" THEN COUNT(*) ELSE COALESCE(SUM(CASE WHEN retry_exempt=0 THEN 1 ELSE 0 END),0) END+("+
+    "SELECT CASE WHEN COUNT(*)>="+LIVE_DAILY_BUYS+" THEN COUNT(*) ELSE 0 END FROM live_order_journal bought WHERE bought.trading_day=? AND bought.side='BUY' AND bought.filled_quantity>0) AS n FROM live_order_journal WHERE trading_day=? AND side='BUY' AND state='REJECTED'"
   : "SELECT COUNT(*) AS n FROM live_order_journal WHERE trading_day=? AND side='BUY'"
  const [buy,active,held,principal]=await Promise.all([
-  db.prepare(daily).bind(day).first(),
+  db.prepare(daily).bind(...(manual?[day,day]:[day])).first(),
   db.prepare("SELECT COUNT(*) AS n FROM live_order_journal WHERE state IN ('RESERVED','SENDING','UNKNOWN','ACCEPTED','PARTIAL','CANCEL_REQUESTED')").first(),
   db.prepare("SELECT COUNT(DISTINCT code) AS n FROM live_order_journal WHERE "+openBuySql).first(),
   db.prepare("SELECT COALESCE(SUM(reserved_won),0) AS n FROM live_order_journal WHERE "+openBuySql).first()

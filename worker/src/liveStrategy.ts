@@ -17,7 +17,8 @@ export async function runLiveStrategy(db:any,env:LiveEnv,post:Post,now=new Date(
    SELECT 1 FROM live_order_journal sell WHERE sell.side='SELL' AND sell.code=live_order_journal.code)`).all()
 
  // Confirmed pilot holdings receive exit monitoring independently of paper positions.
- for(const holding of owned.results??[]){
+ // One failed read or order must not stop the exit checks of the others.
+ for(const holding of owned.results??[])try{
   const response=await post('/api/kb/quotes',{stocks:[{code:holding.code}]})
   const quote:Quote|undefined=response.results?.find((item:Quote)=>item.code===holding.code)
   const checked=Date.parse(quote?.checked_at??'')
@@ -31,7 +32,7 @@ export async function runLiveStrategy(db:any,env:LiveEnv,post:Post,now=new Date(
    side:'SELL',price:quote.price!,quantity:Number(holding.filled_quantity),at:quote.checked_at}
   const decision=await processLiveFill(db,env,fill)
   await recordLiveDecision(db,fill,decision)
- }
+ }catch{console.warn('Live holding exit check failed')}
  // Exit monitoring above must always run, even if new buys are blocked.
  if(typeof await inspectBuyJournal(db,new Date())==='string')return
  const scan=snapshot.liveScreening
