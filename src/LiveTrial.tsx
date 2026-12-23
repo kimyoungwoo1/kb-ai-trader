@@ -1,17 +1,17 @@
-import {LIVE_BUY_CONFIRMATION,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS} from './livePilotLimits'
+import {LIVE_BUY_CONFIRMATION,LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS} from './livePilotLimits'
 import {kstTradingDay} from './marketSession'
 import { useCallback, useEffect, useState } from 'react'
-import { AlertTriangle, CheckCircle2, Lock, RefreshCw } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, ChevronDown, Lock, RefreshCw, ShieldCheck, Clock } from 'lucide-react'
 import LiveOrderLookup from './LiveOrderLookup'
 import LiveAccountHoldings from './LiveAccountHoldings'
 import LiveReadiness from './LiveReadiness'
-import {isPositionClosed,type AccountHolding,type AccountValuation} from './liveAccountView'
+import {isPositionClosed,domesticCode,reservedPilotAmount,type AccountHolding,type AccountValuation} from './liveAccountView'
 export type LiveOrder={id:string;code:string;side:'BUY'|'SELL';trading_day:string;quantity:number;limit_price:number;reserved_won:number;filled_quantity:number;state:string;broker_order_id:string|null;cancel_status?:string|null;cancel_order_no?:string|null;updated_at:string;retry_exempt?:number;write_diagnostic?:string|null}
 type LiveProgress={
  scan:{checkedAt:string;candidates:number}|null;tick:{result:string;message:string;finished_at:string;scanned:number}|null;
  decisions:{event_id:string;code:string;side:string;decision:string;checked_at:string}[]
 }
-type TrialStatus={enabled:boolean;armed?:boolean;hardEnabled?:boolean;mode:string;message:string;limits:{budget:number;maxDailyBuys:number;maxSymbols:number;orderType:string};orders?:LiveOrder[];progress?:LiveProgress|null}
+type TrialStatus={enabled:boolean;armed?:boolean;hardEnabled?:boolean;mode:string;message:string;limits:{budget:number;maxDailyBuys:number;maxSymbols:number;orderType:string};orders?:LiveOrder[];candidates?:{code:string;name?:string|null}[];progress?:LiveProgress|null}
 type AutoDiagnostic={decision:string;rangeSource?:'ok'|'unavailable';checkedAt:string;sample?:{name:string;code:string;price:number;scanAt?:string}}
 const API='/api/live/trial'
 const decisionLabels:Record<string,string>={
@@ -36,6 +36,32 @@ const decisionLabels:Record<string,string>={
  sell_not_safe:'시험 매도 조건 미충족', real_holding_insufficient:'실계좌 매도 가능 수량 부족',
  execution_error:'주문 처리 상태 확인 필요 · 원장 확인',
 }
+type Tone='good'|'info'|'warn'|'muted'
+// Ordinary skips stay quiet; anything not listed here is shown as needing a look.
+const quietDecisions=new Set(['budget_exceeded','already_held_in_real_account','symbol_already_traded','range_too_wide',
+ 'risk_blocked','duplicate_or_blocked','not_claimed','disarmed_after_claim','stale_signal','no_trial_shares','sell_not_safe'])
+const decisionTone=(decision:string):Tone=>decision==='accepted_not_filled'?'info':quietDecisions.has(decision)?'muted':'warn'
+function orderTone(order:LiveOrder):Tone{
+ if(isPositionClosed(order))return 'muted'
+ if(order.cancel_status==='UNKNOWN')return 'warn'
+ if(order.state==='FILLED')return 'good'
+ if(order.state==='PARTIAL'||order.state==='ACCEPTED')return 'info'
+ if(order.state==='CANCEL_REQUESTED')return order.cancel_status==='ACKNOWLEDGED'?'info':'warn'
+ if(order.state==='CANCELED')return order.filled_quantity===0?'muted':order.side==='BUY'?'good':'warn'
+ return order.state==='REJECTED'?'muted':'warn'
+}
+const shortTime=(value:string)=>{
+ const date=new Date(value)
+ if(!Number.isFinite(date.getTime()))return '시각 확인 불가'
+ const today=kstTradingDay(date)===kstTradingDay()
+ return date.toLocaleString('ko-KR',{timeZone:'Asia/Seoul',hourCycle:'h23',hour:'2-digit',minute:'2-digit',
+  ...(today?{}:{month:'numeric',day:'numeric'})})
+}
+const won=(value:number)=>value.toLocaleString('ko-KR')+'원'
+function StockName({code,name}:{code:string;name?:string}){
+ return <span className="live-stock"><strong>{name||code}</strong>{name&&<small>{code}</small>}</span>
+}
+const SideTag=({side}:{side:string})=><span className={'live-side '+(side==='BUY'?'is-buy':'is-sell')}>{side==='BUY'?'매수':'매도'}</span>
 export function orderStatusLabel(order:LiveOrder):string{
  if(isPositionClosed(order))return '매도 확인 · 종결'
  if(order.state==='CANCELED')return order.filled_quantity>0?
@@ -222,83 +248,127 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
   }
   const armed=status?.armed??status?.enabled??false
   const autoOrders=status?.orders?.filter(order=>!order.id.startsWith('manual-buy-'))??[]
-  return <section className="notification-page">
-    <div className="page-heading"><div><div className="eyebrow">LIVE TRADING · CONTROLLED PILOT</div>
-      <h1>실계좌 자동매매</h1><p>실주문 잠금, 자동매매 진행 상황, 주문·체결을 확인합니다.</p></div>
-      <button className="outline-button" disabled={busy} onClick={()=>void load()}><RefreshCw size={14}/> 새로고침</button>
+  const attention=autoOrders.filter(order=>orderTone(order)==='warn').length
+  const uncertain=!status||!!statusError
+  const [stateTone,stateTitle]=uncertain?['unknown','실주문 상태 확인 필요']:!armed?['locked','실주문 잠금']:
+    status.enabled?['active','실계좌 자동매매 활성화']:['waiting','실계좌 자동매매 · 정규장 대기']
+  const StateIcon=uncertain?AlertTriangle:!armed?Lock:status.enabled?ShieldCheck:Clock
+  const reserved=reservedPilotAmount(status?.orders)
+  const names=new Map<string,string>()
+  for(const row of [...(status?.candidates??[]),...holdings])if(row.name&&row.name!=='종목명 없음')names.set(domesticCode(row.code),row.name)
+  const decisions=status?.progress?.decisions??[]
+  const decisionRow=(item:LiveProgress['decisions'][number])=><li key={item.event_id} className="live-log-row">
+    <time dateTime={item.checked_at}>{shortTime(item.checked_at)}</time>
+    <SideTag side={item.side}/><StockName code={item.code} name={names.get(item.code)}/>
+    <span className={'live-log-result is-'+decisionTone(item.decision)}>{decisionLabels[item.decision]??'주문 판단 결과 확인 필요'}</span>
+  </li>
+  return <section className="notification-page live-page">
+    <div className="page-heading"><div>
+      <h1>실계좌 자동매매</h1><p>실주문 잠금, 주문·체결, 자동매매 진행 상황을 확인합니다.</p></div>
+      <button className="outline-button" disabled={busy} onClick={()=>void load()}><RefreshCw size={16}/> 새로고침</button>
     </div>
-    <div className="panel" style={{padding:20,display:'grid',gap:14}}>
-      <div style={{display:'flex',gap:10,alignItems:'center'}}><Lock size={21}/><strong>{!status||statusError?'실주문 상태 확인 필요':armed?(status.enabled?'실계좌 자동매매 활성화':'실계좌 자동매매 · 정규장 대기'):'실주문 잠금 · 기본 비활성화'}</strong></div>
-      <p className="notification-hint">{status?.message||'서버 설정과 실주문 승인 모두 확인되기 전에는 실주문이 발송되지 않습니다. 계좌 조회는 잠금 상태에서도 동작합니다.'}</p>
-      <div className="notification-meta">
-        <span>총 매수 한도: 50,000원</span><span>하루 매수: 최대 {LIVE_DAILY_BUYS}회</span><span>동시 종목: 최대 {LIVE_MAX_POSITIONS}개</span>
-        <span>주문 방식: 지정가</span><span>중복 후보: 서버 D1에서 차단</span>
+    <div className={'panel live-status is-'+stateTone}>
+      <div className="live-status-head">
+        <span className="live-status-icon"><StateIcon size={26}/></span>
+        <div><h2>{stateTitle}</h2>
+          <p>{status?(statusError?'마지막으로 확인한 상태: ':'')+status.message:statusError?'서버 상태를 확인하지 못했습니다. 이전에 자동매매를 켜 두었다면 자동 주문이 계속될 수 있습니다.':'서버에서 실주문 상태를 확인하고 있습니다.'}</p></div>
+        <button className={'outline-button'+(armed||uncertain?' live-lock-button':'')} disabled={busy} onClick={()=>void disable()}><Lock size={16}/> {armed||uncertain?'실주문 잠그기':'실주문 잠금 확인'}</button>
       </div>
-      <div className="notification-actions"><button className="outline-button" disabled={busy} onClick={()=>void disable()}><Lock size={14}/> 실주문 잠금 확인</button></div>
-      {status?.hardEnabled&&!armed&&<p role="alert" className="live-trial-inline-error">실제 KB 계좌에서 자동 주문이 발생할 수 있습니다. 하루 최대 {LIVE_DAILY_BUYS}회, 주문당 1주, 동시 {LIVE_MAX_POSITIONS}종목, 수수료 여유금 포함 총 5만 원 상한이며 정밀검사 후보 중 예산에 맞는 종목의 후속 시세를 확인합니다. 직접 잠글 때까지 다음 정규장에도 자동 주문이 전송될 수 있습니다. KB 주문번호와 체결을 증권사 앱에서 반드시 확인해 주세요.</p>}
-      {status?.hardEnabled&&!armed&&<div style={{display:'flex',gap:10,flexWrap:'wrap',alignItems:'center'}}>
-        <input className="live-trial-field" aria-label="실주문 활성화 확인 문구" style={{width:300}}
-          placeholder={LIVE_BUY_CONFIRMATION} value={confirmation}
-          onChange={e=>setConfirmation(e.target.value)}/>
-        <button className="outline-button" disabled={busy||confirmation!==LIVE_BUY_CONFIRMATION}
-          onClick={()=>void arm()}>자동매매 켜기</button>
+      {feedback&&<p role="status" aria-live="polite" className="live-trial-inline-success"><CheckCircle2 size={16}/>{feedback}</p>}
+      {(error||statusError)&&<p role="alert" className="live-trial-inline-error is-icon"><AlertTriangle size={16}/>{error||statusError}</p>}
+      {attention>0&&<p role="alert" className="live-trial-inline-error is-icon"><AlertTriangle size={16}/>증권사 확인이 필요한 주문이 {attention}건 있습니다. 아래 주문 원장을 확인해 주세요.</p>}
+      <dl className="live-facts">
+        <div className="live-budget"><dt>매수 한도 사용</dt>
+          <dd>{reserved===null?'확인 전':won(reserved)}<small> / {won(LIVE_BUY_LIMIT_WON)}</small></dd>
+          <progress aria-label="매수 한도 사용" max={LIVE_BUY_LIMIT_WON} value={reserved??0}/>
+          <p>최근 주문 원장의 예약금 기준 · 지정가 주문 포함</p></div>
+        <div><dt>하루 매수</dt><dd>최대 {LIVE_DAILY_BUYS}회</dd></div>
+        <div><dt>동시 종목</dt><dd>최대 {LIVE_MAX_POSITIONS}개</dd></div>
+        <div><dt>주문 방식</dt><dd>지정가 1주</dd><p>중복 후보는 서버에서 차단</p></div>
+      </dl>
+      {status?.hardEnabled&&!armed&&<div className="live-arm">
+        <div role="alert"><h3><AlertTriangle size={18}/> 켜면 실제 KB 계좌에서 자동 주문이 발생할 수 있습니다</h3>
+          <ul>
+            <li>하루 최대 {LIVE_DAILY_BUYS}회, 주문당 1주, 동시 {LIVE_MAX_POSITIONS}종목, 수수료 여유금 포함 총 5만 원 상한입니다.</li>
+            <li>정밀검사 후보 중 예산에 맞는 종목의 후속 시세를 확인합니다.</li>
+            <li><b>직접 잠글 때까지 다음 정규장에도 자동 주문이 전송될 수 있습니다.</b></li>
+            <li>KB 주문번호와 체결을 증권사 앱에서 반드시 확인해 주세요.</li>
+          </ul></div>
+        <div className="live-arm-form">
+          <label><span>켜려면 <b>{LIVE_BUY_CONFIRMATION}</b> 문구를 입력하세요.</span>
+            <input className="live-trial-field" aria-label="실주문 활성화 확인 문구"
+              placeholder={LIVE_BUY_CONFIRMATION} value={confirmation}
+              onChange={e=>setConfirmation(e.target.value)}/></label>
+          <button className="outline-button" disabled={busy||confirmation!==LIVE_BUY_CONFIRMATION}
+            onClick={()=>void arm()}>자동매매 켜기</button>
+        </div>
       </div>}
-      {feedback&&<p role="status" aria-live="polite" className="live-trial-inline-success"><CheckCircle2 size={14}/>{feedback}</p>}
-      {(error||statusError)&&<p role="alert" className="news-message"><AlertTriangle size={14}/>{error||statusError}</p>}
     </div>
-    <div className="panel" style={{padding:20}}>
-      <div className="panel-heading"><div><h3>실계좌 자동매매 진행 상황</h3><span>서버에서 30초마다 상태 갱신</span></div>
+    <div className="panel">
+      <div className="panel-heading"><div><h3>실계좌 주문 원장</h3><span>자동매매가 보낸 최근 주문과 체결 상태</span></div></div>
+      {!status?<p className="live-empty">서버 주문 원장 확인 대기</p>:autoOrders.length?<div className="live-orders">{autoOrders.map(order=>{
+        const tone=orderTone(order)
+        return <article key={order.id} className={'live-order is-'+tone}>
+          <div className="live-order-head"><SideTag side={order.side}/><StockName code={order.code} name={names.get(order.code)}/>
+            <span className={'live-badge is-'+tone}>{orderStatusLabel(order)}</span></div>
+          <dl className="live-order-facts">
+            <div><dt>주문</dt><dd>{order.quantity}주 × {won(order.limit_price)}</dd></div>
+            <div><dt>체결</dt><dd>{order.filled_quantity}주</dd></div>
+            <div><dt>KB 원주문번호</dt><dd>{order.broker_order_id||'확인 불가'}</dd></div>
+            <div><dt>갱신</dt><dd><time dateTime={order.updated_at}>{shortTime(order.updated_at)}</time></dd></div>
+          </dl>
+          {order.cancel_order_no&&<p className="notification-hint">KB 취소 주문번호 {order.cancel_order_no} · {order.state==='CANCELED'?'증권사 취소 완료 증빙 확인':'취소 요청 접수 확인 · 최종 완료 미확정'}</p>}
+          {(order.state==='UNKNOWN'||order.state==='SENDING'||order.cancel_status==='UNKNOWN')&&<p className="live-trial-inline-error">증권사 처리 여부를 확인하기 전까지 동일 주문을 자동으로 다시 보내지 않습니다.</p>}
+          {storedOrderProof(order)&&(tone==='warn'||order.state==='REJECTED'?<LiveOrderEvidence order={order}/>:
+            <details className="live-evidence"><summary>전송 기록 보기</summary><LiveOrderEvidence order={order}/></details>)}
+          <LiveOrderRecovery order={order} token={token} locked={!!status&&!statusError&&!armed} onRefresh={load}/>
+        </article>})}</div>:<p className="live-empty">자동매매 주문 기록 없음</p>}
+      <p className="notification-hint">KB 주문번호가 확인되지 않은 주문은 새 주문으로 자동 재전송하지 않습니다. 잠금은 이미 접수된 주문을 취소하지 않습니다.</p>
+    </div>
+    <div className="panel">
+      <div className="panel-heading"><div><h3>실계좌 자동매매 진행 상황</h3><span>30초마다 자동 갱신</span></div>
         <button type="button" className="outline-button" disabled={checkingDiagnostic}
           onClick={()=>void runDiagnostic()}>{checkingDiagnostic?'진단 중…':'자동매매 진단'}</button>
       </div>
-      <p className="notification-hint">최근 매수 후보 1건으로 주문 직전 검사까지만 점검합니다. 실주문은 전송하지 않습니다.</p>
-      {diagnosticError&&<p role="alert">{diagnosticError}</p>}
+      {diagnosticError&&<p role="alert" className="live-trial-inline-error">{diagnosticError}</p>}
       {diagnostic&&<div role="status" className="notification-item">
-        {diagnostic.sample&&<p>{diagnostic.sample.name} ({diagnostic.sample.code}) · 1주 · 진단 지정가 {diagnostic.sample.price.toLocaleString('ko-KR')}원
-          {diagnostic.sample.scanAt&&' · 스캔 '+new Date(diagnostic.sample.scanAt).toLocaleString('ko-KR')}</p>}
+        {diagnostic.sample&&<p>{diagnostic.sample.name} ({diagnostic.sample.code}) · 1주 · 진단 지정가 {won(diagnostic.sample.price)}
+          {diagnostic.sample.scanAt&&' · 스캔 '+shortTime(diagnostic.sample.scanAt)}</p>}
         <p>{({prechecks_passed:'매수 사전 검사 통과 · 주문 예약 및 전송 단계는 진단 범위에서 제외됩니다.',
           locked:'자동매매 잠금 또는 정규장 대기',
           no_sample:'최근 검사에서 매수 조건을 충족한 후보가 없습니다. 오류가 아닙니다.'} as Record<string,string>)[diagnostic.decision]
           ?? decisionLabels[diagnostic.decision] ?? '진단 결과 확인 필요'}</p>
         {diagnostic.rangeSource&&<p>{diagnostic.rangeSource==='ok'?'변동폭 자료 연결 정상':'변동폭 자료 연결 실패 · 신규 자동매수 중단, 매도 감시는 계속'}</p>}
       </div>}
-      {!status?.progress?<p className="notification-hint">{status||statusError?'서버 진행 기록을 확인할 수 없습니다.':'서버 진행 상황 조회 중'}</p>:<>
-        <p className="notification-hint">{statusError?'상태 조회 실패 · 아래는 마지막으로 확인한 기록':!armed?'실주문 잠금 상태':!status.enabled?'자동매매 승인 유지 · 정규장 대기':'실주문 활성화 · 서버 정밀검사에서 5만원 한도에 맞는 후보를 선정하고, 후속 시세로 진입 조건을 검사합니다.'}</p>
-        {status.progress.scan&&<p className="notification-hint">최근 매수 후보 검사 {new Date(status.progress.scan.checkedAt).toLocaleString('ko-KR')} · 조건을 충족한 후보 {status.progress.scan.candidates}종목</p>}
-        {status.progress.tick&&<p className="notification-hint">
-          최근 서버 감시 {new Date(status.progress.tick.finished_at).toLocaleString('ko-KR')} · {status.progress.tick.message}
-        </p>}
-        {status.progress.decisions.length?<div className="notification-list">{status.progress.decisions.map(item=>
-          <article key={item.event_id} className="notification-item">
-            <div className="notification-item-heading"><strong>{item.side==='BUY'?'매수 판단':'매도 판단'} · {item.code}</strong>
-              <span>{new Date(item.checked_at).toLocaleString('ko-KR')}</span></div>
-            <p>{decisionLabels[item.decision]??'주문 판단 결과 확인 필요'}</p>
-          </article>)}</div>:<p className="notification-hint">기록된 실주문 판단 없음 · 접수와 체결은 아래 주문 원장에서 확인</p>}
+      {!status?.progress?<p className="live-empty">{status||statusError?'서버 진행 기록을 확인할 수 없습니다.':'서버 진행 상황 조회 중'}</p>:<>
+        {statusError&&<p className="live-trial-inline-error">상태 조회 실패 · 아래는 마지막으로 확인한 기록입니다.</p>}
+        <div className="live-pulse">
+          <div><small>최근 매수 후보 검사</small>{status.progress.scan?<>
+            <strong>조건 충족 {status.progress.scan.candidates}종목</strong><time dateTime={status.progress.scan.checkedAt}>{shortTime(status.progress.scan.checkedAt)}</time></>:<strong>기록 없음</strong>}</div>
+          <div><small>최근 서버 감시</small>{status.progress.tick?<>
+            <strong>{status.progress.tick.message}</strong><time dateTime={status.progress.tick.finished_at}>{shortTime(status.progress.tick.finished_at)}</time></>:<strong>기록 없음</strong>}</div>
+        </div>
+        <h4 className="live-subheading">최근 주문 판단</h4>
+        {decisions.length?<><ul className="live-log">{decisions.slice(0,5).map(decisionRow)}</ul>
+          {decisions.length>5&&<details className="live-more"><summary>이전 판단 {decisions.length-5}건 더 보기</summary>
+            <ul className="live-log">{decisions.slice(5).map(decisionRow)}</ul></details>}
+        </>:<p className="live-empty">기록된 실주문 판단 없음 · 접수와 체결은 위 주문 원장에서 확인</p>}
       </>}
+      <p className="notification-hint">진단은 최근 매수 후보 1건으로 주문 직전 검사까지만 점검하며, 실주문은 전송하지 않습니다.</p>
     </div>
-    <div className="panel" style={{padding:20}}>
-      <div className="panel-heading"><div><h3>실계좌 주문 원장</h3><span>SERVER D1 · 중복 주문/체결 추적</span></div></div>
-      <p className="notification-hint">KB 주문번호가 확인되지 않은 SENDING·UNKNOWN 상태는 새 주문으로 자동 재전송하지 않습니다. 잠금은 기존에 접수된 주문을 취소하지 않습니다.</p>
-      {!status?<p className="notification-hint">서버 주문 원장 확인 대기</p>:autoOrders.length?<div className="notification-list">{autoOrders.map(order=>
-        <article key={order.id} className="notification-item">
-          <div className="notification-item-heading"><strong>{order.side==='BUY'?'매수':'매도'} · {order.code}</strong><span>{orderStatusLabel(order)}</span></div>
-          <p className="notification-hint">{order.quantity}주 × {order.limit_price.toLocaleString('ko-KR')}원 · 체결 {order.filled_quantity}주 · KB 원주문번호 {order.broker_order_id||'확인 불가'} · 갱신 {new Date(order.updated_at).toLocaleString('ko-KR')}</p>
-          {order.cancel_order_no&&<p className="notification-hint">KB 취소 주문번호 {order.cancel_order_no} · {order.state==='CANCELED'?'증권사 취소 완료 증빙 확인':'취소 요청 접수 확인 · 최종 완료 미확정'}</p>}
-          {(order.state==='UNKNOWN'||order.state==='SENDING'||order.cancel_status==='UNKNOWN')&&<p className="live-trial-inline-error">증권사 처리 여부를 확인하기 전까지 동일 주문을 자동으로 다시 보내지 않아.</p>}
-          <LiveOrderEvidence order={order}/>
-          <LiveOrderRecovery order={order} token={token} locked={!!status&&!statusError&&!armed} onRefresh={load}/>
-        </article>)}</div>:<p className="notification-hint">자동매매 주문 기록 없음</p>}
-    </div>
-    <LiveReadiness token={token}/>
-    <details className="panel" style={{padding:20}}>
-      <summary>계좌 잔고·기존 보유종목</summary>
-    <LiveAccountHoldings holdings={holdings} summary={accountSummary} deposit={deposit}
-      depositMessage={depositMessage} accountMessage={accountMessage} accountLoading={accountLoading}
-      onRefreshAccount={onRefreshAccount} pilotOrders={status?.orders}/>
+    <details className="panel live-fold">
+      <summary><span><strong>계좌 잔고·기존 보유종목</strong><small>주문 가능 현금, 평가금액, 보유 수량</small></span><ChevronDown size={18}/></summary>
+      <LiveAccountHoldings holdings={holdings} summary={accountSummary} deposit={deposit}
+        depositMessage={depositMessage} accountMessage={accountMessage} accountLoading={accountLoading}
+        onRefreshAccount={onRefreshAccount} pilotOrders={status?.orders}/>
     </details>
-    <details className="panel" style={{padding:20}}>
-      <summary>KB 주문·체결 조회</summary>
+    <details className="panel live-fold">
+      <summary><span><strong>KB 주문·체결 조회</strong><small>KB증권에 기록된 최근 주문 직접 확인</small></span><ChevronDown size={18}/></summary>
       <LiveOrderLookup token={token}/>
+    </details>
+    <details className="panel live-fold">
+      <summary><span><strong>실거래 준비 점검</strong><small>주문 잠금과 KB 조회 연결 상태 점검</small></span><ChevronDown size={18}/></summary>
+      <LiveReadiness token={token}/>
     </details>
   </section>
 }

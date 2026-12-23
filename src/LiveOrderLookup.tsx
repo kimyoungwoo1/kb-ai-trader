@@ -46,8 +46,8 @@ export default function LiveOrderLookup({token}:{token:string}){
  }
  return <div className="panel" style={{padding:20,display:'grid',gap:12}}>
   <div className="panel-heading"><div><h3>KB증권 주문·체결 자동 조회</h3>
-   <span>READ ONLY · SSQM2341 · 실주문 미전송</span></div></div>
-  <p className="notification-hint">매수 날짜나 주문번호를 기억하지 않아도 돼. 최근 국내주식 주문을 직접 조회해 주문번호와 체결·미체결 수량을 보여줘.</p>
+   <span>조회 전용 · 실주문 미전송</span></div></div>
+  <p className="notification-hint">매수 날짜나 주문번호를 기억하지 않아도 됩니다. 최근 국내주식 주문을 직접 조회해 주문번호와 체결·미체결 수량을 보여 줍니다.</p>
   <div style={{display:'flex',gap:8,flexWrap:'wrap',alignItems:'center'}}>
    <select className="live-trial-field" aria-label="최근 조회할 거래일" value={range}
      onChange={e=>{setRange(Number(e.target.value) as 1|3|5);setRecent(null)}}>
@@ -62,7 +62,7 @@ export default function LiveOrderLookup({token}:{token:string}){
   {recent&&<div style={{display:'grid',gap:9}} aria-live="polite">
    <p className="notification-hint">{recent.message} · 확인 완료 {recent.checkedDates.length}거래일{recent.view_checked_at?' · 조회 '+new Date(recent.view_checked_at).toLocaleTimeString('ko-KR',{timeZone:'Asia/Seoul'}):''}{(recent.view_cache_age_ms??0)>0?' · 표시용 캐시':''}</p>
    {recent.partial&&<p role="alert" className="live-trial-inline-error">
-     일부 조회 실패/페이지 제한이 발생했어. 조회되지 않은 거래일: {recent.failedDates.join(', ')||'목록 제한'}
+     일부 조회 실패/페이지 제한이 발생했습니다. 조회되지 않은 거래일: {recent.failedDates.join(', ')||'목록 제한'}
    </p>}
    {recent.orders.length>0?<div className="notification-list">
      {recent.orders.map((o,i)=><article key={o.orderDate+'-'+o.orderNo+'-'+o.code+'-'+i}
@@ -71,9 +71,9 @@ export default function LiveOrderLookup({token}:{token:string}){
         <span>KB 주문번호 {o.orderNo}</span></div>
        <p>주문 {won(o.orderQuantity)}주 · 체결 {won(o.filledQuantity)}주 · 미체결 {won(o.remainingQuantity)}주 · 지정가 {won(o.orderPrice)}원</p>
      </article>)}
-   </div>:<p className="notification-hint">선택한 기간에 조회된 국내주식 주문이 없어. 오래전에 산 주식이나 미국주식 주문은 표시되지 않을 수 있어.</p>}
+   </div>:<p className="notification-hint">선택한 기간에 조회된 국내주식 주문이 없습니다. 오래전에 산 주식이나 미국주식 주문은 표시되지 않을 수 있습니다.</p>}
   </div>}
-  <p className="notification-hint">참고: 이 API는 날짜별 국내주식 주문 조회야. 이미 보유 중인 주식의 매수일 전체를 역추적하는 기능은 아니고, 해외주식 내역도 조회하지 않아. 기존 보유종목 관리에는 과거 주문번호가 필요하지 않아.</p>
+  <p className="notification-hint">참고: 이 API는 날짜별 국내주식 주문 조회입니다. 이미 보유 중인 주식의 매수일 전체를 역추적하는 기능은 아니며, 해외주식 내역도 조회하지 않습니다. 기존 보유종목 관리에는 과거 주문번호가 필요하지 않습니다.</p>
   <details style={{borderTop:'1px solid #2a3d55',paddingTop:12}}>
    <summary style={{cursor:'pointer',fontSize:12,color:'#abc3da'}}>특정 주문 직접 조회 (선택 사항)</summary>
    <div style={{display:'flex',gap:8,flexWrap:'wrap',alignItems:'center',marginTop:12}}>
