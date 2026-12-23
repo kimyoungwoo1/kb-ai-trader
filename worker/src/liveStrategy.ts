@@ -1,5 +1,6 @@
 import {getLiveGate,processLiveFill,inspectBuyJournal,type LiveEnv,type LiveFill} from './liveExecution'
 import {observePaperFill,recordLiveDecision} from './liveTrial'
+import {readDailyRange,isPriceSuspect,entryRangeDecision} from './dailyRange'
 import {liveEntry,type Pending,type Quote} from './liveCandidates'
 type Post = (path:string,body:unknown)=>Promise<any>
 
@@ -30,6 +31,13 @@ export async function runLiveStrategy(db:any,env:LiveEnv,post:Post,now=new Date(
   if(quote.price!<basis*1.05&&quote.price!>basis*0.97&&age<15*24*3600_000)continue
   const fill:LiveFill={id:'live-exit-'+holding.code+'-'+Date.parse(holding.created_at),code:holding.code,
    side:'SELL',price:quote.price!,quantity:Number(holding.filled_quantity),at:quote.checked_at}
+  // Do not sell on a price the exchange could not have traded. If the independent
+  // history is unavailable the exit still proceeds: a stop loss must not wait for it.
+  const range=await readDailyRange(holding.code)
+  if(range&&isPriceSuspect(quote.price!,range)){
+   await recordLiveDecision(db,{...fill,id:fill.id+'-price-check'},'price_suspect')
+   continue
+  }
   const decision=await processLiveFill(db,env,fill)
   await recordLiveDecision(db,fill,decision)
  }catch{console.warn('Live holding exit check failed')}
@@ -51,6 +59,11 @@ export async function runLiveStrategy(db:any,env:LiveEnv,post:Post,now=new Date(
   if(!quote)continue
   const fill=liveEntry(candidate,quote,new Date())
   if(!fill)continue
+  const range=entryRangeDecision(fill.price,await readDailyRange(fill.code))
+  if(range!=='pass'){
+   await recordLiveDecision(db,fill,range)
+   continue
+  }
   await observePaperFill(db,{...fill,name:candidate.name,reason:'실계좌 독립 진입 조건 충족'})
   const decision=await processLiveFill(db,env,fill)
   await recordLiveDecision(db,fill,decision)

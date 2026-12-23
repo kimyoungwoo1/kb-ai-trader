@@ -1,5 +1,6 @@
 import {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/marketSession'
 export {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/marketSession'
+import {entryRangeDecision,readDailyRange} from './dailyRange'
 import {readLiveBuyJournalSummary} from './liveOrderJournal'
 import {LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS,LIVE_BUY_CONFIRMATION,liveBuyRequiredCash} from '../../src/livePilotLimits'
 import { getLiveGate, disarmLiveTrading, armLiveTrading, submitManualLimitBuy, diagnoseManualBuy, diagnoseAutoBuy, resolveMissingLiveOrder, recoverMissingLiveOrder, closeManualPosition, type LiveEnv } from './liveExecution'
@@ -72,7 +73,12 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
       return reply(await diagnoseManualBuy(db,env,{code:typeof body.code==='string'?body.code:'',quantity:typeof body.quantity==='number'?body.quantity:NaN,price:typeof body.limitPrice==='number'?body.limitPrice:NaN}))
     }
     if(action==='autoDiagnostic'){
-      return reply({success:true,...await diagnoseAutoBuy(db,env||{}),checkedAt:new Date().toISOString()})
+      const result=await diagnoseAutoBuy(db,env||{})
+      if(result.decision==='prechecks_passed'&&result.sample){
+        const range=entryRangeDecision(result.sample.price,await readDailyRange(result.sample.code))
+        if(range!=='pass')result.decision=range
+      }
+      return reply({success:true,...result,checkedAt:new Date().toISOString()})
     }
     if(action==='recoverOrder'){
       if(body.confirmation!=='M-able 원주문 일치 확인'||!env?.KB_APP_KEY||!env.KB_APP_SECRET)
