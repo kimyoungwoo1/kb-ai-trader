@@ -2,7 +2,7 @@ import {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/m
 export {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/marketSession'
 import {readLiveBuyJournalSummary} from './liveOrderJournal'
 import {LIVE_BUY_LIMIT_WON,LIVE_BUY_CONFIRMATION,liveBuyRequiredCash} from '../../src/livePilotLimits'
-import { getLiveGate, disarmLiveTrading, armLiveTrading, submitManualLimitBuy, diagnoseManualBuy, diagnoseAutoBuy, resolveMissingLiveOrder, recoverMissingLiveOrder, type LiveEnv } from './liveExecution'
+import { getLiveGate, disarmLiveTrading, armLiveTrading, submitManualLimitBuy, diagnoseManualBuy, diagnoseAutoBuy, resolveMissingLiveOrder, recoverMissingLiveOrder, closeManualPosition, type LiveEnv } from './liveExecution'
 import { evaluateBuyPreview, readKbBuyingPower } from './liveRiskPreflight'
 import { lookupKbOrder, listKbRecentOrders, listKbRecentOrdersForView } from './kbOrderContract'
 import {KbAuthError} from './kbToken'
@@ -82,6 +82,12 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
         typeof body.brokerOrderNo==='string'?body.brokerOrderNo:'',
         typeof body.cancelOrderNo==='string'?body.cancelOrderNo:'')
       return reply({success:result.decision==='recovered',...result},result.decision==='recovered'?200:409)
+    }
+    if(action==='closeManualPosition'){
+      if(body.confirmation!=='M-able 전량 매도 확인'||!env?.KB_APP_KEY||!env.KB_APP_SECRET)
+        return reply({success:false,message:'M-able 전량 매도 확인이 필요합니다.'},400)
+      const result=await closeManualPosition(db,env,typeof body.orderId==='string'?body.orderId:'')
+      return reply({success:result.decision==='closed',...result},result.decision==='closed'?200:409)
     }
     if(action==='resolveMissingOrder'){
       if(body.confirmation!=='KB 주문내역 없음 확인'||!env?.KB_APP_KEY||!env.KB_APP_SECRET)

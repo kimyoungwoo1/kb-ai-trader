@@ -5,7 +5,7 @@ import { AlertTriangle, CheckCircle2, Lock, RefreshCw } from 'lucide-react'
 import LiveOrderLookup from './LiveOrderLookup'
 import LiveAccountHoldings from './LiveAccountHoldings'
 import LiveReadiness from './LiveReadiness'
-import type {AccountHolding,AccountValuation} from './liveAccountView'
+import {isPositionClosed,type AccountHolding,type AccountValuation} from './liveAccountView'
 export type LiveOrder={id:string;code:string;side:'BUY'|'SELL';trading_day:string;quantity:number;limit_price:number;reserved_won:number;filled_quantity:number;state:string;broker_order_id:string|null;cancel_status?:string|null;cancel_order_no?:string|null;updated_at:string;retry_exempt?:number;write_diagnostic?:string|null}
 type LiveProgress={
  paperMode:string|null;tick:{result:string;message:string;finished_at:string;scanned:number;filled:number}|null;
@@ -34,6 +34,7 @@ const decisionLabels:Record<string,string>={
  execution_error:'주문 처리 상태 확인 필요 · 원장 확인',
 }
 export function orderStatusLabel(order:LiveOrder):string{
+ if(isPositionClosed(order))return '매도 확인 · 종결'
  if(order.state==='CANCELED')return order.filled_quantity>0?
    order.side==='BUY'?
     '미체결분 취소 완료 · '+order.filled_quantity+'주 매수 체결 보유':

@@ -689,6 +689,46 @@ export async function recoverMissingLiveOrder(
   next==='FILLED'?'KB 원주문번호 및 체결 수량 복구 완료':'KB 원주문번호 복구 완료 · 기존 체결 감시로 이어집니다.'}
 }
 
+/** Close a filled manual buy that was sold outside this engine (M-able).
+ * Read-only at KB. Zero holdings alone are not proof because a balance can lag
+ * a fill, so a matching filled sell in KB history is also required.
+ */
+export async function closeManualPosition(db:Db,env:LiveEnv,id:string,now=new Date()){
+ const fail=(decision:string,message:string)=>({decision,message})
+ if(!/^manual-buy-[A-Za-z0-9-]{1,100}$/.test(id))return fail('ineligible','수동 매수 기록만 종결할 수 있습니다.')
+ const raw=await db.prepare('SELECT * FROM live_order_journal WHERE id=?').bind(id).first()
+ if(!raw)return fail('ineligible','주문 원장을 찾지 못했습니다.')
+ const row=rowFromDb(raw)
+ let proof:Record<string,unknown>={}
+ try{const value=JSON.parse(raw.write_diagnostic||'null');if(value&&typeof value==='object'&&!Array.isArray(value))proof=value}catch{}
+ if(row.side!=='BUY'||!['FILLED','CANCELED'].includes(row.state)||!Number.isSafeInteger(row.filledQuantity)||
+    row.filledQuantity<1||!/^\d{6}$/.test(row.code)||proof.position_closed_at)
+  return fail('ineligible','체결된 수동 매수 중 아직 종결되지 않은 기록만 처리할 수 있습니다.')
+ const gate=await db.prepare('SELECT enabled,trading_day FROM live_execution_gate WHERE id=1').first()
+ if(gate?.enabled!==0)return fail('locked','실계좌 자동매매를 잠근 뒤 종결해 주세요.')
+ let history
+ try{history=await listKbRecentOrders(env,5,now,env.KB_MARKET_EGRESS)}
+ catch(error){return fail('history_unavailable','KB 주문내역 조회 실패 · '+classifyKbOrderHistoryError(error))}
+ if(history.partial||history.checkedDates.length!==5)
+  return fail('history_unavailable','KB 최근 5거래일 주문내역 조회 미완료 · 잠시 후 다시 시도해 주세요.')
+ const since=dateToKb(row.tradingDay)
+ const filled=(side:'BUY'|'SELL')=>history.orders.filter(order=>order.code===row.code&&order.side===side&&order.orderDate>=since)
+  .reduce((sum,order)=>sum+order.filledQuantity,0)
+ if(filled('SELL')<Math.max(row.filledQuantity,filled('BUY')))
+  return fail('sell_unverified','KB 최근 5거래일 내역에서 매수 수량만큼의 매도 체결을 확인하지 못했습니다. 기록을 유지합니다.')
+ let held:number
+ try{held=await readKbHeldQuantity(env,row.code)}
+ catch{return fail('holding_unverified','KB 보유수량 교차 확인 실패 · 기록을 유지합니다.')}
+ if(held!==0)return fail('still_held','KB 계좌에 해당 종목이 '+held+'주 남아 있습니다. 매도 직후라면 잔고 반영 후 다시 시도해 주세요.')
+ const update=await db.prepare(
+  "UPDATE live_order_journal SET write_diagnostic=?,updated_at=? WHERE id=? AND side='BUY' AND state=? AND filled_quantity=? "+
+  "AND updated_at=? AND write_diagnostic IS ? AND "+manualGateSql
+ ).bind(JSON.stringify({...proof,position_closed_at:now.toISOString()}),now.toISOString(),id,row.state,row.filledQuantity,
+  row.updatedAt,raw.write_diagnostic??null).run()
+ if(!changed(update))return fail('ineligible','주문 상태 또는 잠금이 변경됐습니다. 새로고침 후 다시 확인해 주세요.')
+ return {decision:'closed',message:'KB 매도 체결과 보유 0주 확인 · 수동 매수 기록을 종결했습니다.'}
+}
+
 export async function reconcileLiveOrders(db:Db|undefined,env:LiveEnv):Promise<{checked:number;updated:number;unresolved:number}>{
  if(!db)return {checked:0,updated:0,unresolved:0}
  const result=await db.prepare("SELECT * FROM live_order_journal WHERE state IN ('SENDING','UNKNOWN','ACCEPTED','PARTIAL','CANCEL_REQUESTED') ORDER BY created_at LIMIT 10").all()

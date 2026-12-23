@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { orderStatusLabel, LiveOrderRecovery, LiveOrderEvidence, type LiveOrder } from './LiveTrial'
 import { validateLiveBuyInput } from './liveBuyValidation'
+import { isPositionClosed } from './liveAccountView'
 
 type Status = { enabled: boolean; armed?: boolean; hardEnabled: boolean; orders?: LiveOrder[] }
 type Stock = { code: string; name: string; market?: string }
@@ -43,6 +44,7 @@ export default function ManualLimitOrder({ token }: { token: string }) {
   const [checks,setChecks]=useState<DiagnosticCheck[]>([])
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
+  const [closeResult, setCloseResult] = useState<{ id: string; message: string } | null>(null)
   const request = useCallback(async (body: object, timeout = 15_000) => {
     const response = await fetch('/api/live/trial', {
       method: 'POST', cache: 'no-store', signal: AbortSignal.timeout(timeout),
@@ -195,6 +197,21 @@ export default function ManualLimitOrder({ token }: { token: string }) {
     }
   }
 
+  async function closePosition(order: LiveOrder) {
+    if (!allowed || busy) return
+    setBusy(true)
+    setCloseResult(null)
+    try {
+      const data = await request({ action: 'closeManualPosition', orderId: order.id, confirmation: 'M-able 전량 매도 확인' }, 110_000)
+      setCloseResult({ id: order.id, message: data.message || 'KB 확인 실패 · 기존 기록 유지' })
+    } catch {
+      setCloseResult({ id: order.id, message: 'KB 확인 응답 없음 · 새로고침 후 기록을 확인해 주세요.' })
+    } finally {
+      await refresh()
+      setBusy(false)
+    }
+  }
+
   const matches = !stock && searchResult?.term === query.trim() ? searchResult.stocks : []
   const selectedQuote = stock && quote?.code === stock.code ? quote : null
   const orders = status?.orders?.filter(order => order.id.startsWith('manual-buy-')) ?? []
@@ -257,6 +274,11 @@ export default function ManualLimitOrder({ token }: { token: string }) {
           <strong>{order.code} · {orderStatusLabel(order)}</strong>
           <p>{order.quantity}주 × {order.limit_price.toLocaleString('ko-KR')}원 · 체결 {order.filled_quantity}주 · KB 주문번호 {order.broker_order_id ?? '미확인'}</p>
           <LiveOrderEvidence order={order}/>
+          {order.filled_quantity > 0 && ['FILLED', 'CANCELED'].includes(order.state) && !isPositionClosed(order) && <div>
+            <p className="notification-hint">M-able에서 전량 매도했다면 기록을 종결해야 새 매수를 할 수 있습니다. KB 매도 체결과 보유 0주를 조회로 확인하며 주문은 보내지 않습니다.</p>
+            <button type="button" className="outline-button" disabled={!allowed || busy} onClick={() => void closePosition(order)}>M-able 전량 매도 확인 · 기록 종결</button>
+            {closeResult?.id === order.id && <p role="status">{closeResult.message}</p>}
+          </div>}
           <LiveOrderRecovery order={order} token={token} locked={!!status&&!statusError&&!autoArmed} onRefresh={refresh}/>
         </article>)}</div> : <p>{statusError || !status ? '주문 기록 확인 필요' : '수동 주문 기록 없음'}</p>}
     </div>
