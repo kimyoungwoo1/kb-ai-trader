@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import {build} from 'esbuild'
 const calls=[]
 globalThis.liveStrategyCalls=calls
+const decisions=[]
+globalThis.liveStrategyDecisions=decisions
 const bundle=await build({
  entryPoints:['worker/src/liveStrategy.ts'],bundle:true,platform:'node',format:'esm',write:false,
  plugins:[{name:'broker-test',setup(build){
@@ -12,11 +14,23 @@ const bundle=await build({
    `export const getLiveGate=async(db)=>({enabled:db.enabled});
     export const inspectBuyJournal=async(db)=>db.blockBuys?'risk_blocked':({dailyBuys:0});
     export const processLiveFill=async(db,env,fill)=>{globalThis.liveStrategyCalls.push(fill);return 'accepted'}`:
-   'export const observePaperFill=async()=>{};export const recordLiveDecision=async()=>{}'}))
+   'export const observePaperFill=async()=>{};export const recordLiveDecision=async(db,fill,decision)=>{globalThis.liveStrategyDecisions.push(decision)}'}))
  }}],
 })
 const {runLiveStrategy}=await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].contents).toString('base64'))
 const now=new Date()
+// Daily bars from the independent price history: 25 sessions ending yesterday.
+let history
+const bars=(close,rangePct)=>Array.from({length:25},(_,i)=>{
+ const day=new Date(now.getTime()+9*3600_000-(25-i)*86400_000).toISOString().slice(0,10).replaceAll('-','')
+ return `<item data="${day}|${close}|${Math.round(close*(1+rangePct/200))}|${Math.round(close*(1-rangePct/200))}|${close}|1000" />`
+}).join('')
+globalThis.fetch=async url=>{
+ assert.match(String(url),/^https:\/\/fchart\.stock\.naver\.com\//)
+ if(history===null)throw Error('history unavailable')
+ return new Response(history)
+}
+test.beforeEach(()=>{history=bars(5100,2)})
 const scanAt=new Date(now.getTime()-60_000).toISOString()
 const candidate={code:'028670',name:'test',trigger:5140,scanAt}
 const snapshot={account:{positions:[],fills:[]},liveScreening:{checkedAt:scanAt,candidates:[candidate]}}
@@ -84,5 +98,32 @@ test('one failed quote does not stop exit monitoring of the other holdings',asyn
    return {results:[{code,price:4800,checked_at:new Date().toISOString()}]}
   },now)
   assert.deepEqual(calls.map(x=>[x.code,x.side]),[['000270','SELL'],['035720','SELL']])
+ }finally{db.owned=[]}
+})
+
+const buyQuote=async()=>({results:[{code:candidate.code,price:5150,checked_at:new Date().toISOString()}]})
+test('a live buy is refused for wide, unverified or implausible daily prices',async()=>{
+ db.enabled=true;db.owned=[];db.row.snapshot_json=JSON.stringify(snapshot)
+ for(const [source,expected] of [[bars(5100,4),'range_too_wide'],[null,'range_unverified'],['<chart/>','range_unverified'],[bars(1400,2),'price_suspect']]){
+  calls.length=0;decisions.length=0;history=source
+  await runLiveStrategy(db,{},buyQuote,now)
+  assert.equal(calls.length,0)
+  assert.deepEqual(decisions,[expected])
+ }
+})
+test('an exit ignores an impossible price but never waits for missing history',async()=>{
+ db.enabled=true;db.row.snapshot_json=JSON.stringify({account:{positions:[],fills:[]}})
+ db.owned=[{code:'028670',limit_price:5000,filled_quantity:1,created_at:scanAt}]
+ const at=price=>async()=>({results:[{code:'028670',price,checked_at:new Date().toISOString()}]})
+ try{
+  calls.length=0;decisions.length=0
+  await runLiveStrategy(db,{},at(18_000),now)
+  await runLiveStrategy(db,{},at(1_400),now)
+  assert.equal(calls.length,0)
+  assert.deepEqual(decisions,['price_suspect','price_suspect'])
+  await runLiveStrategy(db,{},at(4_800),now)
+  history=null
+  await runLiveStrategy(db,{},at(4_800),now)
+  assert.deepEqual(calls.map(x=>x.side),['SELL','SELL'])
  }finally{db.owned=[]}
 })
