@@ -35,7 +35,7 @@ test('checks every affordable stock in batches and keeps only buyable ones',asyn
  const db=makeDb(),read=[]
  const post=market(90,{0:{close:60000},1:{close:49600}})
  const range=async item=>{read.push(item)
-  return {[code(2)]:{...calm,averagePct:3},[code(3)]:{...calm,turnover:999_999_999},[code(4)]:{...calm,previousClose:49900},[code(5)]:null}[item]??
+  return {[code(2)]:{...calm,averagePct:4},[code(3)]:{...calm,turnover:999_999_999},[code(4)]:{...calm,previousClose:49900},[code(5)]:null}[item]??
    (item===code(2)||item===code(5)?null:{...calm,turnover:item===code(6)?9e9:calm.turnover})}
  assert.equal(await buildLiveUniverse(db,post,open8,range),'building')
  assert.equal(read.length,40)

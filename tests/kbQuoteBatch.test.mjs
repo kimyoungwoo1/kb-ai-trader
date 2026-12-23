@@ -401,3 +401,31 @@ test('Cron watch and scan reuse only fresh completed prices without changing ori
   assert.equal(priceCalls,2)
  }finally{globalThis.fetch=old}
 })
+
+test('a scheduled quote-only scan reads 14 quotes and no investor flow; dashboards cannot skip it',async()=>{
+ const original=globalThis.fetch
+ const many=Array.from({length:16},(_,i)=>({code:String(100000+i),name:'종목'+i}))
+ const paths=[]
+ globalThis.fetch=async url=>{
+  const path=new URL(String(url)).pathname
+  if(path.endsWith('/oauth2/token'))return Response.json({dataBody:{access_token:'token',expires_in:3600}})
+  paths.push(path.split('/').at(-1))
+  return Response.json({dataBody:path.endsWith('/ivu10140')?{now_prc:'12300'}:{out:[]}})
+ }
+ const scan=(list,cron)=>service.fetch(new Request(base.replace('/kb/quotes','/market/investor-flow'),{
+  method:'POST',headers:{Authorization:'Bearer dashboard-pass','Content-Type':'application/json'},
+  body:JSON.stringify({stocks:list,stopOnUpstream:true,quoteOnly:true}),
+ }),mkEnv('scheduled-quote-only'),undefined,cron)
+ try{
+  const result=await (await scan(many,new Map())).json()
+  assert.equal(result.success,true)
+  assert.notEqual(result.partial,true)
+  assert.equal(result.results.length,14)
+  assert.ok(result.results.every(item=>item.price===12300&&item.investorError===''&&item.quoteReceivedAt>0))
+  assert.deepEqual([...new Set(paths)],['ivu10140'])
+  assert.equal(paths.length,14)
+  paths.length=0
+  await scan(many.slice(0,1),undefined)
+  assert.deepEqual(paths.sort(),['ivu10140','ivu10430'])
+ }finally{globalThis.fetch=original}
+})

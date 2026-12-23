@@ -753,16 +753,18 @@ const service = {
         quote?: Record<string, unknown>; investor?: Record<string, unknown>;
         quoteReceivedAt?: number; investorReceivedAt?: number;
       }};
-      let input: { stocks?: ScanStock[]; stopOnUpstream?: boolean };
+      let input: { stocks?: ScanStock[]; stopOnUpstream?: boolean; quoteOnly?: boolean };
       try { input = await request.json() as typeof input; }
       catch { return json({ success: false, message: "요청 형식이 올바르지 않습니다." }, 400); }
       const scheduledScan = !!cronQuotes && input.stopOnUpstream === true;
+      // The live rules never need investor flow, so a scheduled scan can cover twice the stocks instead.
+      const quoteOnly = scheduledScan && input.quoteOnly === true;
       const stocks = (Array.isArray(input.stocks) ? input.stocks : [])
         .map(item => ({ code: String(item.code || "").trim(), name: String(item.name || "").trim(),
           prior: scheduledScan ? item.prior : undefined }))
         .filter(item => /^\d{6}$/.test(item.code))
         .filter((item, index, all) => all.findIndex(other => other.code === item.code) === index)
-        .slice(0, 10);
+        .slice(0, quoteOnly ? 14 : 10);
       if (!stocks.length) return json({ success: false, message: "종목코드 6자리인 보유 종목 또는 관심 종목을 1개 이상 전달해 주세요." }, 400);
 
       const baseUrl = kbBaseUrl(env);
@@ -911,7 +913,9 @@ const service = {
         }
 
         if (abortScan) return {};
-        if (stock.prior?.investor && fresh(stock.prior.investorReceivedAt)) {
+        if (quoteOnly) {
+          // No flow read: the result carries neither data nor an error for it.
+        } else if (stock.prior?.investor && fresh(stock.prior.investorReceivedAt)) {
           investor = stock.prior.investor;
           investorReceivedAt = stock.prior.investorReceivedAt;
           reusedScanReads++;

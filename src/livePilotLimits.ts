@@ -3,6 +3,9 @@
  * live trading has to be approved again on the web because the stored approval names the limit. */
 export const LIVE_BUY_LIMIT_WON = 50_000
 export const LIVE_BUY_LIMIT_LABEL = LIVE_BUY_LIMIT_WON / 10_000 + '만원'
+/** Live buys are limited to stocks whose 20-day average daily range stays below this.
+ * 3% lost least in backtests; 4% gives the pilot enough buys to test. */
+export const LIVE_MAX_DAILY_RANGE_PCT = 4
 // Positions share the single LIVE_BUY_LIMIT_WON budget.
 export const LIVE_MAX_POSITIONS = 3
 export const LIVE_DAILY_BUYS = 3

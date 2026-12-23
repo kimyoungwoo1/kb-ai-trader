@@ -1,4 +1,4 @@
-import {LIVE_BUY_CONFIRMATION,LIVE_BUY_LIMIT_LABEL,LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS} from './livePilotLimits'
+import {LIVE_BUY_CONFIRMATION,LIVE_BUY_LIMIT_LABEL,LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS,LIVE_MAX_DAILY_RANGE_PCT} from './livePilotLimits'
 import {kstTradingDay} from './marketSession'
 import { useCallback, useEffect, useState } from 'react'
 import { AlertTriangle, CheckCircle2, ChevronDown, Lock, RefreshCw, ShieldCheck, Clock } from 'lucide-react'
@@ -26,7 +26,7 @@ const decisionLabels:Record<string,string>={
  account_not_verified:'주문 미전송 · KB 계좌 또는 주문가능금액 조회 실패',
  already_held_in_real_account:'실계좌에 이미 보유한 종목',
  symbol_already_traded:'자동매매로 이미 매도 주문한 종목 · 재매수 제외',
- range_too_wide:'최근 20일 하루 평균 변동폭이 3% 이상 · 매수 제외',
+ range_too_wide:`최근 20일 하루 평균 변동폭이 ${LIVE_MAX_DAILY_RANGE_PCT}% 이상 · 매수 제외`,
  range_unverified:'주문 미전송 · 최근 20일 변동폭 확인 실패',
  price_suspect:'주문 미전송 · 전일 종가 대비 상하한가를 벗어난 비정상 시세',
  journal_unavailable:'서버 주문 원장 확인 실패', risk_blocked:'주문 한도 또는 위험 조건 미충족',
