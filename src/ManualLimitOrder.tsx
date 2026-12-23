@@ -185,6 +185,7 @@ export default function ManualLimitOrder({ token }: { token: string }) {
           diagnostic.http_status? 'HTTP '+diagnostic.http_status:'',
           diagnostic.result_code||diagnostic.process_code||diagnostic.process_flag?
            '업무코드 '+[diagnostic.result_code,diagnostic.process_code,diagnostic.process_flag].map(x=>x||'-').join('/'):'',
+          diagnostic.process_message?'KB 안내: '+diagnostic.process_message:'',
           Number.isFinite(diagnostic.duration_ms)?(diagnostic.duration_ms/1000).toFixed(1)+'초':'',
           diagnostic.journal_saved===false?'D1 원장 반영 실패':'',
           diagnostic.request_id?'진단 ID '+diagnostic.request_id:'',

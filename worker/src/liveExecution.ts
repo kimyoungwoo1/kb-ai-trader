@@ -551,6 +551,12 @@ export async function resolveMissingLiveOrder(db:Db,env:LiveEnv,id:string,now=ne
   proof.journal_saved===true&&proof.order_number_absent===true&&proof.process_flag==='E'&&
   /^\d{3}$/.test(proof.result_code||'')&&proof.result_code!=='200'&&/^\d{4}$/.test(proof.process_code||'')&&
   Number.isInteger(proof.http_status)&&((proof.http_status!>=200&&proof.http_status!<300)||(proof.http_status!>=400&&proof.http_status!<500))
+ // KB answered with its non-success flag and no order number. It stays UNKNOWN
+ // until complete broker history also shows no order for this symbol.
+ const declined=row.state==='UNKNOWN'&&raw.retry_exempt===0&&proof?.side==='BUY'&&proof.tr==='SSAM1802'&&
+  proof.stage==='response'&&proof.outcome==='unverified_ack'&&proof.post_started===true&&proof.journal_saved===true&&
+  proof.http_status===200&&proof.result_code==='200'&&proof.process_flag==='B'&&
+  /^[A-Z0-9]{4}$/.test(proof.process_code||'')&&proof.process_code!=='0005'&&proof.order_number_absent===true
  const unsentPending=(row.state==='RESERVED'||(row.state==='SENDING'&&proof?.side==='BUY'&&proof.tr==='SSAM1802'&&
   proof.stage==='pre_send'&&proof.outcome==='awaiting_post_fence'&&proof.post_started===false&&proof.journal_saved===true))
  // Only RESERVED or a new fenced pre-POST claim can prove no order was sent.
@@ -563,7 +569,7 @@ export async function resolveMissingLiveOrder(db:Db,env:LiveEnv,id:string,now=ne
     tradingDay(date)!==row.tradingDay||row.tradingDay>tradingDay(now))return {decision:'ineligible'} as const
  const sameDay=row.tradingDay===tradingDay(now)
  const age=now.getTime()-Date.parse(row.updatedAt)
- if((sameDay||rejected||unsentPending)&&(!Number.isFinite(age)||age<300_000))return {decision:'too_recent'} as const
+ if((sameDay||rejected||declined||unsentPending)&&(!Number.isFinite(age)||age<300_000))return {decision:'too_recent'} as const
  const gate=await db.prepare('SELECT enabled,trading_day FROM live_execution_gate WHERE id=1').first()
  if(gate?.enabled!==0)return {decision:'locked'} as const
  const day=dateToKb(row.tradingDay)
@@ -592,13 +598,13 @@ export async function resolveMissingLiveOrder(db:Db,env:LiveEnv,id:string,now=ne
   ).bind(now.toISOString(),JSON.stringify(evidence),id,row.state,row.updatedAt,raw.write_diagnostic??null,id).run()
   return {decision:changed(update)?'retry_verified':'ineligible'} as const
  }
- if(rejected){
+ if(rejected||declined){
   // Rejection + full history + explicit operator confirmation. Preserve audit.
   const update=await db.prepare(
-   "UPDATE live_order_journal SET retry_exempt=1,updated_at=? WHERE id=? AND state='REJECTED' AND retry_exempt=0 "+
+   "UPDATE live_order_journal SET state='REJECTED',retry_exempt=1,updated_at=? WHERE id=? AND state=? AND retry_exempt=0 "+
    "AND side='BUY' AND broker_order_id IS NULL AND filled_quantity=0 AND updated_at=? AND write_diagnostic=? "+
    "AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE order_id=?) AND "+manualGateSql
-  ).bind(now.toISOString(),id,row.updatedAt,raw.write_diagnostic,id).run()
+  ).bind(now.toISOString(),id,row.state,row.updatedAt,raw.write_diagnostic,id).run()
   return {decision:changed(update)?'retry_verified':'ineligible'} as const
  }
  // A same-day absence is evidence of no visible order, not a definitive
