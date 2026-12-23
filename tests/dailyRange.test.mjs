@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {build} from 'esbuild'
 const output=await build({entryPoints:['worker/src/dailyRange.ts'],bundle:true,platform:'node',format:'esm',write:false})
-const {parseDailyRange,entryRangeDecision,isPriceSuspect}=await import('data:text/javascript;base64,'+Buffer.from(output.outputFiles[0].contents).toString('base64'))
+const {parseDailyRange,entryRangeDecision,isPriceSuspect,checkDailyRange,readDailyRange}=await import('data:text/javascript;base64,'+Buffer.from(output.outputFiles[0].contents).toString('base64'))
 const now=new Date('2026-12-23T02:00:00Z')
 const day=offset=>new Date(Date.parse('2026-12-22T00:00:00Z')-offset*86400_000).toISOString().slice(0,10).replaceAll('-','')
 const series=(count,high,low,close=10000)=>Array.from({length:count},(_,i)=>[day(count-1-i),close,high,low,close])
@@ -12,6 +12,7 @@ test('averages the last 20 completed sessions and ignores the current one',()=>{
  const range=parseDailyRange(xml([...series(30,10100,9900),['20261223',10000,13000,7000,10000]]),now)
  assert.ok(Math.abs(range.averagePct-(10100/9900-1)*100)<1e-9)
  assert.equal(range.previousClose,10000)
+ assert.equal(range.turnover,5_000_000)
  assert.equal(entryRangeDecision(10000,range),'pass')
 })
 test('an overnight gap counts toward the range',()=>{
@@ -35,4 +36,16 @@ test('3% is excluded and prices beyond the daily limit are suspect',()=>{
  assert.equal(isPriceSuspect(7000,{averagePct:2,previousClose:10000}),false)
  // The recorded paper fill that prompted this check.
  assert.equal(isPriceSuspect(50550,{averagePct:2,previousClose:13380}),true)
+})
+test('a halted stock is told apart from an unreachable source',async ctx=>{
+ let reply
+ ctx.mock.method(globalThis,'fetch',async()=>reply())
+ const halted=xml(series(30,0,0).map(row=>[row[0],0,0,0,4080]))
+ reply=()=>new Response(halted)
+ assert.equal(await checkDailyRange('377460',now),'no_history')
+ assert.equal(await readDailyRange('377460',now),null)
+ for(const down of [()=>new Response('blocked',{status:403}),()=>new Response('<html></html>'),()=>{throw new TypeError('down')}]){
+  reply=down
+  assert.equal(await checkDailyRange('377460',now),null)
+ }
 })

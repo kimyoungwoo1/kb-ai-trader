@@ -1,8 +1,12 @@
+/** The one place to change the total live buy limit. Raising it above 50,000 KRW also needs
+ * the CHECK constraints of live_order_journal and live_trial_candidates migrated in D1, and
+ * live trading has to be approved again on the web because the stored approval names the limit. */
 export const LIVE_BUY_LIMIT_WON = 50_000
+export const LIVE_BUY_LIMIT_LABEL = LIVE_BUY_LIMIT_WON / 10_000 + '만원'
 // Positions share the single LIVE_BUY_LIMIT_WON budget.
 export const LIVE_MAX_POSITIONS = 3
 export const LIVE_DAILY_BUYS = 3
-export const LIVE_BUY_CONFIRMATION = '5만원 실주문 시작'
+export const LIVE_BUY_CONFIRMATION = LIVE_BUY_LIMIT_LABEL + ' 실주문 시작'
 export const liveBuyRequiredCash = (price: number) => price + Math.ceil(price / 100)
 
 // Ordinary KRX equity grid. Use this conservative grid when product metadata is unavailable.

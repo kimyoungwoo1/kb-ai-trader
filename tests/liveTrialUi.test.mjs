@@ -11,7 +11,7 @@ test('one share fits the fee-inclusive 50k ceiling, two shares are rejected',()=
  assert.match(error,/1주/)
  assert.equal(validateLiveBuyInput('263750','1','49500'),null)
  assert.match(validateLiveBuyInput('263750','1','49504'),/50원 호가 단위/)
- assert.match(validateLiveBuyInput('263750','1','49505'),/50,000원/)
+ assert.match(validateLiveBuyInput('263750','1','49505'),/5만원/)
 })
 test('client rejects bad stock, quantity and price values before contacting KB',()=>{
  assert.match(validateLiveBuyInput('26375','1','9000'),/6자리/)

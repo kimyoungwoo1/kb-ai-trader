@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { orderStatusLabel, LiveOrderRecovery, LiveOrderEvidence, type LiveOrder } from './LiveTrial'
 import { validateLiveBuyInput } from './liveBuyValidation'
-import { LIVE_DAILY_BUYS, LIVE_MAX_POSITIONS } from './livePilotLimits'
+import { LIVE_BUY_LIMIT_LABEL, LIVE_DAILY_BUYS, LIVE_MAX_POSITIONS } from './livePilotLimits'
 import { isPositionClosed } from './liveAccountView'
 
 type Status = { enabled: boolean; armed?: boolean; hardEnabled: boolean; orders?: LiveOrder[] }
@@ -219,7 +219,7 @@ export default function ManualLimitOrder({ token }: { token: string }) {
   const orders = status?.orders?.filter(order => order.id.startsWith('manual-buy-')) ?? []
   return <section className="notification-page">
     <div className="page-heading"><div><div className="eyebrow">MANUAL LIMIT ORDER</div><h1>지정가 주문</h1>
-      <p>정규장 국내주식 지정가 매수 · 수수료 여유금 포함 5만 원 · 총 한도 5만 원 · 하루 체결 {LIVE_DAILY_BUYS}건 · 동시 {LIVE_MAX_POSITIONS}종목 · 주문당 1주 · 미확정 주문 차단 · 당일 실패 3회 제한</p>
+      <p>정규장 국내주식 지정가 매수 · 수수료 여유금 포함 {LIVE_BUY_LIMIT_LABEL} · 총 한도 {LIVE_BUY_LIMIT_LABEL} · 하루 체결 {LIVE_DAILY_BUYS}건 · 동시 {LIVE_MAX_POSITIONS}종목 · 주문당 1주 · 미확정 주문 차단 · 당일 실패 3회 제한</p>
     </div><button className="outline-button" onClick={() => void refresh()}>새로고침</button></div>
     <div className="panel" style={{ padding: 20, display: 'grid', gap: 12 }}>
       <p className="notification-hint">{statusError || !status ? '서버 주문 상태 확인 필요' :

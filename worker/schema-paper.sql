@@ -138,3 +138,5 @@ CREATE TABLE IF NOT EXISTS kb_oauth_issue_lease (scope TEXT PRIMARY KEY,owner TE
 
 -- Latest market scan that supplies live buy candidates. Holds no trades.
 CREATE TABLE IF NOT EXISTS live_market_scan (id INTEGER PRIMARY KEY CHECK(id=1), cycle_slot INTEGER NOT NULL DEFAULT -1, busy_until INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, state_json TEXT NOT NULL);
+-- Stocks the live rules could buy at all, rebuilt outside market hours.
+CREATE TABLE IF NOT EXISTS live_universe (id INTEGER PRIMARY KEY CHECK(id=1), busy_until INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, state_json TEXT NOT NULL);

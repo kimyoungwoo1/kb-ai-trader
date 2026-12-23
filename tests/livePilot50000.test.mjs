@@ -19,7 +19,7 @@ test('50,000 KRW pilot cap is enforced at every independent buy boundary',()=>{
 })
 test('ordinary production deployment remains hard-locked against real orders',()=>{
  assert.match(execution,/ALLOW_REAL_50000_TRIAL_2026/)
- assert.match(limits,/5만원 실주문 시작/)
+ assert.match(limits,/LIVE_BUY_CONFIRMATION = LIVE_BUY_LIMIT_LABEL \+ ' 실주문 시작'/)
  assert.match(deploy,/LIVE_TRADING_HARD_ENABLE is deliberately never inherited/)
  assert.doesNotMatch(deploy,/\{name:'LIVE_TRADING_HARD_ENABLE',type:'secret_text'/)
 })
@@ -37,4 +37,15 @@ test('live pilot preserves existing approval only for the same active pilot and 
  assert.doesNotMatch(deploy.slice(preserve,firstOptIn),/d1\/database|UPDATE SET/)
  assert.match(deploy.slice(firstOptIn,switchAt),/UPDATE SET enabled=0,trading_day=NULL/)
  assert.match(deploy,/newBindings\.get\('LIVE_TRADING_HARD_ENABLE'\)==='plain_text'/)
+})
+
+test('the limit constant never exceeds what the D1 order tables accept',async()=>{
+ const {LIVE_BUY_LIMIT_WON,LIVE_BUY_LIMIT_LABEL}=await import('../src/livePilotLimits.ts')
+ assert.equal(LIVE_BUY_LIMIT_LABEL,'5만원')
+ const schema=readFileSync('worker/schema-paper.sql','utf8')
+ for(const source of [schema,deploy]){
+  const caps=[...source.matchAll(/(?:notional|reserved_won)\s*<=\s*(\d+)/g)].map(match=>Number(match[1]))
+  assert.ok(caps.length>=2)
+  assert.ok(caps.every(cap=>cap>=LIVE_BUY_LIMIT_WON))
+ }
 })

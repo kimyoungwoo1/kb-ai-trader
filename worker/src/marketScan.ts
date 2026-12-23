@@ -2,6 +2,8 @@ import {generateTradeSignals} from '../../src/tradeSignals'
 import {applyCatalystGate,type CatalystSnapshot} from '../../src/marketCatalysts'
 import {isKrxRegularSession as marketOpen} from '../../src/marketSession'
 import {liveCandidates,type Pending} from './liveCandidates'
+import {pickUniverse,readLiveUniverse} from './liveUniverse'
+import {LIVE_BUY_LIMIT_WON,liveBuyRequiredCash} from '../../src/livePilotLimits'
 
 /**
  * Finds live buy candidates. It owns no positions, places no orders, and is not
@@ -71,13 +73,18 @@ const quoteReady=(quote:any)=>!quote.quoteError&&Number.isFinite(quote.price)&&q
 const flowReady=(quote:any)=>!quote.investorError&&(quote.investorReceivedAt===undefined||fresh(quote.investorReceivedAt))
 const complete=(quote:any)=>!!quote&&quoteReady(quote)&&flowReady(quote)
 
-async function discoverSymbols(post:Post,slot:number):Promise<ScanSymbol[]>{
+async function discoverSymbols(db:Db,post:Post,slot:number,now:Date):Promise<ScanSymbol[]>{
+ const turn=Math.floor(slot/SCAN_EVERY_MINUTES)
+ const universe=await readLiveUniverse(db,now)
+ if(universe)return pickUniverse(universe,turn,SCAN_SYMBOLS).map(({code,name})=>({code,name}))
+ // No verified list yet: use the flow ranking, minus stocks one share of which exceeds the budget.
  const reply=await post('/api/market/discover',{})
  if(!reply.success||!Array.isArray(reply.candidates))throw Error('시장 후보 발견 실패')
  const pool=reply.candidates.filter((x:any,index:number,all:any[])=>/^\d{6}$/.test(String(x.code))&&
-  !/ETF|ETN|레버리지|인버스/.test(String(x.name))&&all.findIndex(y=>y.code===x.code)===index)
+  !/ETF|ETN|레버리지|인버스/.test(String(x.name))&&liveBuyRequiredCash(Number(x.close))<=LIVE_BUY_LIMIT_WON&&
+  all.findIndex(y=>y.code===x.code)===index)
   .slice(0,CANDIDATE_POOL)
- const offset=(Math.floor(slot/SCAN_EVERY_MINUTES)*SCAN_SYMBOLS)%Math.max(pool.length,1)
+ const offset=(turn*SCAN_SYMBOLS)%Math.max(pool.length,1)
  return [...pool.slice(offset),...pool.slice(0,offset)].slice(0,SCAN_SYMBOLS)
 }
 
@@ -111,7 +118,7 @@ export async function runMarketScan(db:Db|undefined,post:Post,date=new Date()):P
   const saved=state.progress
   const resumed=state.retryAfterSlot!==undefined&&saved&&date.getTime()>=saved.startedAt&&
    date.getTime()-saved.startedAt<PROGRESS_MS?saved:undefined
-  const symbols=resumed?.symbols??await discoverSymbols(post,slot)
+  const symbols=resumed?.symbols??await discoverSymbols(db,post,slot,date)
   if(!symbols.length)return await save({})?{result:'idle',message:'검사할 시장 후보 없음',scanned:0}:conflict
   const known=new Map<string,any>((resumed?.quotes??[]).map(quote=>[quote.code,quote]))
   progress={startedAt:resumed?.startedAt??date.getTime(),symbols,quotes:[...known.values()]}
@@ -162,7 +169,7 @@ export async function runMarketScan(db:Db|undefined,post:Post,date=new Date()):P
    disclosures:Array.isArray(disclosures.disclosures)?disclosures.disclosures:[],
    newsSources,dartReported:Number(disclosures.total_count)||0,message:'서버 뉴스·공시 확인',
   }
-  const signals=applyCatalystGate(generateTradeSignals(quotes,200_000,now),catalyst,now).signals
+  const signals=applyCatalystGate(generateTradeSignals(quotes,LIVE_BUY_LIMIT_WON,now),catalyst,now).signals
   const candidates=liveCandidates(signals,checkedAt)
   if(!await save({scan:{checkedAt,candidates}}))return conflict
   return {result:'scanned',scanned:quotes.length,

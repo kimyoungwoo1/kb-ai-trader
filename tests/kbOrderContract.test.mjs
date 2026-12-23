@@ -18,7 +18,7 @@ test('KB V2 buy/sell limit order has exact SSAM1801/1802 fields',()=>{
  mkt_tm_clsf:'1',is_cd:'005930',ordr_q:'1',sor_ordr_ccd:'K'})
  assert.equal(makeLimitOrder('SELL',{code:'005930',quantity:1,price:9000}).path,'/api/v1/ssam1801')
  assert.throws(()=>makeLimitOrder('BUY',{code:'005930',quantity:2,price:9000}),/1주/)
- assert.throws(()=>makeLimitOrder('BUY',{code:'005930',quantity:1,price:49505}),/5만 원/)
+ assert.throws(()=>makeLimitOrder('BUY',{code:'005930',quantity:1,price:49505}),/5만원/)
  assert.throws(()=>makeLimitOrder('BUY',{code:'005930',quantity:1,price:9000.5}),/지정가/)
 })
 test('KB V2 cancellation and fill-history request only use specified fields',()=>{

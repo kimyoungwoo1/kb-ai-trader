@@ -34,7 +34,7 @@ const replies=(overrides={})=>{
   calls.push({path,body})
   const handler=overrides[path]
   if(handler)return handler(body)
-  if(path==='/api/market/discover')return {success:true,candidates:['000270','030200'].map(code=>({code,name:'종목'+code}))}
+  if(path==='/api/market/discover')return {success:true,candidates:['000270','030200'].map(code=>({code,name:'종목'+code,close:10000}))}
   if(path==='/api/market/investor-flow')return {success:true,results:body.stocks.map(item=>stock(item.code))}
   if(path==='/api/market/disclosures')return {success:true,complete:true,disclosures:[],total_count:0}
   if(path==='/api/market/research')return {success:true,articles:[],diagnostics:[{status:200,count:3}]}
@@ -140,4 +140,29 @@ test('the Cron checks exits before the candidate scan and entries after it',()=>
  const order=['await runLiveExits(','await runMonitoredScan(','await runLiveEntries('].map(call=>source.indexOf(call))
  assert.ok(order[0]>0&&order[0]<order[1]&&order[1]<order[2])
  assert.ok(!source.includes('/api/paper/'))
+})
+
+test('the scan reads the affordable low-range list instead of the flow ranking',async ctx=>{
+ useClock(ctx,start)
+ const db=makeDb(),market=replies()
+ const list=basis=>JSON.stringify({list:{date:'2026-12-23',basis,total:900,unverified:0,
+  stocks:[{code:'030200',name:'KT',turnover:20_000_000_000}]}})
+ const put=db.sql.prepare("INSERT OR REPLACE INTO live_universe(id,updated_at,state_json) VALUES(1,'',?)")
+ put.run(list('50000:3'))
+ await runMarketScan(db,market.post,start)
+ assert.ok(!market.paths().includes('/api/market/discover'))
+ assert.deepEqual(market.calls[0].body.stocks.map(item=>item.code),['030200'])
+ // A list built under another limit is ignored.
+ put.run(list('100000:3'))
+ ctx.mock.timers.setTime(at(5).getTime())
+ await runMarketScan(db,market.post,at(5))
+ assert.ok(market.paths().includes('/api/market/discover'))
+})
+test('without a list, stocks above the budget are not scanned',async ctx=>{
+ useClock(ctx,start)
+ const db=makeDb(),market=replies({'/api/market/discover':()=>({success:true,candidates:[
+  {code:'005930',name:'비싼종목',close:80000},{code:'030200',name:'KT',close:46850},{code:'000270',name:'가격없음'}]})})
+ await runMarketScan(db,market.post,start)
+ const [flow]=market.calls.filter(call=>call.path==='/api/market/investor-flow')
+ assert.deepEqual(flow.body.stocks.map(item=>item.code),['030200'])
 })

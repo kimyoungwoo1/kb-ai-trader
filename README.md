@@ -8,10 +8,19 @@ The Worker (`worker/`) runs once a minute during KRX regular hours:
 1. **Exits** (`runLiveExits`): checks every automatically bought holding for the
    +5% target, -3% stop and 15-day limit. It reads only the live order journal,
    so a slow or failed market scan cannot delay a sale.
-2. **Market scan** (`runMarketScan`): every five minutes, screens market
-   candidates and stores the ones that may be bought in `live_market_scan`.
+2. **Market scan** (`runMarketScan`): every five minutes, screens seven stocks
+   from the buyable list and stores the ones that may be bought in `live_market_scan`.
 3. **Entries** (`runLiveEntries`): buys a candidate when a later quote crosses
    its trigger, within the pilot limits and the 20-day price-range rule.
+
+The buyable list (`buildLiveUniverse`, table `live_universe`) is rebuilt on
+weekdays from 08:00 KST, with 15:36-15:59 as a second chance. It keeps stocks
+that fit the buy limit, pass the 20-day range rule and usually trade 1bn KRW or
+more a day. Without a recent list the scan falls back to affordable stocks from
+the foreign and institutional flow ranking.
+
+The buy limit is `LIVE_BUY_LIMIT_WON` in `src/livePilotLimits.ts`; its comment
+lists what else a limit above 50,000 KRW needs.
 
 Nothing is scanned or ordered while live trading is locked.
 

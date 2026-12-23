@@ -1,4 +1,4 @@
-import {LIVE_DAILY_BUYS} from '../../src/livePilotLimits'
+import {LIVE_BUY_LIMIT_LABEL,LIVE_BUY_LIMIT_WON,LIVE_DAILY_BUYS} from '../../src/livePilotLimits'
 /**
  * Real order safety journal — preparation only.
  * State validation only: no broker HTTP requests belong in this module. An acknowledged order,
@@ -35,8 +35,8 @@ export function validateOrderIntent(intent:OrderIntent):string|null{
  if(!Number.isSafeInteger(intent.quantity)||intent.quantity<=0)return '주문 수량 오류'
  if(!Number.isSafeInteger(intent.limitPrice)||intent.limitPrice<=0)return '주문 지정가 오류'
  if(!Number.isSafeInteger(intent.reservedWon)||intent.reservedWon<0)return '예약 금액 오류'
- if(intent.side==='BUY'&&(intent.quantity*intent.limitPrice>50_000||
-     intent.reservedWon!==intent.quantity*intent.limitPrice))return '5만 원 매수 한도/예약 금액 오류'
+ if(intent.side==='BUY'&&(intent.quantity*intent.limitPrice>LIVE_BUY_LIMIT_WON||
+     intent.reservedWon!==intent.quantity*intent.limitPrice))return LIVE_BUY_LIMIT_LABEL+' 매수 한도/예약 금액 오류'
  return null
 }
 export function transitionOrder(row:OrderRecord,next:OrderState,filledQuantity=row.filledQuantity,
