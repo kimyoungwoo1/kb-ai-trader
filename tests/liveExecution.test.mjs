@@ -608,7 +608,7 @@ test('proven unsent manual attempts retain audit; daily three-failure ceiling st
    assert.equal(stored.state,'REJECTED')
    assert.equal(stored.retry_exempt,1)
    assert.equal(JSON.parse(stored.write_diagnostic).post_started,false)
-   if(i===0)assert.equal(await processLiveFill(db,ctx,fill,monday),'risk_blocked')
+   if(i===2)assert.equal(await processLiveFill(db,ctx,fill,monday),'risk_blocked')
    sql.exec("UPDATE live_execution_gate SET enabled=0,trading_day=NULL WHERE id=1")
   }
   assert.equal(await submitManualLimitBuy(db,ctx,{...input,id:'4f835176-818a-4b7c-8f10-1b55beaa0003'},monday),'risk_blocked')
@@ -673,7 +673,7 @@ test('daily journal block avoids every KB read for both manual and automatic buy
  }finally{globalThis.fetch=originalFetch;restoreClock()}
 })
 
-test('verified zero-fill cancellation permits another manual order but never a new automatic buy on the same day',async()=>{
+test('verified zero-fill cancellation permits another manual order, and a held symbol is never bought twice',async()=>{
  const sql=new DatabaseSync(':memory:'),restoreClock=holdClock(),network=mockBroker(),baseFetch=globalThis.fetch
  sql.exec(readFileSync('worker/schema-paper.sql','utf8'))
  sql.exec("INSERT INTO live_execution_gate(id,enabled,trading_day,updated_at) VALUES(1,0,NULL,'2026-11-09T00:00:00Z')")
@@ -694,15 +694,12 @@ test('verified zero-fill cancellation permits another manual order but never a n
   assert.equal(await submitManualLimitBuy(db,ctx,second,monday),'risk_blocked')
   // Fixture represents an independently verified terminal cancellation.
   sql.prepare("UPDATE live_order_journal SET state='CANCELED' WHERE id=?").run('manual-buy-'+first.id)
-  sql.exec("UPDATE live_execution_gate SET enabled=1,trading_day='PERSISTENT_50000' WHERE id=1")
-  assert.equal(await processLiveFill(db,ctx,fill,monday),'risk_blocked')
-  sql.exec("UPDATE live_execution_gate SET enabled=0,trading_day=NULL WHERE id=1")
   const results=await Promise.all([submitManualLimitBuy(db,ctx,second,monday),submitManualLimitBuy(db,ctx,second,monday)])
   assert.equal(results.filter(x=>x==='accepted_not_filled').length,1)
   assert.equal(posts,2)
   assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM live_order_journal").get().n,2)
   sql.prepare("UPDATE live_order_journal SET state='FILLED',filled_quantity=1 WHERE id=?").run('manual-buy-'+second.id)
-  assert.equal(await submitManualLimitBuy(db,ctx,{...second,id:'4f835176-818a-4b7c-8f10-1b55beaa00a3'},monday),'risk_blocked')
+  assert.equal(await submitManualLimitBuy(db,ctx,{...second,id:'4f835176-818a-4b7c-8f10-1b55beaa00a3'},monday),'duplicate_or_blocked')
   assert.equal(posts,2)
  }finally{network.restore();restoreClock();sql.close()}
 })

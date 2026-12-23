@@ -1,5 +1,5 @@
 import {isKrxRegularSession as inSession,kstTradingDay as tradingDay} from '../../src/marketSession'
-import {LIVE_BUY_LIMIT_WON,LIVE_BUY_CONFIRMATION,isLiveOrderTick,liveBuyRequiredCash,liveOrderTick} from '../../src/livePilotLimits'
+import {LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS,LIVE_BUY_CONFIRMATION,isLiveOrderTick,liveBuyRequiredCash,liveOrderTick} from '../../src/livePilotLimits'
 /**
  * Real-account trial engine. HARD LOCKED by default: Cloudflare has no
  * LIVE_TRADING_HARD_ENABLE binding; D1 live_execution_gate defaults to OFF.
@@ -10,7 +10,7 @@ import {readKbBuyingPower,evaluateBuyPreview} from './liveRiskPreflight'
 import {lookupKbOrder,lookupKbCancelEvidence,listKbRecentOrders,classifyKbOrderHistoryError,confirmKbCancelLines,makeLimitOrder} from './kbOrderContract'
 import {submitKbLimitOnce,submitKbCancelOnce,type BrokerWriteDiagnostic,type BrokerWriteObserver} from './kbOrderSubmit'
 import {getKbAccessToken,kbBaseUrl,type KbCredentials} from './kbToken'
-import {readLiveBuyJournalSummary,transitionOrder,MAX_MANUAL_BUY_FAILURES,openBuySql,type OrderRecord} from './liveOrderJournal'
+import {readLiveBuyJournalSummary,transitionOrder,MAX_MANUAL_BUY_FAILURES,openBuySql,dailyBuysBlocked,type OrderRecord} from './liveOrderJournal'
 
 type Db=any
 export type LiveEnv=KbCredentials&KbAccountEgress&{LIVE_TRADING_HARD_ENABLE?:string}
@@ -76,8 +76,8 @@ export async function diagnoseManualBuy(db:Db,env:LiveEnv,input:{code:string;pri
  try{
   journal=await readLiveBuyJournalSummary(db,tradingDay(now),true)
   const cancel=await db.prepare("SELECT COUNT(*) AS n FROM live_cancel_journal WHERE status IN ('CLAIMED','UNKNOWN','REJECTED')").first()
-  const remaining=journal.dailyBuys===0&&journal.active===0&&journal.symbols===0&&num(cancel?.n)===0
-  add('D1 원장 및 실패 안전 제한',remaining?'PASS':'BLOCKED', '당일 차단 건수 '+journal.dailyBuys+' · 진행 주문 '+journal.active+' · 시험 종목 '+journal.symbols+' · 미확정 취소 '+String(cancel?.n??'미확인'))
+  const remaining=journal.dailyBuys===0&&journal.active===0&&journal.symbols<LIVE_MAX_POSITIONS&&num(cancel?.n)===0
+  add('D1 원장 및 실패 안전 제한',remaining?'PASS':'BLOCKED', '당일 차단 건수 '+journal.dailyBuys+' · 진행 주문 '+journal.active+' · 보유 종목 '+journal.symbols+'/'+LIVE_MAX_POSITIONS+' · 미확정 취소 '+String(cancel?.n??'미확인'))
  }catch{add('D1 원장 및 재시험 제한','BLOCKED','원장 또는 취소 상태 읽기 실패')}
  let auth=false
  if(payloadValid){
@@ -272,8 +272,9 @@ export async function processLiveFill(db:Db|undefined,env:LiveEnv,fill:LiveFill,
 export async function inspectBuyJournal(db:Db,now:Date,manual=false,requiredCash=0){
  try{
   const summary=await readLiveBuyJournalSummary(db,tradingDay(now),manual)
-  if(summary.dailyBuys>0||summary.active>0||summary.symbols>0||summary.principal+requiredCash>MAX_PILOT_WON)
-   return 'risk_blocked' as const
+  if(dailyBuysBlocked(summary.dailyBuys,manual)||summary.active>0||summary.symbols>=LIVE_MAX_POSITIONS)return 'risk_blocked' as const
+  // A cheaper candidate may still fit what open positions leave of the budget.
+  if(summary.principal+requiredCash>MAX_PILOT_WON)return 'budget_exceeded' as const
   if(manual){
    const cancel=await db.prepare("SELECT COUNT(*) AS n FROM live_cancel_journal WHERE status IN ('CLAIMED','UNKNOWN','REJECTED')").first()
    if(num(cancel?.n)!==0)return 'risk_blocked' as const
@@ -362,14 +363,19 @@ async function submitLiveBuy(db:Db,env:LiveEnv,fill:LiveFill,now:Date,mode:'pers
  const cancelGuard=manual?" AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE status IN ('CLAIMED','UNKNOWN','REJECTED'))":''
  // Automatic counts all daily attempts. Manual checks unreviewed failures
  // and the failure ceiling, not accepted orders that were fully canceled.
- const dailyGuard=manual?" AND state='REJECTED' AND retry_exempt=0":''
+ const dailyGuard=manual
+  ?"NOT EXISTS (SELECT 1 FROM live_order_journal WHERE trading_day=? AND side='BUY' AND state='REJECTED' AND retry_exempt=0) "+
+   "AND (SELECT COUNT(*) FROM live_order_journal WHERE trading_day=? AND side='BUY' AND filled_quantity>0)<"+LIVE_DAILY_BUYS
+  :"(SELECT COUNT(*) FROM live_order_journal WHERE trading_day=? AND side='BUY')<"+LIVE_DAILY_BUYS
  const attemptGuard=manual?" AND (SELECT COUNT(*) FROM live_order_journal WHERE trading_day=? AND side='BUY' AND state='REJECTED')<"+MAX_MANUAL_BUY_FAILURES:''
  const tradedGuard=manual?'':" AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE side='SELL' AND code=?)"
  const sql="INSERT OR IGNORE INTO live_order_journal (id,trading_day,code,side,quantity,limit_price,reserved_won,state,broker_order_id,filled_quantity,created_at,updated_at) "+
    "SELECT ?,?,?, 'BUY',?,?,?,'RESERVED',NULL,0,?,? WHERE "+gate+" "+
-   "AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE trading_day=? AND side='BUY'"+dailyGuard+") "+
-   "AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE "+openBuySql+" OR (side='SELL' AND state NOT IN ('REJECTED','CANCELED','FILLED')))"+tradedGuard+cancelGuard+attemptGuard
- const saved=await db.prepare(sql).bind(id,day,fill.code,quantity,fill.price,requiredCash,stamp,stamp,...(manual?[]:[persistentApproval]),day,...(manual?[day]:[fill.code])).run()
+   "AND "+dailyGuard+" "+
+   "AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE state NOT IN ('REJECTED','CANCELED','FILLED') OR (code=? AND "+openBuySql+")) "+
+   "AND (SELECT COUNT(DISTINCT code) FROM live_order_journal WHERE "+openBuySql+")<"+LIVE_MAX_POSITIONS+" "+
+   "AND (SELECT COALESCE(SUM(reserved_won),0) FROM live_order_journal WHERE "+openBuySql+")+?<="+MAX_PILOT_WON+tradedGuard+cancelGuard+attemptGuard
+ const saved=await db.prepare(sql).bind(id,day,fill.code,quantity,fill.price,requiredCash,stamp,stamp,...(manual?[]:[persistentApproval]),...(manual?[day,day]:[day]),fill.code,requiredCash,...(manual?[day]:[fill.code])).run()
  if(!changed(saved))return 'duplicate_or_blocked'
  return claimAndSubmit(db,env,id,fill.code,'BUY',quantity,fill.price,now,manual,observe)
 }
@@ -389,8 +395,9 @@ async function submitLiveSell(db:Db,env:LiveEnv,fill:LiveFill,now:Date):Promise<
  const sql="INSERT OR IGNORE INTO live_order_journal (id,trading_day,code,side,quantity,limit_price,reserved_won,state,broker_order_id,filled_quantity,created_at,updated_at) "+
   "SELECT ?,?,?,'SELL',?,?,0,'RESERVED',NULL,0,?,? WHERE "+automaticGateSql+" "+
   "AND NOT EXISTS(SELECT 1 FROM live_order_journal WHERE side='SELL' AND code=?) "+
-  "AND NOT EXISTS(SELECT 1 FROM live_order_journal WHERE state IN ('RESERVED','SENDING','UNKNOWN','ACCEPTED','PARTIAL','CANCEL_REQUESTED'))"
- const saved=await db.prepare(sql).bind(id,day,fill.code,shares,fill.price,stamp,stamp,persistentApproval,fill.code).run()
+  // Another symbol's open order must not delay this position's stop loss.
+  "AND NOT EXISTS(SELECT 1 FROM live_order_journal WHERE code=? AND state IN ('RESERVED','SENDING','UNKNOWN','ACCEPTED','PARTIAL','CANCEL_REQUESTED'))"
+ const saved=await db.prepare(sql).bind(id,day,fill.code,shares,fill.price,stamp,stamp,persistentApproval,fill.code,fill.code).run()
  if(!changed(saved))return 'duplicate_or_blocked'
  return claimAndSubmit(db,env,id,fill.code,'SELL',shares,fill.price,now)
 }

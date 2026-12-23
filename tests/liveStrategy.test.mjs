@@ -71,3 +71,18 @@ test('blocked daily buy does not query entry quotes but retains exit monitoring'
   await runLiveStrategy(db,{},async()=>{assert.fail('blocked entry quote')},now)
  }finally{db.blockBuys=false;db.owned=[]}
 })
+
+test('one failed quote does not stop exit monitoring of the other holdings',async()=>{
+ calls.length=0
+ db.enabled=true
+ db.row.snapshot_json=JSON.stringify({account:{positions:[],fills:[]}})
+ db.owned=['000660','000270','035720'].map(code=>({code,limit_price:5000,filled_quantity:1,created_at:scanAt}))
+ try{
+  await runLiveStrategy(db,{},async(_path,body)=>{
+   const code=body.stocks[0].code
+   if(code==='000660')throw Error('quote unavailable')
+   return {results:[{code,price:4800,checked_at:new Date().toISOString()}]}
+  },now)
+  assert.deepEqual(calls.map(x=>[x.code,x.side]),[['000270','SELL'],['035720','SELL']])
+ }finally{db.owned=[]}
+})

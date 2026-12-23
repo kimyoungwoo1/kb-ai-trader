@@ -1,4 +1,7 @@
 export const LIVE_BUY_LIMIT_WON = 50_000
+// Positions share the single LIVE_BUY_LIMIT_WON budget.
+export const LIVE_MAX_POSITIONS = 3
+export const LIVE_DAILY_BUYS = 3
 export const LIVE_BUY_CONFIRMATION = '5만원 실주문 시작'
 export const liveBuyRequiredCash = (price: number) => price + Math.ceil(price / 100)
 

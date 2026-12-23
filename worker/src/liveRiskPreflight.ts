@@ -1,6 +1,7 @@
 import {accountRead,fetchKbObserved,type KbAccountEgress} from './kbAccountRead'
 import {isKrxRegularSession} from '../../src/marketSession'
-import {LIVE_BUY_LIMIT_WON,isLiveOrderTick,liveBuyRequiredCash} from '../../src/livePilotLimits'
+import {dailyBuysBlocked} from './liveOrderJournal'
+import {LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS,isLiveOrderTick,liveBuyRequiredCash} from '../../src/livePilotLimits'
 /**
  * Read-only real-account preflight. No trade endpoint, no D1 writes.
  * Uses the user-supplied KB V2 SSQM1802 sample ("is_no" input,
@@ -48,13 +49,13 @@ export function evaluateBuyPreview(code:string,price:number,quantity:number,
   if(requiredCash>PILOT_LIMIT_WON)reasons.push('수수료 여유금 포함 총 5만 원 한도 초과')
   if(options.dailyBuys===null||!Number.isSafeInteger(options.dailyBuys)||options.dailyBuys<0)
     reasons.push('당일 매수건수 검증 실패')
-  else if(options.dailyBuys>=1)reasons.push(options.manual?'미검증 주문 거부 또는 당일 실패 3회 제한':'당일 매수 1회 제한')
+  else if(dailyBuysBlocked(options.dailyBuys,options.manual===true))reasons.push(options.manual?'당일 매수 '+LIVE_DAILY_BUYS+'회 체결, 미검증 주문 거부 또는 당일 실패 3회 제한':'당일 매수 '+LIVE_DAILY_BUYS+'회 제한')
   if(options.activeTrialOrders===null||!Number.isSafeInteger(options.activeTrialOrders)||options.activeTrialOrders<0)
     reasons.push('실주문 진행 상태 검증 실패')
   else if(options.activeTrialOrders>0)reasons.push('미확인/진행 중 실주문이 있어 신규 주문 차단')
   if(options.otherTrialSymbols===null||!Number.isSafeInteger(options.otherTrialSymbols)||options.otherTrialSymbols<0)
     reasons.push('시험 운용 보유종목 검증 실패')
-  else if(options.otherTrialSymbols>0)reasons.push('시험 운용 동시 1종목 제한')
+  else if(options.otherTrialSymbols>=LIVE_MAX_POSITIONS)reasons.push('시험 운용 동시 '+LIVE_MAX_POSITIONS+'종목 제한')
   if(!balances)reasons.push('KB 실계좌 주문가능 현금 검증 실패')
   else {
     if(!Number.isSafeInteger(balances.orderableCash)||balances.orderableCash<0||

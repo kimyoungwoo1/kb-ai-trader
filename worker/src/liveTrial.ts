@@ -1,7 +1,7 @@
 import {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/marketSession'
 export {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/marketSession'
 import {readLiveBuyJournalSummary} from './liveOrderJournal'
-import {LIVE_BUY_LIMIT_WON,LIVE_BUY_CONFIRMATION,liveBuyRequiredCash} from '../../src/livePilotLimits'
+import {LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS,LIVE_BUY_CONFIRMATION,liveBuyRequiredCash} from '../../src/livePilotLimits'
 import { getLiveGate, disarmLiveTrading, armLiveTrading, submitManualLimitBuy, diagnoseManualBuy, diagnoseAutoBuy, resolveMissingLiveOrder, recoverMissingLiveOrder, closeManualPosition, type LiveEnv } from './liveExecution'
 import { evaluateBuyPreview, readKbBuyingPower } from './liveRiskPreflight'
 import { lookupKbOrder, listKbRecentOrders, listKbRecentOrdersForView } from './kbOrderContract'
@@ -15,8 +15,8 @@ import {diagnoseLiveReadiness} from './liveReadiness'
  * implementation (including ack, fill, cancel and unknown-status reconciliation).
  */
 export const LIVE_TRIAL_BUDGET=LIVE_BUY_LIMIT_WON
-export const LIVE_TRIAL_DAILY_BUYS=1
-export const LIVE_TRIAL_MAX_SYMBOLS=1
+export const LIVE_TRIAL_DAILY_BUYS=LIVE_DAILY_BUYS
+export const LIVE_TRIAL_MAX_SYMBOLS=LIVE_MAX_POSITIONS
 type Db=any
 export type TrialCandidate={
   eventId:string;code:string;name:string;quantity:number;limitPrice:number;
