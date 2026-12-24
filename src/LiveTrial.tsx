@@ -327,14 +327,14 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
         {statusError&&<p className="live-trial-inline-error">상태 조회 실패 · 아래는 마지막으로 확인한 기록입니다.</p>}
         <div className="live-pulse">
           <div><small>오늘 매수 후보 검사</small>{health?<>
-            <strong>완료 {health.completed}회</strong><span>보류 {health.held}회 · 실패 {health.failed}회</span></>:<strong>기록 확인 불가</strong>}</div>
+            <strong>{health.rounds}번 중 {health.completed}번 완료</strong><span>5분마다 1번 · 중간에 막히면 다시 시도</span></>:<strong>기록 확인 불가</strong>}</div>
           <div><small>살 수 있는 종목 목록</small>{status.progress.universe?.ready?<>
             <strong>{status.progress.universe.total.toLocaleString('ko-KR')}종목 중 {status.progress.universe.count}종목</strong><span>{status.progress.universe.date} 기준</span></>
             :<strong>{status.progress.universe?.error??(status.progress.universe?.building?'작성 중 · 수급 상위 종목으로 검사':'아직 없음 · 수급 상위 종목으로 검사')}</strong>}</div>
           <div><small>최근 서버 감시</small>{status.progress.tick?<>
             <strong>{status.progress.tick.message}</strong><time dateTime={status.progress.tick.finished_at}>{shortTime(status.progress.tick.finished_at)}</time></>:<strong>기록 없음</strong>}</div>
         </div>
-        {health?.problem&&<p className="notification-hint live-problem">오늘 마지막 보류·실패 {shortTime(health.problem.at)} · {health.problem.message}</p>}
+        {health?.problem&&<p className="notification-hint live-problem">다시 시도한 이유: {health.causes.map(cause=>cause.label+' '+cause.count+'회').join(', ')} · 마지막 {shortTime(health.problem.at)} · {health.problem.message}</p>}
         {health?.report&&<>
           <h4 className="live-subheading">최근 검사한 종목 <small>{shortTime(health.report.checkedAt)} · {health.report.stocks.length}종목</small></h4>
           {health.report.held&&<p className="live-trial-inline-error">{health.report.held} · 이 검사로는 매수하지 않습니다.</p>}

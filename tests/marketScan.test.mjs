@@ -194,6 +194,6 @@ test('the status reply counts only today and reports the latest problem',async c
  const add=(minutes,result,message)=>run.run(Math.floor(at(minutes).getTime()/MINUTE),'',at(minutes).toISOString(),result,message)
  add(-1440,'error','어제 오류');add(0,'scanned','정상');add(1,'idle','대기');add(5,'scan_partial','시세 보류');add(6,'scanned','정상');add(7,'idle','대기')
  const {progress}=await (await liveTrialApi(db,{action:'status'})).json()
- assert.deepEqual(progress.health,{lastRunAt:at(7).toISOString(),lastCompleteAt:at(6).toISOString(),completed:2,held:1,failed:0,
-  problem:{message:'시세 보류',at:at(5).toISOString()},report:null,buyBlock:null})
+ assert.deepEqual(progress.health,{lastRunAt:at(7).toISOString(),lastCompleteAt:at(6).toISOString(),rounds:2,completed:2,problem:{message:'시세 보류',at:at(5).toISOString()},
+  causes:[{label:'기타',count:1}],report:null,buyBlock:null})
 })

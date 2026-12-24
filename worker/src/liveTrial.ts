@@ -2,6 +2,7 @@ import {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/m
 export {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/marketSession'
 import {entryRangeDecision,readDailyRange} from './dailyRange'
 import {readLiveScan,readScanReport} from './marketScan'
+import {summarizeRuns,type ScanRun} from './scanReport'
 import {readUniverseStatus} from './liveUniverse'
 import {dailyBuysBlocked,readLiveBuyJournalSummary} from './liveOrderJournal'
 import {LIVE_BUY_LIMIT_LABEL,LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS,LIVE_BUY_CONFIRMATION,liveBuyRequiredCash} from '../../src/livePilotLimits'
@@ -251,18 +252,13 @@ export async function observePaperFill(db:Db|undefined,fill:any,now=new Date()):
 async function readScanHealth(db:Db,now=new Date()){
   try{
     const today=Math.floor(Date.parse(kstTradingDay(now)+'T00:00:00+09:00')/60_000)
-    const [runs,problem,report,journal]=await Promise.all([
-      db.prepare('SELECT result,COUNT(*) AS n,MAX(finished_at) AS last FROM server_paper_cron_runs WHERE slot>=? GROUP BY result').bind(today).all(),
-      db.prepare("SELECT message,finished_at FROM server_paper_cron_runs WHERE slot>=? AND result IN ('error','scan_partial') ORDER BY slot DESC LIMIT 1").bind(today).first(),
+    const [runs,report,journal]=await Promise.all([
+      db.prepare('SELECT slot,result,message,finished_at FROM server_paper_cron_runs WHERE slot>=? ORDER BY slot').bind(today).all(),
       readScanReport(db),
       readLiveBuyJournalSummary(db,kstTradingDay(now)),
     ])
-    const rows=(runs.results??[]) as {result:string;n:number;last:string}[]
-    const of=(result:string)=>rows.find(row=>row.result===result)
     return {
-      lastRunAt:rows.map(row=>row.last).sort().at(-1)??null,lastCompleteAt:of('scanned')?.last??null,
-      completed:of('scanned')?.n??0,held:of('scan_partial')?.n??0,failed:of('error')?.n??0,
-      problem:problem?{message:String(problem.message),at:String(problem.finished_at)}:null,report,
+      ...summarizeRuns((runs.results??[]) as ScanRun[]),report,
       buyBlock:dailyBuysBlocked(journal.dailyBuys,false)?'오늘 매수 시도 횟수를 모두 사용':
         journal.active>0?'처리 중인 주문이 있어 결과 확인 대기':
         journal.symbols>=LIVE_MAX_POSITIONS?'동시 보유 종목 수가 가득 참':
