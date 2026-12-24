@@ -1,9 +1,9 @@
 import {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/marketSession'
 export {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/marketSession'
 import {entryRangeDecision,readDailyRange} from './dailyRange'
-import {readLiveScan} from './marketScan'
+import {readLiveScan,readScanReport} from './marketScan'
 import {readUniverseStatus} from './liveUniverse'
-import {readLiveBuyJournalSummary} from './liveOrderJournal'
+import {dailyBuysBlocked,readLiveBuyJournalSummary} from './liveOrderJournal'
 import {LIVE_BUY_LIMIT_LABEL,LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS,LIVE_BUY_CONFIRMATION,liveBuyRequiredCash} from '../../src/livePilotLimits'
 import { getLiveGate, disarmLiveTrading, armLiveTrading, submitManualLimitBuy, diagnoseManualBuy, diagnoseAutoBuy, resolveMissingLiveOrder, recoverMissingLiveOrder, closeManualPosition, type LiveEnv } from './liveExecution'
 import { evaluateBuyPreview, readKbBuyingPower } from './liveRiskPreflight'
@@ -247,15 +247,40 @@ export async function observePaperFill(db:Db|undefined,fill:any,now=new Date()):
 }
 
 
+/** Read-only evidence for the live screen that the server is really checking the market today. */
+async function readScanHealth(db:Db,now=new Date()){
+  try{
+    const today=Math.floor(Date.parse(kstTradingDay(now)+'T00:00:00+09:00')/60_000)
+    const [runs,problem,report,journal]=await Promise.all([
+      db.prepare('SELECT result,COUNT(*) AS n,MAX(finished_at) AS last FROM server_paper_cron_runs WHERE slot>=? GROUP BY result').bind(today).all(),
+      db.prepare("SELECT message,finished_at FROM server_paper_cron_runs WHERE slot>=? AND result IN ('error','scan_partial') ORDER BY slot DESC LIMIT 1").bind(today).first(),
+      readScanReport(db),
+      readLiveBuyJournalSummary(db,kstTradingDay(now)),
+    ])
+    const rows=(runs.results??[]) as {result:string;n:number;last:string}[]
+    const of=(result:string)=>rows.find(row=>row.result===result)
+    return {
+      lastRunAt:rows.map(row=>row.last).sort().at(-1)??null,lastCompleteAt:of('scanned')?.last??null,
+      completed:of('scanned')?.n??0,held:of('scan_partial')?.n??0,failed:of('error')?.n??0,
+      problem:problem?{message:String(problem.message),at:String(problem.finished_at)}:null,report,
+      buyBlock:dailyBuysBlocked(journal.dailyBuys,false)?'오늘 매수 시도 횟수를 모두 사용':
+        journal.active>0?'처리 중인 주문이 있어 결과 확인 대기':
+        journal.symbols>=LIVE_MAX_POSITIONS?'동시 보유 종목 수가 가득 참':
+        journal.principal>=LIVE_BUY_LIMIT_WON?'매수 한도를 모두 사용':null,
+    }
+  }catch{return null}
+}
+
 async function readLiveProgress(db:Db){
   try{
-    const [scan,universe,tick,decisions]=await Promise.all([
+    const [scan,universe,health,tick,decisions]=await Promise.all([
       readLiveScan(db),
       readUniverseStatus(db).catch(()=>null),
+      readScanHealth(db),
       db.prepare("SELECT result,message,finished_at,scanned FROM server_paper_cron_runs WHERE result<>'idle' ORDER BY slot DESC LIMIT 1").first(),
       db.prepare('SELECT event_id,code,side,decision,checked_at FROM live_trial_activity ORDER BY checked_at DESC,event_id DESC LIMIT 10').all(),
     ])
-    return {scan:scan?{checkedAt:scan.checkedAt,candidates:scan.candidates.length}:null,universe,tick:tick??null,decisions:decisions.results??[]}
+    return {scan:scan?{checkedAt:scan.checkedAt,candidates:scan.candidates.length}:null,universe,health,tick:tick??null,decisions:decisions.results??[]}
   }catch{return null}
 }
 

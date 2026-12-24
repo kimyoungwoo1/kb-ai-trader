@@ -654,7 +654,15 @@ footer{display:flex;justify-content:space-between;padding:19px 2px 0;color:#6574
 .live-pulse time,.live-pulse span{font-size:13px;color:#a9b8cc}
 .live-page .notification-item+.live-pulse{margin-top:14px}
 .live-subheading{margin:20px 0 4px;font-size:15px;color:#e6eefb}
+.live-subheading small{margin-left:6px;font-size:13px;font-weight:400;color:#a9b8cc}
 .live-log{list-style:none}
+.live-verdict{--tone:var(--muted);margin-bottom:14px;padding:14px 16px;border:1px solid var(--tone);border-radius:9px;background:color-mix(in srgb,var(--tone) 9%,transparent)}
+.live-verdict.is-good{--tone:var(--good)}.live-verdict.is-info{--tone:var(--info)}.live-verdict.is-warn{--tone:var(--warn)}
+.live-verdict strong{font-size:17px;color:var(--tone)}
+.live-verdict p{margin:2px 0 0;color:#dbe5f3}
+.live-page .live-problem{margin:12px 0 0}
+.live-scan-row{display:grid;grid-template-columns:minmax(150px,1fr) 90px 3fr;align-items:baseline;gap:12px;padding:9px 2px;border-bottom:1px solid #223045}
+.live-scan-price{text-align:right;font-variant-numeric:tabular-nums}
 .live-log-row{display:grid;grid-template-columns:96px auto minmax(130px,1fr) 2.2fr;align-items:center;gap:12px;padding:11px 2px;border-bottom:1px solid #223045}
 .live-log-row time{font-size:13px;color:#a9b8cc;font-variant-numeric:tabular-nums}
 .live-log-result.is-info{color:var(--info)}.live-log-result.is-warn{color:var(--warn)}.live-log-result.is-muted{color:#c0ccdc}
@@ -703,6 +711,7 @@ footer{display:flex;justify-content:space-between;padding:19px 2px 0;color:#6574
   .live-log-row{grid-template-columns:auto minmax(0,1fr) auto;gap:4px 9px}
   .live-log-row time{grid-column:3;grid-row:1}
   .live-log-result{grid-column:1/-1}
+  .live-scan-row{grid-template-columns:minmax(0,1fr) auto;gap:3px 9px}
   .live-fold>summary{padding:14px 16px}
   .live-fold>.panel{padding:16px!important}
   .live-page .live-balance-table{min-width:0;white-space:normal}

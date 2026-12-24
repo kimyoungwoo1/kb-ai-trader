@@ -1,0 +1,58 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {build} from 'esbuild'
+const load=async entry=>{
+ const output=await build({entryPoints:[entry],bundle:true,platform:'node',format:'esm',write:false})
+ return import('data:text/javascript;base64,'+Buffer.from(output.outputFiles[0].contents).toString('base64'))
+}
+const {missedChecks,buildScanReport}=await load('worker/src/scanReport.ts')
+const {generateTradeSignals}=await load('src/tradeSignals.ts')
+const {scanVerdict}=await load('src/liveHealth.ts')
+const now=new Date('2026-12-24T01:30:00Z') // Thursday 10:30 KST
+const quote=(overrides={})=>({code:'030200',name:'KT',price:10300,changeRate:2,volume:1_000_000,openPrice:10100,highPrice:10320,
+ lowPrice:10050,averagePrice:10200,tradeValue:10_200_000_000,investor:null,...overrides})
+
+test('the shown reasons always agree with the real buy decision',()=>{
+ let seed=7
+ const random=()=>(seed=(seed*1103515245+12345)%2147483648)/2147483648
+ const near=(base,spread)=>Math.round(base*(1+(random()-0.5)*spread))
+ const seen={candidate:0,missed:0,empty:0}
+ for(let i=0;i<20_000;i++){
+  const stock=quote({price:near(10300,0.02),openPrice:near(10200,0.02),averagePrice:near(10220,0.02),highPrice:near(10350,0.01),
+   lowPrice:near(10050,0.02),changeRate:[0.7,4.5,7,-3,random()*9-2][i%5],volume:random()<0.1?19_999:20_000,
+   tradeValue:random()<0.1?2_999_999_999:3_000_000_000,...(random()<0.05?{averagePrice:null}:{})})
+  const missed=missedChecks(stock),[signal]=generateTradeSignals([stock],50000,now)
+  assert.equal(missed===null,signal.status==='데이터 부족',JSON.stringify(stock))
+  assert.equal(missed?.length===0,signal.status==='관찰 후보',JSON.stringify(stock))
+  seen[missed===null?'empty':missed.length?'missed':'candidate']++
+ }
+ assert.ok(seen.candidate>100&&seen.missed>100&&seen.empty>100)
+})
+test('the report explains each stock and puts candidates first',()=>{
+ const quotes=[quote({code:'000001',changeRate:0.2}),quote({code:'000002',price:null}),quote({code:'000003'}),quote({code:'000004'})]
+ const signals=generateTradeSignals(quotes,50000,now).map(signal=>signal.code==='000004'?{...signal,status:'위험 주의'}:signal)
+ const report=buildScanReport(quotes,signals,[{code:'000003',name:'KT',trigger:10352,scanAt:''}],now.toISOString(),null)
+ assert.deepEqual(report.stocks.map(stock=>[stock.code,stock.outcome]),
+  [['000003','candidate'],['000004','blocked'],['000001','missed'],['000002','no_data']])
+ assert.match(report.stocks[2].reasons[0],/\+0\.2%.*0\.7% 이상/)
+ assert.match(report.stocks[1].reasons[0],/위험 단어/)
+})
+const minutesAgo=minutes=>new Date(now.getTime()-minutes*60_000).toISOString()
+const health=(overrides={})=>({lastRunAt:minutesAgo(1),lastCompleteAt:minutesAgo(4),completed:18,held:1,failed:0,problem:null,buyBlock:null,
+ report:{checkedAt:minutesAgo(4),held:null,stocks:[]},...overrides})
+test('the verdict is good only when a recent scan really completed',()=>{
+ const verdict=(value,enabled=true,armed=true,at=now)=>scanVerdict(value,enabled,armed,at)
+ assert.equal(verdict(health()).tone,'good')
+ assert.equal(verdict(health({problem:{message:'이전',at:minutesAgo(30)}})).tone,'good')
+ assert.match(verdict(health({problem:{message:'KB 조회 실패',at:minutesAgo(1)}})).detail,/KB 조회 실패/)
+ assert.match(verdict(health({lastRunAt:minutesAgo(9)})).title,/멈춘/)
+ assert.match(verdict(health({lastRunAt:null,lastCompleteAt:null})).title,/멈춘/)
+ assert.equal(verdict(health({lastCompleteAt:minutesAgo(20)})).tone,'warn')
+ assert.equal(verdict(health({report:{checkedAt:minutesAgo(4),held:'뉴스 확인 불가',stocks:[]}})).tone,'warn')
+ assert.equal(verdict(health({buyBlock:'처리 중인 주문'})).tone,'info')
+ assert.equal(verdict(null).tone,'warn')
+ assert.equal(verdict(health(),false).tone,'muted')
+ assert.equal(verdict(health(),false,false).title,'꺼져 있음')
+ const opening=new Date('2026-12-24T00:02:00Z')
+ assert.match(verdict(health({lastRunAt:null,lastCompleteAt:null}),true,true,opening).title,/첫 검사 대기/)
+})

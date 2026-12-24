@@ -1,0 +1,53 @@
+import type {SignalInput,TradeSignal} from '../../src/tradeSignals'
+import type {ScanReport,ScanReportStock} from '../../src/liveHealth'
+import type {Pending} from './liveCandidates'
+
+/**
+ * Explains the latest market scan on the live screen. Display only: nothing here
+ * decides a trade. tradeSignals.ts stays the single source of the buy decision,
+ * and a test checks that missedChecks agrees with it.
+ */
+const numeric=(value:unknown):number|null=>{
+ if(value===null||value===undefined||String(value).trim()==='')return null
+ const result=Number(String(value).replace(/,/g,'').trim())
+ return Number.isFinite(result)?result:null
+}
+const signed=(value:number)=>(value>0?'+':'')+value.toFixed(1)+'%'
+
+/** Null when the quote is incomplete; otherwise every unmet buy condition with its measured value. */
+export function missedChecks(stock:SignalInput):string[]|null{
+ const [price,rate,volume,open,high,low,average,value]=[stock.price,stock.changeRate,stock.volume,stock.openPrice,
+  stock.highPrice,stock.lowPrice,stock.averagePrice,stock.tradeValue].map(numeric)
+ if(stock.quoteError||price===null||price<=0||rate===null||volume===null||open===null||open<=0||high===null||low===null||
+  high<low||high<price||low>price||average===null||average<=0||value===null||value<=0)return null
+ const missed:string[]=[]
+ if(rate<0.7)missed.push('전일 대비 '+signed(rate)+' (+0.7% 이상 필요)')
+ else if(rate>4.5)missed.push('전일 대비 '+signed(rate)+' (+4.5% 이하 필요)')
+ if(price<open*1.003)missed.push('시가 대비 '+signed((price/open-1)*100)+' (+0.3% 이상 필요)')
+ if(price<average*1.002)missed.push('평균 체결가 대비 '+signed((price/average-1)*100)+' (+0.2% 이상 필요)')
+ if(!(high>low&&(price-low)/(high-low)>=0.70))
+  missed.push(high>low?'오늘 가격 범위의 '+Math.floor((price-low)/(high-low)*100)+'% 위치 (70% 이상 필요)':'오늘 가격 변동 없음')
+ if(value<3_000_000_000)missed.push('거래대금 '+Math.floor(value/100_000_000)+'억원 (30억원 이상 필요)')
+ if(volume<20_000)missed.push('거래량 '+volume.toLocaleString('ko-KR')+'주 (2만주 이상 필요)')
+ return missed
+}
+
+function buildReport(quotes:SignalInput[],signals:TradeSignal[],candidates:Pending[],checkedAt:string,held:string|null):ScanReport{
+ const status=new Map(signals.map(signal=>[signal.code,signal.status]))
+ const triggers=new Map(candidates.map(item=>[item.code,item.trigger]))
+ const rank={candidate:0,blocked:1,missed:2,no_data:3}
+ const stocks=quotes.map((quote):ScanReportStock=>{
+  const base={code:quote.code,name:String(quote.name).slice(0,40),price:numeric(quote.price),trigger:triggers.get(quote.code)??null}
+  if(base.trigger!==null)return {...base,outcome:'candidate',reasons:[]}
+  const missed=missedChecks(quote)
+  if(!missed)return {...base,outcome:'no_data',reasons:['시세 일부 누락']}
+  if(missed.length)return {...base,outcome:'missed',reasons:missed}
+  return {...base,outcome:'blocked',reasons:[held??(status.get(quote.code)==='위험 주의'?'뉴스·공시에서 위험 단어 발견':'매수 한도 또는 후보 수 초과')]}
+ })
+ return {checkedAt,held,stocks:stocks.sort((a,b)=>rank[a.outcome]-rank[b.outcome]||a.reasons.length-b.reasons.length)}
+}
+
+/** A display problem must never cost a scan its candidates. */
+export function buildScanReport(...args:Parameters<typeof buildReport>):ScanReport|undefined{
+ try{return buildReport(...args)}catch{return undefined}
+}
