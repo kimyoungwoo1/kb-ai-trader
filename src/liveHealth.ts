@@ -1,4 +1,4 @@
-export type ScanReportStock={code:string;name:string;price:number|null;outcome:'candidate'|'missed'|'blocked'|'no_data';trigger:number|null;reasons:string[]}
+export type ScanReportStock={code:string;name:string;price:number|null;outcome:'candidate'|'missed'|'blocked'|'no_data';trigger:number|null;ceiling?:number|null;reasons:string[]}
 /** held: why this scan could not lead to a buy even for a stock that met every condition. */
 export type ScanReport={checkedAt:string;held:string|null;stocks:ScanReportStock[]}
 
@@ -42,5 +42,5 @@ export function scanVerdict(health:ScanHealth|null|undefined,enabled:boolean,arm
  if(health.buyBlock)return {tone:'info',title:'정상 작동 중 · 새 매수는 멈춤',detail:health.buyBlock+' · '+done}
  if(!report)return {tone:'good',title:'정상 작동 중',detail:done+' · 종목별 결과는 다음 검사부터 표시'}
  const met=report.stocks.filter(stock=>stock.outcome==='candidate').length
- return {tone:'good',title:'정상 작동 중',detail:done+' · '+(met?'조건 충족 '+met+'종목, 가격이 더 오르는지 확인':'조건에 맞는 종목이 없어 매수하지 않음')}
+ return {tone:'good',title:'정상 작동 중',detail:done+' · '+(met?'조건 충족 '+met+'종목, 주문 직전 가격 확인':'조건에 맞는 종목이 없어 매수하지 않음')}
 }

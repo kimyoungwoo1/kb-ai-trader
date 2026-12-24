@@ -82,7 +82,7 @@ export function applyCatalystGate(signals: TradeSignal[], snapshot: CatalystSnap
     if (!ready || headline || negativeFiling) {
       blocked++
       return {
-        ...signal, status: '위험 주의' as const, entryTrigger: null, stopReference: null,
+        ...signal, status: '위험 주의' as const, entryTrigger: null, entryCeiling: null, stopReference: null,
         maxQuantity: 0,
         reasons: [...signal.reasons,
           !ready ? '뉴스·공시 검증 불가/미완료 · 신규 매수 보류'

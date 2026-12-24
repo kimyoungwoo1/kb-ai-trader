@@ -34,7 +34,7 @@ globalThis.fetch=async url=>{
 }
 test.beforeEach(()=>{history=bars(5100,2)})
 const scanAt=new Date(now.getTime()-60_000).toISOString()
-const candidate={code:'028670',name:'test',trigger:5140,scanAt}
+const candidate={code:'028670',name:'test',trigger:5140,ceiling:5200,scanAt}
 const snapshot={scan:{checkedAt:scanAt,candidates:[candidate]}}
 const db={
  enabled:true,scanReads:0,row:{state_json:JSON.stringify(snapshot)},owned:[],

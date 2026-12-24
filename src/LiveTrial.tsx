@@ -340,7 +340,7 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
           {health.report.held&&<p className="live-trial-inline-error">{health.report.held} · 이 검사로는 매수하지 않습니다.</p>}
           <ul className="live-log">{health.report.stocks.map(stock=><li key={stock.code} className="live-scan-row">
             <StockName code={stock.code} name={stock.name}/><span className="live-scan-price">{stock.price===null?'-':won(stock.price)}</span>
-            {stock.outcome==='candidate'?<span className="live-log-result is-info">조건 충족 · 검사 후 3분 안에 {won(stock.trigger??0)} 이상이면 주문 직전 검사로 진행</span>
+            {stock.outcome==='candidate'?<span className="live-log-result is-info">조건 충족 · 검사 후 3분 안에 {won(stock.trigger??0)}{stock.ceiling?'~'+won(stock.ceiling):' 이상'}이면 주문 직전 검사로 진행</span>
               :<span className={'live-log-result is-'+(stock.outcome==='missed'?'muted':'warn')}>{stock.reasons.join(' · ')}</span>}
           </li>)}</ul>
         </>}
