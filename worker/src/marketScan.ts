@@ -165,8 +165,17 @@ export async function runMarketScan(db:Db|undefined,post:Post,date=new Date()):P
      (failures.length?' · '+failures.join(', '):'')}
   }
 
+  // News and filings can only remove buy candidates, never add one. Without a candidate they
+  // are skipped: reading them takes most of a scan's CPU, which the Free plan limits per run.
+  const quotedAt=new Date(),quoted=generateTradeSignals(quotes,LIVE_BUY_LIMIT_WON,quotedAt)
+  if(!liveCandidates(quoted,quotedAt.toISOString()).length){
+   const checkedAt=quotedAt.toISOString()
+   if(!await save({scan:{checkedAt,candidates:[]},report:buildScanReport(quotes,quoted,[],checkedAt,null)}))return conflict
+   return {result:'scanned',scanned:quotes.length,message:'시장 정밀검사 '+quotes.length+'종목 · 매수 후보 0종목'+readSpeed(reply.reads)}
+  }
+
   const [disclosures,news]=await Promise.all([
-   Promise.resolve().then(()=>post('/api/market/disclosures',{complete:true})).catch(()=>null),
+   Promise.resolve().then(()=>post('/api/market/disclosures',{complete:true,codes:symbols.map(item=>item.code)})).catch(()=>null),
    Promise.resolve().then(()=>post('/api/market/research',{skip_ai:true})).catch(()=>null),
   ])
   const now=new Date(),checkedAt=now.toISOString()

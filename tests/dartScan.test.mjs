@@ -104,3 +104,23 @@ test('discards partial pages when the first page changes even at the same total'
  assert.ok(next.combined.every(row=>row.rcept_no.startsWith('2:')))
  assert.deepEqual(requested,[1,2,3])
 })
+
+test('a scan receives only its own stocks filings while every filing is still counted', async()=>{
+ const worker=await build({entryPoints:['worker/src/index.ts'],bundle:true,platform:'node',format:'esm',write:false})
+ const {default:api}=await import('data:text/javascript;base64,'+Buffer.from(worker.outputFiles[0].contents).toString('base64'))
+ const oldFetch=globalThis.fetch
+ globalThis.fetch=async url=>{
+  const params=new URL(String(url)).searchParams,today=params.get('bgn_de')===params.get('end_de')
+  return Response.json(today?{status:'000',total_count:3,list:['000270','030200','005930'].map(code=>
+   ({rcept_no:'r'+code,stock_code:code,corp_name:'회사'+code,report_nm:'공시'}))}:{status:'013'})
+ }
+ try{
+  const read=async body=>(await api.fetch(new Request('https://localhost/api/market/disclosures',{method:'POST',
+   headers:{'Content-Type':'application/json',Authorization:'Bearer pass'},body:JSON.stringify(body)}),
+   {DASHBOARD_API_KEY:'pass',DART_API_KEY:'filter-test'})).json()
+  const scan=await read({complete:true,codes:['000270','030200']})
+  assert.deepEqual(scan.disclosures.map(item=>item.stock_code).sort(),['000270','030200'])
+  assert.deepEqual([scan.complete,scan.total_count,scan.fetched_count],[true,3,3])
+  assert.equal((await read({complete:true})).disclosures.length,3)
+ }finally{globalThis.fetch=oldFetch}
+})

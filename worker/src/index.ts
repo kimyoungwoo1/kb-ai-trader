@@ -1074,7 +1074,13 @@ const service = {
     if (url.pathname === "/api/market/disclosures" && request.method === "POST") {
       // Full pagination is used only for trade-risk validation, not ordinary news browsing.
       let fullScan = false;
-      try { const body = await request.clone().json() as { complete?: boolean }; fullScan = body?.complete === true; }
+      // A scan needs only its own stocks' filings; every page is still read and counted.
+      let codes: Set<string> | undefined;
+      try {
+        const body = await request.clone().json() as { complete?: boolean; codes?: unknown };
+        fullScan = body?.complete === true;
+        if (Array.isArray(body?.codes)) codes = new Set(body.codes.map(String));
+      }
       catch { /* legacy empty body */ }
       if (!env.DART_API_KEY) return json({ success: false, stage: "missing_key", message: "DART_API_KEY Secret이 설정되지 않았습니다. OpenDART 인증키를 등록해 주세요." }, 503);
       const now = new Date();
@@ -1097,7 +1103,8 @@ const service = {
       if (fullScan) {
         const scan = await fetchDartScan(env.DART_API_KEY,startDate,endDate,fetchKbObserved,env.PAPER_DB);
         return json({
-          success: true, disclosures: formatDisclosures(scan.combined), total_count: scan.total,
+          success: true, disclosures: formatDisclosures(codes ? scan.combined.filter(item => codes.has(item.stock_code || "")) : scan.combined),
+          total_count: scan.total,
           fetched_count: scan.combined.length, complete: !scan.paginationError,
           pagination_error: scan.paginationError, date_range: startDate + " ~ " + endDate,
           checked_at: new Date().toISOString(), source: "금융감독원 OpenDART 공시검색 API",
