@@ -130,6 +130,38 @@ export const marketRead = async (
 
 type ReadOutcome = { response: Response } | { error: unknown }
 
+/** Asks once more when a read-only quote has not answered within delayMs and uses whichever
+ * answer arrives first. A read that fails sooner is left to the caller's own retry. */
+export async function readWithBackup(
+  read: (signal: AbortSignal) => Promise<Response>, delayMs: number, takeBackup: () => boolean,
+): Promise<{ response: Response; backupWon: boolean }> {
+  const start = (backup: boolean) => {
+    const abort = new AbortController()
+    const outcome: Promise<ReadOutcome> = read(abort.signal).then(response => ({response}), error => ({error}))
+    return {backup, abort, done: outcome.then(value => ({outcome: value, backup}))}
+  }
+  const finish = (result: {outcome: ReadOutcome; backup: boolean}) => {
+    if ('error' in result.outcome) throw result.outcome.error
+    return {response: result.outcome.response, backupWon: result.backup}
+  }
+  const primary = start(false)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const early = await Promise.race([primary.done, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), delayMs) })])
+  clearTimeout(timer)
+  if (early) return finish(early)
+  if (!takeBackup()) return finish(await primary.done)
+  const second = start(true)
+  const first = await Promise.race([primary.done, second.done])
+  const other = first.backup ? primary : second
+  if ('response' in first.outcome && !isKbGatewayFailure(first.outcome.response.status) && first.outcome.response.status !== 404) {
+    other.abort.abort()
+    void other.done.then(({outcome}) => 'response' in outcome ? outcome.response.body?.cancel() : undefined).catch(()=>{})
+    return finish(first)
+  }
+  if ('response' in first.outcome) await first.outcome.response.body?.cancel().catch(()=>{})
+  return finish(await other.done)
+}
+
 async function readHoldingsWithBackup(
   primary: (signal: AbortSignal) => Promise<Response>,
   backup: (signal: AbortSignal) => Promise<Response>,

@@ -429,3 +429,51 @@ test('a scheduled quote-only scan reads 14 quotes and no investor flow; dashboar
   assert.deepEqual(paths.sort(),['ivu10140','ivu10430'])
  }finally{globalThis.fetch=original}
 })
+
+const scanQuotes=(egress,name,list)=>service.fetch(new Request(base.replace('/kb/quotes','/market/investor-flow'),{
+ method:'POST',headers:{Authorization:'Bearer dashboard-pass','Content-Type':'application/json'},
+ body:JSON.stringify({stocks:list,stopOnUpstream:true,quoteOnly:true}),
+}),mkEnv(name),egress,new Map())
+const hangUntilAborted=request=>new Promise((_,reject)=>request.signal.addEventListener('abort',()=>reject(request.signal.reason)))
+test('one hanging quote gets an early backup read instead of blocking the whole scan',async()=>{
+ const original=globalThis.fetch,calls=new Map()
+ let aborted=0
+ globalThis.fetch=async url=>{
+  assert.match(String(url),/\/oauth2\/token$/)
+  return Response.json({dataBody:{access_token:'token',expires_in:3600}})
+ }
+ const list=Array.from({length:14},(_,i)=>({code:String(200000+i),name:'종목'+i}))
+ try{
+  const started=Date.now()
+  const result=await (await scanQuotes({async fetch(request){
+   const code=(await request.clone().json()).dataBody.shrt_cd
+   calls.set(code,(calls.get(code)??0)+1)
+   if(code==='200005'&&calls.get(code)===1){request.signal.addEventListener('abort',()=>aborted++);return hangUntilAborted(request)}
+   return Response.json({dataBody:{now_prc:'12300'}})
+  }},'backup-read',list)).json()
+  assert.notEqual(result.partial,true)
+  assert.equal(result.results.filter(item=>item.price===12300).length,14)
+  assert.ok(Date.now()-started<5_000)
+  assert.equal(calls.get('200005'),2)
+  assert.equal([...calls.values()].reduce((a,b)=>a+b),15)
+  assert.equal(aborted,1)
+  assert.equal(result.reads.backups,1);assert.equal(result.reads.backupWins,1)
+ }finally{globalThis.fetch=original}
+})
+test('backup reads are capped so an outage cannot multiply KB requests',async()=>{
+ const original=globalThis.fetch
+ let seoul=0
+ globalThis.fetch=async url=>{
+  if(String(url).endsWith('/oauth2/token'))return Response.json({dataBody:{access_token:'token',expires_in:3600}})
+  return new Response(null,{status:504})
+ }
+ const list=Array.from({length:6},(_,i)=>({code:String(300000+i),name:'종목'+i}))
+ try{
+  await scanQuotes({async fetch(){
+   seoul++
+   await new Promise(resolve=>setTimeout(resolve,3_200))
+   return new Response(null,{status:502,headers:{'X-KB-Egress-Error':'timeout'}})
+  }},'backup-cap',list)
+  assert.equal(seoul,6+3)
+ }finally{globalThis.fetch=original}
+})

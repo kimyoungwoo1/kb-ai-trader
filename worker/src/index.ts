@@ -8,7 +8,7 @@ import { handleNotifications, publishNotification } from './notifications'
 import { liveTrialApi } from './liveTrial'
 import { getLiveGate, reconcileLiveOrders, cancelStaleLiveOrders } from './liveExecution'
 import { getKbAccessToken, clearKbAccessToken, revokeKbAccessToken, kbBaseUrl, KbAuthError, isKbOpeningWarmup, prepareKbOpeningToken } from './kbToken'
-import {readKbAccountJson,fetchKbObserved,isKbGatewayFailure,isKbReadTransportFailure,accountRead,marketRead,type MarketEgress} from './kbAccountRead'
+import {readKbAccountJson,fetchKbObserved,isKbGatewayFailure,isKbReadTransportFailure,accountRead,marketRead,readWithBackup,type MarketEgress} from './kbAccountRead'
 import {runAccountBatch} from './kbAccountBatch'
 import {accountSnapshots} from './kbAccountSnapshots'
 
@@ -775,11 +775,16 @@ const service = {
         message: error instanceof KbAuthError ? error.message : "KB 인증 실패" }, 502); }
 
       const results: Array<{price:number|null; [key:string]:unknown}> = [];
+      const readSummary = () => {
+        const sorted = [...reads.durations].sort((a, b) => a - b);
+        return sorted.length ? {typicalMs: sorted[Math.floor(sorted.length / 2)], slowestMs: sorted[sorted.length - 1],
+          backups: reads.backups, backupWins: reads.backupWins} : undefined;
+      };
       const unavailable = (message: string, status?: number) => {
         if (![401, 403, 429].includes(status ?? 0) &&
             results.some(item => (item.price !== null && Number.isFinite(item.price) && item.price > 0) ||
               (scheduledScan && item.investorReceivedAt !== undefined))) {
-          return json({ success: true, partial: true, results, message });
+          return json({ success: true, partial: true, results, message, reads: readSummary() });
         }
         return json({ success: false, stage: "kb_upstream", message }, 502);
       };
@@ -788,6 +793,11 @@ const service = {
       // batch may recover one more failed read only after a successful read,
       // so a slow quote cannot consume all recovery capacity for investor flow.
       let retriesLeft = input.stopOnUpstream === true ? 1 : 0;
+      // Most reads answer quickly while a single one hangs until its timeout, so a slow
+      // quote gets a second request early. The cap protects the Free-plan request budget.
+      let backupsLeft = quoteOnly && marketEgress ? 3 : 0;
+      const backupDelay = 3_000;
+      const reads = {durations: [] as number[], backups: 0, backupWins: 0};
       let extraRetryGranted = false;
       const noteScanSuccess = () => {
         if (scheduledScan && !extraRetryGranted) {
@@ -822,7 +832,23 @@ const service = {
           const kbTimeout = timeout(limit);
           // Give the binding time to return the KB timeout result within the scan deadline.
           const bindingGrace = Math.min(1_000, Math.max(0, scanDeadline-Date.now()-kbTimeout));
-          const response = await marketRead(endpoint, init, {requestId,attempt}, kbTimeout, marketEgress, bindingGrace);
+          let response: Response;
+          if (quoteOnly && attempt === 1) {
+            const startedAt = Date.now();
+            const result = await readWithBackup(signal => marketRead(endpoint, {...init,signal},
+              {requestId: Date.now() - startedAt < backupDelay ? requestId : crypto.randomUUID(),attempt},
+              timeout(limit), marketEgress, bindingGrace), backupDelay, () => {
+              if (abortScan || backupsLeft <= 0 || scanDeadline - Date.now() < 2_000) return false;
+              backupsLeft--;
+              reads.backups++;
+              return true;
+            });
+            response = result.response;
+            if (response.ok) {
+              reads.durations.push(Date.now() - startedAt);
+              if (result.backupWon) reads.backupWins++;
+            }
+          } else response = await marketRead(endpoint, init, {requestId,attempt}, kbTimeout, marketEgress, bindingGrace);
           if (!response.ok || input.stopOnUpstream !== true) return {response};
           try {
             const data = await response.json() as any;
@@ -1042,7 +1068,7 @@ const service = {
       }
       if(scheduledScan)console.log(JSON.stringify({event:'kb_scan_cache',requested:stocks.length,reused_reads:reusedScanReads}));
       if (skippedMessage) return unavailable(skippedMessage);
-      return json({ success: true, api: ["IVU10140", "IVU10430"], requested: stocks.length, results, checked_at: new Date().toISOString(), period: "최근 7일" });
+      return json({ success: true, api: ["IVU10140", "IVU10430"], requested: stocks.length, results, reads: readSummary(), checked_at: new Date().toISOString(), period: "최근 7일" });
     }
 
     if (url.pathname === "/api/market/disclosures" && request.method === "POST") {

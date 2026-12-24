@@ -76,6 +76,13 @@ function dartFailure(reply:any):string{
   return '공시 '+reply.fetched_count+'/'+reply.total_count+'건 수집'
  return ''
 }
+/** Shows on the live screen whether KB itself is slow and whether the backup reads help. */
+function readSpeed(reads:any):string{
+ if(!Number.isFinite(reads?.typicalMs)||!Number.isFinite(reads?.slowestMs))return ''
+ const seconds=(ms:number)=>(ms/1000).toFixed(1)+'초'
+ return ' · KB 응답 보통 '+seconds(reads.typicalMs)+', 최대 '+seconds(reads.slowestMs)+
+  (reads.backups>0?' · 예비 조회 '+reads.backups+'회 중 '+reads.backupWins+'회 성공':'')
+}
 const fresh=(time:unknown)=>typeof time==='number'&&Date.now()-time>=0&&Date.now()-time<PROGRESS_MS
 const quoteReady=(quote:any)=>!quote.quoteError&&Number.isFinite(quote.price)&&quote.price>0&&
  (quote.quoteReceivedAt===undefined||fresh(quote.quoteReceivedAt))
@@ -154,7 +161,7 @@ export async function runMarketScan(db:Db|undefined,post:Post,date=new Date()):P
    // KB is responding: resume the missing reads before the successful ones expire.
    if(!await save({progress,retryAfterSlot:slot+1}))return conflict
    return {result:'scanned',partial:true,scanned:symbols.length,
-    message:'정밀검사 '+(symbols.length-missing.length)+'/'+symbols.length+'종목 완료 · 신규 매수 보류'+
+    message:'정밀검사 '+(symbols.length-missing.length)+'/'+symbols.length+'종목 완료 · 신규 매수 보류'+readSpeed(reply.reads)+
      (failures.length?' · '+failures.join(', '):'')}
   }
 
@@ -183,7 +190,7 @@ export async function runMarketScan(db:Db|undefined,post:Post,date=new Date()):P
   const report=buildScanReport(quotes,signals,candidates,checkedAt,newsSources>0?null:'뉴스 확인 불가')
   if(!await save({scan:{checkedAt,candidates},report}))return conflict
   return {result:'scanned',scanned:quotes.length,
-   message:'시장 정밀검사 '+quotes.length+'종목 · '+(newsSources>0?'매수 후보 '+candidates.length+'종목':'뉴스 확인 불가 · 신규 매수 보류')}
+   message:'시장 정밀검사 '+quotes.length+'종목 · '+(newsSources>0?'매수 후보 '+candidates.length+'종목':'뉴스 확인 불가 · 신규 매수 보류')+readSpeed(reply.reads)}
  }catch(error){
   const detail=(error instanceof Error?error.message:'매수 후보 검사 실패').slice(0,150)
   // Only a KB outage is retried early; other failures wait for the next scheduled scan.
