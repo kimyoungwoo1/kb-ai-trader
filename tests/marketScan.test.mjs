@@ -98,6 +98,30 @@ test('a KB outage backs off for two minutes; other failures wait for the next sc
  assert.equal((await runMarketScan(db,lost.post,at(6))).result,'idle')
  assert.equal(await readLiveScan(db),null)
 })
+test('without a buy candidate news and filings are skipped and the scan still completes',async ctx=>{
+ useClock(ctx,start)
+ const weak=body=>({success:true,results:body.stocks.map(item=>stock(item.code,{changeRate:0.1}))})
+ const db=makeDb(),market=replies({'/api/market/investor-flow':weak})
+ const outcome=await runMarketScan(db,market.post,start)
+ assert.equal(outcome.result,'scanned');assert.ok(!outcome.partial)
+ assert.match(outcome.message,/매수 후보 0종목/)
+ assert.deepEqual(market.paths().filter(path=>/disclosures|research/.test(path)),[])
+ assert.deepEqual((await readLiveScan(db)).candidates,[])
+ const report=await readScanReport(db)
+ assert.equal(report.held,null)
+ assert.ok(report.stocks.every(item=>item.outcome==='missed'))
+})
+test('a buy candidate is still checked against news and the filings of every scanned stock',async ctx=>{
+ useClock(ctx,start)
+ const one=body=>({success:true,results:body.stocks.map(item=>stock(item.code,item.code==='000270'?{}:{changeRate:0.1}))})
+ const bad={company:'종목000270',stock_code:'000270',title:'유상증자 결정',date:'20261223',receipt_no:'1',link:''}
+ const db=makeDb(),market=replies({'/api/market/investor-flow':one,
+  '/api/market/disclosures':()=>({success:true,complete:true,total_count:1,disclosures:[bad]})})
+ await runMarketScan(db,market.post,start)
+ assert.deepEqual(market.calls.find(call=>call.path==='/api/market/disclosures').body,{complete:true,codes:['000270','030200']})
+ assert.ok(market.paths().includes('/api/market/research'))
+ assert.deepEqual((await readLiveScan(db)).candidates,[])
+})
 test('unverified news or disclosures never produce buy candidates',async ctx=>{
  useClock(ctx,start)
  for(const overrides of [
