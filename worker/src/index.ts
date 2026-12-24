@@ -1031,6 +1031,13 @@ const service = {
         const outcomes: Array<Awaited<ReturnType<typeof readStock>> | undefined> = [];
         let nextStock = 0;
         let stop = false;
+        // Single quotes hang while the rest answer quickly, possibly because KB drops bursts.
+        let nextStart = 0;
+        const paceQuote = async () => {
+          const now = Date.now(), startAt = Math.max(now, nextStart);
+          nextStart = startAt + 400;
+          if (startAt > now) await new Promise(resolve => setTimeout(resolve, startAt - now));
+        };
         const readRemaining = async () => {
           while (!abortScan && !stop && nextStock < stocks.length) {
             if (Date.now() >= scanDeadline) {
@@ -1038,6 +1045,7 @@ const service = {
               return;
             }
             const index = nextStock++;
+            if (quoteOnly) await paceQuote();
             const outcome = await readStock(stocks[index]);
             outcomes[index] = outcome;
             if (outcome.failure || outcome.stopAfterStock) stop = true;

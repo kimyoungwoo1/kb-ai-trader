@@ -438,6 +438,7 @@ const hangUntilAborted=request=>new Promise((_,reject)=>request.signal.addEventL
 test('one hanging quote gets an early backup read instead of blocking the whole scan',async()=>{
  const original=globalThis.fetch,calls=new Map()
  let aborted=0
+ const starts=[]
  globalThis.fetch=async url=>{
   assert.match(String(url),/\/oauth2\/token$/)
   return Response.json({dataBody:{access_token:'token',expires_in:3600}})
@@ -448,12 +449,15 @@ test('one hanging quote gets an early backup read instead of blocking the whole 
   const result=await (await scanQuotes({async fetch(request){
    const code=(await request.clone().json()).dataBody.shrt_cd
    calls.set(code,(calls.get(code)??0)+1)
+   if(calls.get(code)===1)starts.push(Date.now())
    if(code==='200005'&&calls.get(code)===1){request.signal.addEventListener('abort',()=>aborted++);return hangUntilAborted(request)}
    return Response.json({dataBody:{now_prc:'12300'}})
   }},'backup-read',list)).json()
   assert.notEqual(result.partial,true)
   assert.equal(result.results.filter(item=>item.price===12300).length,14)
-  assert.ok(Date.now()-started<5_000)
+  // Well before the eight-second timeout of the hanging read.
+  assert.ok(Date.now()-started<7_500)
+  assert.ok(starts.every((at,i)=>i===0||at-starts[i-1]>=350),'quotes are spaced out instead of sent in a burst')
   assert.equal(calls.get('200005'),2)
   assert.equal([...calls.values()].reduce((a,b)=>a+b),15)
   assert.equal(aborted,1)

@@ -66,7 +66,7 @@ test('scans start every five minutes and never twice for one minute',async ctx=>
  assert.equal((await runMarketScan(db,market.post,at(5))).result,'duplicate')
  assert.equal(market.paths().filter(path=>path==='/api/market/discover').length,1)
 })
-test('a partial scan clears old candidates and resumes only the missing reads',async ctx=>{
+test('a partial scan judges the stocks it could read and resumes only the missing reads',async ctx=>{
  useClock(ctx,start)
  const db=makeDb()
  await runMarketScan(db,replies().post,start)
@@ -76,8 +76,12 @@ test('a partial scan clears old candidates and resumes only the missing reads',a
  const partial=await runMarketScan(db,broken.post,at(5))
  assert.equal(partial.partial,true)
  assert.match(partial.message,/1\/2종목.*030200 시세 HTTP 522/)
- assert.equal(await readLiveScan(db),null)
- assert.ok(!broken.paths().includes('/api/market/disclosures'))
+ assert.match(partial.message,/매수 후보 1종목/)
+ const early=await readLiveScan(db)
+ assert.deepEqual(early.candidates.map(item=>item.code),['000270'])
+ assert.equal(early.checkedAt,at(5).toISOString())
+ assert.ok(broken.paths().includes('/api/market/disclosures'))
+ assert.deepEqual((await readScanReport(db)).stocks.map(item=>[item.code,item.outcome]),[['000270','candidate'],['030200','no_data']])
  ctx.mock.timers.setTime(at(6).getTime())
  const resumed=replies()
  assert.equal((await runMarketScan(db,resumed.post,at(6))).result,'scanned')
@@ -85,6 +89,32 @@ test('a partial scan clears old candidates and resumes only the missing reads',a
  const [flow]=resumed.calls.filter(call=>call.path==='/api/market/investor-flow')
  assert.deepEqual(flow.body.stocks.map(item=>item.code),['030200'])
  assert.equal((await readLiveScan(db)).candidates.length,2)
+})
+test('candidates of a partial scan survive a failed retry but keep their original expiry',async ctx=>{
+ useClock(ctx,start)
+ const db=makeDb()
+ const half=replies({'/api/market/investor-flow':()=>({success:true,partial:true,results:[
+  stock('000270'),stock('030200',{price:null,quoteError:'KB 현재가 타임아웃',quoteReceivedAt:undefined})]})})
+ await runMarketScan(db,half.post,start)
+ ctx.mock.timers.setTime(at(1).getTime())
+ const down=replies({'/api/market/investor-flow':()=>{throw new KbWatchUnavailable('KB 현재가 타임아웃')}})
+ assert.equal((await runMarketScan(db,down.post,at(1))).result,'error')
+ const kept=await readLiveScan(db)
+ assert.deepEqual(kept.candidates.map(item=>item.code),['000270'])
+ assert.equal(kept.checkedAt,start.toISOString())
+})
+test('a partial scan still needs verified news and filings, and at least one quote',async ctx=>{
+ useClock(ctx,start)
+ const flow={'/api/market/investor-flow':()=>({success:true,partial:true,results:[
+  stock('000270'),stock('030200',{price:null,quoteError:'KB 현재가 타임아웃',quoteReceivedAt:undefined})]})}
+ const db=makeDb()
+ await runMarketScan(db,replies({...flow,'/api/market/research':()=>{throw Error('down')}}).post,start)
+ assert.equal(await readLiveScan(db),null)
+ const none=makeDb(),old={quoteReceivedAt:start.getTime()-600_000}
+ const outcome=await runMarketScan(none,replies({'/api/market/investor-flow':body=>({success:true,partial:true,
+  results:body.stocks.map(item=>stock(item.code,old))})}).post,start)
+ assert.match(outcome.message,/0\/2종목 완료 · 신규 매수 보류/)
+ assert.equal(await readLiveScan(none),null)
 })
 test('a KB outage backs off for two minutes; other failures wait for the next schedule',async ctx=>{
  useClock(ctx,start)

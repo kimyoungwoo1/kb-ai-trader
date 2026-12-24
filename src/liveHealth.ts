@@ -25,8 +25,13 @@ export function scanVerdict(health:ScanHealth|null|undefined,enabled:boolean,arm
    detail:health.lastRunAt?'마지막 기록이 '+ago(age(health.lastRunAt))+'입니다. 원래는 1분마다 기록됩니다.':'오늘 서버 기록이 없습니다. 원래는 1분마다 기록됩니다.'}
  const report=health.report,problem=health.problem
  // A newer hold or failure means the latest attempt cannot lead to a buy.
- if(problem&&(!health.lastCompleteAt||problem.at>health.lastCompleteAt))
+ if(problem&&(!health.lastCompleteAt||problem.at>health.lastCompleteAt)){
+  // Stocks without a quote are asked again a minute later; the others are already judged.
+  if(/정밀검사 \d+\/\d+종목 완료 · 매수 후보/.test(problem.message))return health.buyBlock
+   ?{tone:'info',title:'정상 작동 중 · 새 매수는 멈춤',detail:health.buyBlock+' · '+problem.message}
+   :{tone:'good',title:'정상 작동 중 · 일부 종목은 다시 확인 중',detail:problem.message}
   return {tone:'warn',title:'작동 중 · 최근 검사로는 매수 보류',detail:problem.message}
+ }
  if(!health.lastCompleteAt)return sinceOpen>SCAN_STALE_MS
   ?{tone:'warn',title:'작동 중 · 아직 완료된 검사 없음',detail:'켠 직후라면 5분 안에 첫 검사가 시작됩니다.'}
   :{tone:'info',title:'작동 중 · 첫 검사 대기',detail:'매수 후보 검사는 5분마다 시작됩니다.'}

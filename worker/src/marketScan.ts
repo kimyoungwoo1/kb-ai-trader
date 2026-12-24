@@ -129,11 +129,12 @@ export async function runMarketScan(db:Db|undefined,post:Post,date=new Date()):P
   return (saved.meta?.changes??0)===1
  }
  const conflict:ScanOutcome={result:'busy',message:'검사 상태 변경 경합 · 후보 반영 안 함',scanned:0}
- let progress:ScanProgress|undefined
+ let progress:ScanProgress|undefined,resuming=false
  try{
   const saved=state.progress
   const resumed=state.retryAfterSlot!==undefined&&saved&&date.getTime()>=saved.startedAt&&
    date.getTime()-saved.startedAt<PROGRESS_MS?saved:undefined
+  resuming=!!resumed
   const symbols=resumed?.symbols??await discoverSymbols(db,post,slot,date)
   if(!symbols.length)return await save({})?{result:'idle',message:'검사할 시장 후보 없음',scanned:0}:conflict
   const known=new Map<string,any>((resumed?.quotes??[]).map(quote=>[quote.code,quote]))
@@ -150,28 +151,34 @@ export async function runMarketScan(db:Db|undefined,post:Post,date=new Date()):P
   if(!quotes.some(quote=>Number.isFinite(quote.price)&&quote.price>0))throw new KbWatchUnavailable('정밀 시세에 유효한 가격 없음')
 
   const missing=symbols.filter(symbol=>!complete(known.get(symbol.code)))
-  if(reply.partial===true||missing.length){
-   const failures=missing.map(symbol=>{
-    const item=reply.results.find((result:any)=>result.code===symbol.code)??known.get(symbol.code)
-    if(!item)return symbol.code+' 미조회'
-    return symbol.code+' '+[!quoteReady(item)&&'시세 '+failureLabel(item,'quoteError'),
-     !flowReady(item)&&'수급 '+failureLabel(item,'investorError')].filter(Boolean).join('/')
-   })
-   if(failures.length)console.log(JSON.stringify({event:'kb_scan_incomplete',slot,failures}))
-   // KB is responding: resume the missing reads before the successful ones expire.
-   if(!await save({progress,retryAfterSlot:slot+1}))return conflict
-   return {result:'scanned',partial:true,scanned:symbols.length,
-    message:'정밀검사 '+(symbols.length-missing.length)+'/'+symbols.length+'종목 완료 · 신규 매수 보류'+readSpeed(reply.reads)+
-     (failures.length?' · '+failures.join(', '):'')}
-  }
+  const incomplete=reply.partial===true||missing.length>0
+  const failures=missing.map(symbol=>{
+   const item=reply.results.find((result:any)=>result.code===symbol.code)??known.get(symbol.code)
+   if(!item)return symbol.code+' 미조회'
+   return symbol.code+' '+[!quoteReady(item)&&'시세 '+failureLabel(item,'quoteError'),
+    !flowReady(item)&&'수급 '+failureLabel(item,'investorError')].filter(Boolean).join('/')
+  })
+  if(failures.length)console.log(JSON.stringify({event:'kb_scan_incomplete',slot,failures}))
+  // KB is responding: resume the missing reads before the successful ones expire.
+  const next:ScanState=incomplete?{progress,retryAfterSlot:slot+1}:{}
+  const waiting=failures.length?' · '+failures.join(', '):''
+  if(incomplete&&missing.length===symbols.length)return await save(next)?{result:'scanned',partial:true,scanned:symbols.length,
+   message:'정밀검사 0/'+symbols.length+'종목 완료 · 신규 매수 보류'+readSpeed(reply.reads)+waiting}:conflict
+  // Every buy condition concerns one stock only, so a missing quote holds back that stock and no other.
+  const unread=new Set(missing.map(symbol=>symbol.code))
+  const judged=symbols.map(symbol=>unread.has(symbol.code)
+   ?{...symbol,price:null,changeRate:null,volume:null,investor:null,quoteError:'시세 미확인'}:known.get(symbol.code))
+  const summary=(found:string)=>(incomplete?'정밀검사 '+(symbols.length-missing.length)+'/'+symbols.length+'종목 완료':'시장 정밀검사 '+symbols.length+'종목')+
+   ' · '+found+readSpeed(reply.reads)+waiting
+  const scanned={result:'scanned' as const,scanned:symbols.length,...(incomplete?{partial:true}:{})}
 
   // News and filings can only remove buy candidates, never add one. Without a candidate they
   // are skipped: reading them takes most of a scan's CPU, which the Free plan limits per run.
-  const quotedAt=new Date(),quoted=generateTradeSignals(quotes,LIVE_BUY_LIMIT_WON,quotedAt)
+  const quotedAt=new Date(),quoted=generateTradeSignals(judged,LIVE_BUY_LIMIT_WON,quotedAt)
   if(!liveCandidates(quoted,quotedAt.toISOString()).length){
    const checkedAt=quotedAt.toISOString()
-   if(!await save({scan:{checkedAt,candidates:[]},report:buildScanReport(quotes,quoted,[],checkedAt,null)}))return conflict
-   return {result:'scanned',scanned:quotes.length,message:'시장 정밀검사 '+quotes.length+'종목 · 매수 후보 0종목'+readSpeed(reply.reads)}
+   if(!await save({...next,scan:{checkedAt,candidates:[]},report:buildScanReport(judged,quoted,[],checkedAt,null)}))return conflict
+   return {...scanned,message:summary('매수 후보 0종목')}
   }
 
   const [disclosures,news]=await Promise.all([
@@ -183,7 +190,7 @@ export async function runMarketScan(db:Db|undefined,post:Post,date=new Date()):P
   if(!dartReady||news?.success!==true){
    const detail=dartReady?'':dartFailure(disclosures)
    const reason=dartReady?'뉴스 검증 미완료':'공시 검증 미완료'+(detail?' ('+detail+')':'')
-   if(!await save({report:buildScanReport(quotes,[],[],checkedAt,reason)}))return conflict
+   if(!await save({...next,report:buildScanReport(judged,[],[],checkedAt,reason)}))return conflict
    return {result:'scanned',partial:true,scanned:symbols.length,message:reason+' · 신규 매수 보류'}
   }
   const newsSources=(Array.isArray(news.diagnostics)?news.diagnostics:[])
@@ -194,17 +201,17 @@ export async function runMarketScan(db:Db|undefined,post:Post,date=new Date()):P
    disclosures:Array.isArray(disclosures.disclosures)?disclosures.disclosures:[],
    newsSources,dartReported:Number(disclosures.total_count)||0,message:'서버 뉴스·공시 확인',
   }
-  const signals=applyCatalystGate(generateTradeSignals(quotes,LIVE_BUY_LIMIT_WON,now),catalyst,now).signals
+  const signals=applyCatalystGate(generateTradeSignals(judged,LIVE_BUY_LIMIT_WON,now),catalyst,now).signals
   const candidates=liveCandidates(signals,checkedAt)
-  const report=buildScanReport(quotes,signals,candidates,checkedAt,newsSources>0?null:'뉴스 확인 불가')
-  if(!await save({scan:{checkedAt,candidates},report}))return conflict
-  return {result:'scanned',scanned:quotes.length,
-   message:'시장 정밀검사 '+quotes.length+'종목 · '+(newsSources>0?'매수 후보 '+candidates.length+'종목':'뉴스 확인 불가 · 신규 매수 보류')+readSpeed(reply.reads)}
+  const report=buildScanReport(judged,signals,candidates,checkedAt,newsSources>0?null:'뉴스 확인 불가')
+  if(!await save({...next,scan:{checkedAt,candidates},report}))return conflict
+  return {...scanned,message:summary(newsSources>0?'매수 후보 '+candidates.length+'종목':'뉴스 확인 불가 · 신규 매수 보류')}
  }catch(error){
   const detail=(error instanceof Error?error.message:'매수 후보 검사 실패').slice(0,150)
   // Only a KB outage is retried early; other failures wait for the next scheduled scan.
   const retry=error instanceof KbWatchUnavailable
-  await save(retry?{progress,retryAfterSlot:slot+2}:{}).catch(()=>false)
+  // Failing to read the missing stocks says nothing against candidates already verified; they still expire on time.
+  await save(retry?{...(resuming&&state.scan?{scan:state.scan}:{}),progress,retryAfterSlot:slot+2}:{}).catch(()=>false)
   return {result:'error',message:(retry?'KB 조회 실패 · ':'')+detail,scanned:0}
  }
 }
