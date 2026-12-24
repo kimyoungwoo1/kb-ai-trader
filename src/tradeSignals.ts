@@ -3,6 +3,7 @@ export type SignalInput = {
   name: string
   price: number | null
   changeRate: number | string | null
+  previousClose?: number | null
   volume: number | string | null
   previousVolume?: number | null
   openPrice?: number | null
@@ -28,7 +29,9 @@ export type TradeSignal = {
   foreignToday: number | null
   foreignPositiveDays: number
   flowReliable: boolean
+  /** Buy only while the price stays inside this band: still recovered, not yet risen. */
   entryTrigger: number | null
+  entryCeiling: number | null
   stopReference: number | null
   maxQuantity: number
   reasons: string[]
@@ -40,6 +43,23 @@ const numeric = (value: unknown): number | null => {
   return Number.isFinite(result) ? result : null
 }
 
+/** Buys a stock that dipped today and recovered, instead of one that is already rising. */
+export const DIP_ENTRY = {
+  minRatePct: -3, maxRatePct: 1, // change from the previous close, both exclusive
+  lowRatio: 0.985, // today's low against the previous close
+  averageRatio: 1.002, // price against today's average traded price
+}
+
+/** Derived from the change rate when KB omits the close. If a fall ever came without its minus
+ * sign, the derived close would be too low, which only makes the buy rule stricter. */
+export function previousCloseOf(stock: SignalInput): number | null {
+  const reported = numeric(stock.previousClose)
+  if (reported !== null && reported > 0) return reported
+  const price = numeric(stock.price)
+  const rate = numeric(stock.changeRate)
+  return price !== null && price > 0 && rate !== null && rate > -100 ? price / (1 + rate / 100) : null
+}
+
 export function generateTradeSignals(stocks: SignalInput[], maxPositionWon = 200000, now = new Date()): TradeSignal[] {
   const kst = new Date(now.getTime() + 9 * 60 * 60 * 1000)
   const minutes = kst.getUTCHours() * 60 + kst.getUTCMinutes()
@@ -48,7 +68,8 @@ export function generateTradeSignals(stocks: SignalInput[], maxPositionWon = 200
   const isAfterClose = minutes >= 930
   return stocks.map(stock => {
     const price = numeric(stock.price)
-    const rate = numeric(stock.changeRate)
+    const previousClose = previousCloseOf(stock)
+    const rate = price !== null && previousClose !== null ? (price / previousClose - 1) * 100 : null
     const volume = numeric(stock.volume)
     const open = numeric(stock.openPrice)
     const high = numeric(stock.highPrice)
@@ -82,25 +103,22 @@ export function generateTradeSignals(stocks: SignalInput[], maxPositionWon = 200
 
     const reasons: string[] = []
     let score = 0
-    const complete = price !== null && price > 0 && rate !== null && volume !== null
+    const complete = price !== null && price > 0 && previousClose !== null && rate !== null && volume !== null
       && open !== null && open > 0 && high !== null && low !== null
       && high >= low && high >= price && low <= price
       && vwap !== null && vwap > 0 && tradeValue !== null && tradeValue > 0
     if (!complete || stock.quoteError) {
       reasons.push('가격·장중 범위·평균체결가·거래대금 일부 누락: 매매 판단 보류')
     } else {
-      if (rate <= -3) { score -= 3; reasons.push('당일 낙폭 3% 이상: 반등 확인 필요') }
+      if (rate <= DIP_ENTRY.minRatePct) { score -= 3; reasons.push('당일 낙폭 3% 이상: 하락 위험') }
       else if (rate >= 7) { score -= 3; reasons.push('당일 급등: 추격 진입 위험') }
-      else if (rate >= 0.7 && rate <= 4.5) { score += 1; reasons.push('전일 종가 대비 완만한 상승(+0.7~4.5%)') }
-      else reasons.push('당일 등락률 상승 조건 미달')
+      else if (rate < DIP_ENTRY.maxRatePct) { score += 1; reasons.push('전일 종가 대비 상승률 1% 미만: 추격 매수 아님') }
+      else reasons.push('전일 종가 대비 이미 1% 이상 상승')
 
-      if (price >= open * 1.003) { score += 1; reasons.push('현재가가 시가 대비 0.3% 이상 높음') }
-      else reasons.push('시가 대비 상승 확인되지 않음')
-      if (price >= vwap * 1.002) { score += 1; reasons.push('현재가가 당일 평균 체결가를 0.2% 이상 상회') }
-      else reasons.push('평균 체결가 대비 우위 미확인')
-      if (high > low && (price - low) / (high - low) >= 0.70) {
-        score += 1; reasons.push('현재가가 당일 가격 범위의 상위 30%에 위치')
-      } else reasons.push('당일 가격 범위 상단 유지 미확인')
+      if (low <= previousClose * DIP_ENTRY.lowRatio) { score += 1; reasons.push('당일 저가가 전일 종가보다 1.5% 이상 낮음') }
+      else reasons.push('당일 1.5% 이상 눌림 없음')
+      if (price >= vwap * DIP_ENTRY.averageRatio) { score += 1; reasons.push('현재가가 당일 평균 체결가를 0.2% 이상 상회') }
+      else reasons.push('평균 체결가 회복 미확인')
       if (tradeValue >= 3_000_000_000 && volume >= 20_000) {
         score += 1; reasons.push('거래대금 추정 30억원 이상 · 누적 거래량 2만주 이상')
       } else reasons.push('거래 유동성 조건 미달')
@@ -114,21 +132,20 @@ export function generateTradeSignals(stocks: SignalInput[], maxPositionWon = 200
       } else if (foreignToday !== null && foreignToday < 0) reasons.push('외국인 순매도: 추가 관찰 필요')
     }
 
-    // 4 independent price/liquidity checks are required. Flow is optional and never
-    // compensates for missing quote fields or an excessive one-day price move.
-    const unsafeMove = rate !== null && (rate <= -3 || rate >= 7)
-    const priceChecks = complete && rate! >= 0.7 && rate! <= 4.5
-      && price! >= open! * 1.003 && price! >= vwap! * 1.002
-      && high! > low! && (price! - low!) / (high! - low!) >= 0.70
+    // Every price/liquidity check is required. Flow only affects the order of candidates.
+    const unsafeMove = rate !== null && (rate <= DIP_ENTRY.minRatePct || rate >= 7)
+    const priceChecks = complete && rate! < DIP_ENTRY.maxRatePct
+      && low! <= previousClose! * DIP_ENTRY.lowRatio && price! >= vwap! * DIP_ENTRY.averageRatio
       && tradeValue! >= 3_000_000_000 && volume! >= 20_000
     const status: TradeSignal['status'] = !complete || stock.quoteError ? '데이터 부족'
-      : unsafeMove ? '위험 주의' : priceChecks && score >= 5 ? '관찰 후보' : '조건 미충족'
-    const entryTrigger = status === '관찰 후보' && price !== null ? Math.ceil(price * 1.005) : null
+      : unsafeMove ? '위험 주의' : priceChecks ? '관찰 후보' : '조건 미충족'
+    const entryTrigger = status === '관찰 후보' && price !== null ? Math.ceil(vwap! * DIP_ENTRY.averageRatio) : null
+    const entryCeiling = entryTrigger !== null ? Math.ceil(previousClose! * (1 + DIP_ENTRY.maxRatePct / 100)) - 1 : null
     const stopReference = entryTrigger !== null ? Math.floor(entryTrigger * 0.97) : null
     const maxQuantity = entryTrigger !== null ? Math.floor(maxPositionWon / entryTrigger) : 0
-    if (entryTrigger !== null) reasons.push('진입 +0.5% / 손절 -3%는 참고값 (호가단위·체결불확실성 주의)')
+    if (entryTrigger !== null) reasons.push('평균 체결가 +0.2% 이상에서 진입 / 손절 -3%는 참고값 (호가단위·체결불확실성 주의)')
     if (entryTrigger !== null && maxQuantity === 0) reasons.push('매수 한도에서 1주 매수 불가')
     return { code: stock.code, name: stock.name, status, score, price, volumeRatio, volumePaceEstimate,
-      foreignToday, foreignPositiveDays, flowReliable, entryTrigger, stopReference, maxQuantity, reasons }
+      foreignToday, foreignPositiveDays, flowReliable, entryTrigger, entryCeiling, stopReference, maxQuantity, reasons }
   }).sort((a, b) => b.score - a.score)
 }

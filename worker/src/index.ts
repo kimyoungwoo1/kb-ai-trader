@@ -1004,6 +1004,7 @@ const service = {
           code: stock.code,
           name: quote?.is_nm || quote?.hts_kor_is_nm || stock.name || stock.code,
           price: rawPrice,
+          previousClose,
           change,
           changeRate,
           volume,

@@ -1,4 +1,4 @@
-import type {SignalInput,TradeSignal} from '../../src/tradeSignals'
+import {DIP_ENTRY,previousCloseOf,type SignalInput,type TradeSignal} from '../../src/tradeSignals'
 import type {ScanHealth,ScanReport,ScanReportStock} from '../../src/liveHealth'
 import type {Pending} from './liveCandidates'
 
@@ -16,17 +16,16 @@ const signed=(value:number)=>(value>0?'+':'')+value.toFixed(1)+'%'
 
 /** Null when the quote is incomplete; otherwise every unmet buy condition with its measured value. */
 export function missedChecks(stock:SignalInput):string[]|null{
- const [price,rate,volume,open,high,low,average,value]=[stock.price,stock.changeRate,stock.volume,stock.openPrice,
+ const [price,volume,open,high,low,average,value]=[stock.price,stock.volume,stock.openPrice,
   stock.highPrice,stock.lowPrice,stock.averagePrice,stock.tradeValue].map(numeric)
- if(stock.quoteError||price===null||price<=0||rate===null||volume===null||open===null||open<=0||high===null||low===null||
+ const previousClose=previousCloseOf(stock)
+ if(stock.quoteError||price===null||price<=0||previousClose===null||volume===null||open===null||open<=0||high===null||low===null||
   high<low||high<price||low>price||average===null||average<=0||value===null||value<=0)return null
- const missed:string[]=[]
- if(rate<0.7)missed.push('전일 대비 '+signed(rate)+' (+0.7% 이상 필요)')
- else if(rate>4.5)missed.push('전일 대비 '+signed(rate)+' (+4.5% 이하 필요)')
- if(price<open*1.003)missed.push('시가 대비 '+signed((price/open-1)*100)+' (+0.3% 이상 필요)')
- if(price<average*1.002)missed.push('평균 체결가 대비 '+signed((price/average-1)*100)+' (+0.2% 이상 필요)')
- if(!(high>low&&(price-low)/(high-low)>=0.70))
-  missed.push(high>low?'오늘 가격 범위의 '+Math.floor((price-low)/(high-low)*100)+'% 위치 (70% 이상 필요)':'오늘 가격 변동 없음')
+ const missed:string[]=[],rate=(price/previousClose-1)*100
+ if(rate<=DIP_ENTRY.minRatePct)missed.push('전일 대비 '+signed(rate)+' (-3%보다 덜 빠져야 함)')
+ else if(rate>=DIP_ENTRY.maxRatePct)missed.push('전일 대비 '+signed(rate)+' (+1% 미만 필요)')
+ if(low>previousClose*DIP_ENTRY.lowRatio)missed.push('오늘 저가 전일 대비 '+signed((low/previousClose-1)*100)+' (-1.5% 이하로 눌린 적 필요)')
+ if(price<average*DIP_ENTRY.averageRatio)missed.push('평균 체결가 대비 '+signed((price/average-1)*100)+' (+0.2% 이상 필요)')
  if(value<3_000_000_000)missed.push('거래대금 '+Math.floor(value/100_000_000)+'억원 (30억원 이상 필요)')
  if(volume<20_000)missed.push('거래량 '+volume.toLocaleString('ko-KR')+'주 (2만주 이상 필요)')
  return missed
@@ -34,10 +33,10 @@ export function missedChecks(stock:SignalInput):string[]|null{
 
 function buildReport(quotes:SignalInput[],signals:TradeSignal[],candidates:Pending[],checkedAt:string,held:string|null):ScanReport{
  const status=new Map(signals.map(signal=>[signal.code,signal.status]))
- const triggers=new Map(candidates.map(item=>[item.code,item.trigger]))
+ const bands=new Map(candidates.map(item=>[item.code,item]))
  const rank={candidate:0,blocked:1,missed:2,no_data:3}
  const stocks=quotes.map((quote):ScanReportStock=>{
-  const base={code:quote.code,name:String(quote.name).slice(0,40),price:numeric(quote.price),trigger:triggers.get(quote.code)??null}
+  const base={code:quote.code,name:String(quote.name).slice(0,40),price:numeric(quote.price),trigger:bands.get(quote.code)?.trigger??null,ceiling:bands.get(quote.code)?.ceiling??null}
   if(base.trigger!==null)return {...base,outcome:'candidate',reasons:[]}
   const missed=missedChecks(quote)
   if(!missed)return {...base,outcome:'no_data',reasons:['시세 일부 누락']}

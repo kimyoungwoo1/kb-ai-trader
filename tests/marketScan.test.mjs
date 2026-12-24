@@ -27,7 +27,7 @@ function makeDb(){
  })
  return {sql,prepare:text=>statement(text),runs:()=>sql.prepare('SELECT result,message FROM server_paper_cron_runs ORDER BY slot').all().map(row=>({...row}))}
 }
-const stock=(code,overrides={})=>({code,name:'종목'+code,price:10300,changeRate:2,volume:1_000_000,openPrice:10100,highPrice:10320,
+const stock=(code,overrides={})=>({code,name:'종목'+code,price:10300,changeRate:0,volume:1_000_000,openPrice:10100,highPrice:10320,
  lowPrice:10050,averagePrice:10200,tradeValue:10_200_000_000,quoteReceivedAt:Date.now(),investorReceivedAt:Date.now(),...overrides})
 const replies=(overrides={})=>{
  const calls=[]
@@ -130,7 +130,7 @@ test('a KB outage backs off for two minutes; other failures wait for the next sc
 })
 test('without a buy candidate news and filings are skipped and the scan still completes',async ctx=>{
  useClock(ctx,start)
- const weak=body=>({success:true,results:body.stocks.map(item=>stock(item.code,{changeRate:0.1}))})
+ const weak=body=>({success:true,results:body.stocks.map(item=>stock(item.code,{changeRate:2}))})
  const db=makeDb(),market=replies({'/api/market/investor-flow':weak})
  const outcome=await runMarketScan(db,market.post,start)
  assert.equal(outcome.result,'scanned');assert.ok(!outcome.partial)
@@ -143,7 +143,7 @@ test('without a buy candidate news and filings are skipped and the scan still co
 })
 test('a buy candidate is still checked against news and the filings of every scanned stock',async ctx=>{
  useClock(ctx,start)
- const one=body=>({success:true,results:body.stocks.map(item=>stock(item.code,item.code==='000270'?{}:{changeRate:0.1}))})
+ const one=body=>({success:true,results:body.stocks.map(item=>stock(item.code,item.code==='000270'?{}:{changeRate:2}))})
  const bad={company:'종목000270',stock_code:'000270',title:'유상증자 결정',date:'20261223',receipt_no:'1',link:''}
  const db=makeDb(),market=replies({'/api/market/investor-flow':one,
   '/api/market/disclosures':()=>({success:true,complete:true,total_count:1,disclosures:[bad]})})

@@ -9,7 +9,7 @@ const {missedChecks,buildScanReport,summarizeRuns}=await load('worker/src/scanRe
 const {generateTradeSignals}=await load('src/tradeSignals.ts')
 const {scanVerdict}=await load('src/liveHealth.ts')
 const now=new Date('2026-12-24T01:30:00Z') // Thursday 10:30 KST
-const quote=(overrides={})=>({code:'030200',name:'KT',price:10300,changeRate:2,volume:1_000_000,openPrice:10100,highPrice:10320,
+const quote=(overrides={})=>({code:'030200',name:'KT',price:10300,changeRate:0,volume:1_000_000,openPrice:10100,highPrice:10320,
  lowPrice:10050,averagePrice:10200,tradeValue:10_200_000_000,investor:null,...overrides})
 
 test('the shown reasons always agree with the real buy decision',()=>{
@@ -19,7 +19,7 @@ test('the shown reasons always agree with the real buy decision',()=>{
  const seen={candidate:0,missed:0,empty:0}
  for(let i=0;i<20_000;i++){
   const stock=quote({price:near(10300,0.02),openPrice:near(10200,0.02),averagePrice:near(10220,0.02),highPrice:near(10350,0.01),
-   lowPrice:near(10050,0.02),changeRate:[0.7,4.5,7,-3,random()*9-2][i%5],volume:random()<0.1?19_999:20_000,
+   lowPrice:near(10050,0.02),changeRate:[1,0.5,7,-3,random()*9-4][i%5],previousClose:i%2?near(10300,0.03):null,volume:random()<0.1?19_999:20_000,
    tradeValue:random()<0.1?2_999_999_999:3_000_000_000,...(random()<0.05?{averagePrice:null}:{})})
   const missed=missedChecks(stock),[signal]=generateTradeSignals([stock],50000,now)
   assert.equal(missed===null,signal.status==='데이터 부족',JSON.stringify(stock))
@@ -29,12 +29,12 @@ test('the shown reasons always agree with the real buy decision',()=>{
  assert.ok(seen.candidate>100&&seen.missed>100&&seen.empty>100)
 })
 test('the report explains each stock and puts candidates first',()=>{
- const quotes=[quote({code:'000001',changeRate:0.2}),quote({code:'000002',price:null}),quote({code:'000003'}),quote({code:'000004'})]
+ const quotes=[quote({code:'000001',changeRate:2.2}),quote({code:'000002',price:null}),quote({code:'000003'}),quote({code:'000004'})]
  const signals=generateTradeSignals(quotes,50000,now).map(signal=>signal.code==='000004'?{...signal,status:'위험 주의'}:signal)
- const report=buildScanReport(quotes,signals,[{code:'000003',name:'KT',trigger:10352,scanAt:''}],now.toISOString(),null)
+ const report=buildScanReport(quotes,signals,[{code:'000003',name:'KT',trigger:10221,ceiling:10402,scanAt:''}],now.toISOString(),null)
  assert.deepEqual(report.stocks.map(stock=>[stock.code,stock.outcome]),
   [['000003','candidate'],['000004','blocked'],['000001','missed'],['000002','no_data']])
- assert.match(report.stocks[2].reasons[0],/\+0\.2%.*0\.7% 이상/)
+ assert.match(report.stocks[2].reasons[0],/\+2\.2%.*\+1% 미만/)
  assert.match(report.stocks[1].reasons[0],/위험 단어/)
 })
 const minutesAgo=minutes=>new Date(now.getTime()-minutes*60_000).toISOString()
