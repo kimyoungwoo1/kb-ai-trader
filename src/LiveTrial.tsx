@@ -2,13 +2,14 @@ import {LIVE_BUY_CONFIRMATION,LIVE_BUY_LIMIT_LABEL,LIVE_BUY_LIMIT_WON,LIVE_MAX_P
 import {kstTradingDay} from './marketSession'
 import { useCallback, useEffect, useState } from 'react'
 import { AlertTriangle, CheckCircle2, ChevronDown, Lock, RefreshCw, ShieldCheck, Clock } from 'lucide-react'
+import {scanVerdict,type ScanHealth} from './liveHealth'
 import LiveOrderLookup from './LiveOrderLookup'
 import LiveAccountHoldings from './LiveAccountHoldings'
 import LiveReadiness from './LiveReadiness'
 import {isPositionClosed,domesticCode,reservedPilotAmount,type AccountHolding,type AccountValuation} from './liveAccountView'
 export type LiveOrder={id:string;code:string;side:'BUY'|'SELL';trading_day:string;quantity:number;limit_price:number;reserved_won:number;filled_quantity:number;state:string;broker_order_id:string|null;cancel_status?:string|null;cancel_order_no?:string|null;updated_at:string;retry_exempt?:number;write_diagnostic?:string|null}
 type LiveProgress={
- scan:{checkedAt:string;candidates:number}|null;universe?:{date:string|null;count:number;total:number;ready:boolean;building:boolean;error:string|null}|null;tick:{result:string;message:string;finished_at:string;scanned:number}|null;
+ scan:{checkedAt:string;candidates:number}|null;universe?:{date:string|null;count:number;total:number;ready:boolean;building:boolean;error:string|null}|null;health?:ScanHealth|null;tick:{result:string;message:string;finished_at:string;scanned:number}|null;
  decisions:{event_id:string;code:string;side:string;decision:string;checked_at:string}[]
 }
 type TrialStatus={enabled:boolean;armed?:boolean;hardEnabled?:boolean;mode:string;message:string;limits:{budget:number;maxDailyBuys:number;maxSymbols:number;orderType:string};orders?:LiveOrder[];candidates?:{code:string;name?:string|null}[];progress?:LiveProgress|null}
@@ -257,6 +258,8 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
   const names=new Map<string,string>()
   for(const row of [...(status?.candidates??[]),...holdings])if(row.name&&row.name!=='종목명 없음')names.set(domesticCode(row.code),row.name)
   const decisions=status?.progress?.decisions??[]
+  const health=status?.progress?.health
+  const verdict=status&&!statusError?scanVerdict(health,status.enabled,armed):null
   const decisionRow=(item:LiveProgress['decisions'][number])=><li key={item.event_id} className="live-log-row">
     <time dateTime={item.checked_at}>{shortTime(item.checked_at)}</time>
     <SideTag side={item.side}/><StockName code={item.code} name={names.get(item.code)}/>
@@ -305,6 +308,51 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
       </div>}
     </div>
     <div className="panel">
+      <div className="panel-heading"><div><h3>실계좌 자동매매 진행 상황</h3><span>30초마다 자동 갱신</span></div>
+        <button type="button" className="outline-button" disabled={checkingDiagnostic}
+          onClick={()=>void runDiagnostic()}>{checkingDiagnostic?'진단 중…':'자동매매 진단'}</button>
+      </div>
+      {verdict&&<div className={'live-verdict is-'+verdict.tone}><strong>{verdict.title}</strong><p>{verdict.detail}</p></div>}
+      {diagnosticError&&<p role="alert" className="live-trial-inline-error">{diagnosticError}</p>}
+      {diagnostic&&<div role="status" className="notification-item">
+        {diagnostic.sample&&<p>{diagnostic.sample.name} ({diagnostic.sample.code}) · 1주 · 진단 지정가 {won(diagnostic.sample.price)}
+          {diagnostic.sample.scanAt&&' · 스캔 '+shortTime(diagnostic.sample.scanAt)}</p>}
+        <p>{({prechecks_passed:'매수 사전 검사 통과 · 주문 예약 및 전송 단계는 진단 범위에서 제외됩니다.',
+          locked:'자동매매 잠금 또는 정규장 대기',
+          no_sample:'최근 검사에서 매수 조건을 충족한 후보가 없습니다. 오류가 아닙니다.'} as Record<string,string>)[diagnostic.decision]
+          ?? decisionLabels[diagnostic.decision] ?? '진단 결과 확인 필요'}</p>
+        {diagnostic.rangeSource&&<p>{diagnostic.rangeSource==='ok'?'변동폭 자료 연결 정상':'변동폭 자료 연결 실패 · 신규 자동매수 중단, 매도 감시는 계속'}</p>}
+      </div>}
+      {!status?.progress?<p className="live-empty">{status||statusError?'서버 진행 기록을 확인할 수 없습니다.':'서버 진행 상황 조회 중'}</p>:<>
+        {statusError&&<p className="live-trial-inline-error">상태 조회 실패 · 아래는 마지막으로 확인한 기록입니다.</p>}
+        <div className="live-pulse">
+          <div><small>오늘 매수 후보 검사</small>{health?<>
+            <strong>완료 {health.completed}회</strong><span>보류 {health.held}회 · 실패 {health.failed}회</span></>:<strong>기록 확인 불가</strong>}</div>
+          <div><small>살 수 있는 종목 목록</small>{status.progress.universe?.ready?<>
+            <strong>{status.progress.universe.total.toLocaleString('ko-KR')}종목 중 {status.progress.universe.count}종목</strong><span>{status.progress.universe.date} 기준</span></>
+            :<strong>{status.progress.universe?.error??(status.progress.universe?.building?'작성 중 · 수급 상위 종목으로 검사':'아직 없음 · 수급 상위 종목으로 검사')}</strong>}</div>
+          <div><small>최근 서버 감시</small>{status.progress.tick?<>
+            <strong>{status.progress.tick.message}</strong><time dateTime={status.progress.tick.finished_at}>{shortTime(status.progress.tick.finished_at)}</time></>:<strong>기록 없음</strong>}</div>
+        </div>
+        {health?.problem&&<p className="notification-hint live-problem">오늘 마지막 보류·실패 {shortTime(health.problem.at)} · {health.problem.message}</p>}
+        {health?.report&&<>
+          <h4 className="live-subheading">최근 검사한 종목 <small>{shortTime(health.report.checkedAt)} · {health.report.stocks.length}종목</small></h4>
+          {health.report.held&&<p className="live-trial-inline-error">{health.report.held} · 이 검사로는 매수하지 않습니다.</p>}
+          <ul className="live-log">{health.report.stocks.map(stock=><li key={stock.code} className="live-scan-row">
+            <StockName code={stock.code} name={stock.name}/><span className="live-scan-price">{stock.price===null?'-':won(stock.price)}</span>
+            {stock.outcome==='candidate'?<span className="live-log-result is-info">조건 충족 · 검사 후 3분 안에 {won(stock.trigger??0)} 이상이면 주문 직전 검사로 진행</span>
+              :<span className={'live-log-result is-'+(stock.outcome==='missed'?'muted':'warn')}>{stock.reasons.join(' · ')}</span>}
+          </li>)}</ul>
+        </>}
+        <h4 className="live-subheading">최근 주문 판단</h4>
+        {decisions.length?<><ul className="live-log">{decisions.slice(0,5).map(decisionRow)}</ul>
+          {decisions.length>5&&<details className="live-more"><summary>이전 판단 {decisions.length-5}건 더 보기</summary>
+            <ul className="live-log">{decisions.slice(5).map(decisionRow)}</ul></details>}
+        </>:<p className="live-empty">기록된 실주문 판단 없음 · 접수와 체결은 아래 주문 원장에서 확인</p>}
+      </>}
+      <p className="notification-hint">진단은 최근 매수 후보 1건으로 주문 직전 검사까지만 점검하며, 실주문은 전송하지 않습니다.</p>
+    </div>
+    <div className="panel">
       <div className="panel-heading"><div><h3>실계좌 주문 원장</h3><span>자동매매가 보낸 최근 주문과 체결 상태</span></div></div>
       {!status?<p className="live-empty">서버 주문 원장 확인 대기</p>:autoOrders.length?<div className="live-orders">{autoOrders.map(order=>{
         const tone=orderTone(order)
@@ -324,40 +372,6 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
           <LiveOrderRecovery order={order} token={token} locked={!!status&&!statusError&&!armed} onRefresh={load}/>
         </article>})}</div>:<p className="live-empty">자동매매 주문 기록 없음</p>}
       <p className="notification-hint">KB 주문번호가 확인되지 않은 주문은 새 주문으로 자동 재전송하지 않습니다. 잠금은 이미 접수된 주문을 취소하지 않습니다.</p>
-    </div>
-    <div className="panel">
-      <div className="panel-heading"><div><h3>실계좌 자동매매 진행 상황</h3><span>30초마다 자동 갱신</span></div>
-        <button type="button" className="outline-button" disabled={checkingDiagnostic}
-          onClick={()=>void runDiagnostic()}>{checkingDiagnostic?'진단 중…':'자동매매 진단'}</button>
-      </div>
-      {diagnosticError&&<p role="alert" className="live-trial-inline-error">{diagnosticError}</p>}
-      {diagnostic&&<div role="status" className="notification-item">
-        {diagnostic.sample&&<p>{diagnostic.sample.name} ({diagnostic.sample.code}) · 1주 · 진단 지정가 {won(diagnostic.sample.price)}
-          {diagnostic.sample.scanAt&&' · 스캔 '+shortTime(diagnostic.sample.scanAt)}</p>}
-        <p>{({prechecks_passed:'매수 사전 검사 통과 · 주문 예약 및 전송 단계는 진단 범위에서 제외됩니다.',
-          locked:'자동매매 잠금 또는 정규장 대기',
-          no_sample:'최근 검사에서 매수 조건을 충족한 후보가 없습니다. 오류가 아닙니다.'} as Record<string,string>)[diagnostic.decision]
-          ?? decisionLabels[diagnostic.decision] ?? '진단 결과 확인 필요'}</p>
-        {diagnostic.rangeSource&&<p>{diagnostic.rangeSource==='ok'?'변동폭 자료 연결 정상':'변동폭 자료 연결 실패 · 신규 자동매수 중단, 매도 감시는 계속'}</p>}
-      </div>}
-      {!status?.progress?<p className="live-empty">{status||statusError?'서버 진행 기록을 확인할 수 없습니다.':'서버 진행 상황 조회 중'}</p>:<>
-        {statusError&&<p className="live-trial-inline-error">상태 조회 실패 · 아래는 마지막으로 확인한 기록입니다.</p>}
-        <div className="live-pulse">
-          <div><small>최근 매수 후보 검사</small>{status.progress.scan?<>
-            <strong>조건 충족 {status.progress.scan.candidates}종목</strong><time dateTime={status.progress.scan.checkedAt}>{shortTime(status.progress.scan.checkedAt)}</time></>:<strong>기록 없음</strong>}</div>
-          <div><small>살 수 있는 종목 목록</small>{status.progress.universe?.ready?<>
-            <strong>{status.progress.universe.total.toLocaleString('ko-KR')}종목 중 {status.progress.universe.count}종목</strong><span>{status.progress.universe.date} 기준</span></>
-            :<strong>{status.progress.universe?.error??(status.progress.universe?.building?'작성 중 · 수급 상위 종목으로 검사':'아직 없음 · 수급 상위 종목으로 검사')}</strong>}</div>
-          <div><small>최근 서버 감시</small>{status.progress.tick?<>
-            <strong>{status.progress.tick.message}</strong><time dateTime={status.progress.tick.finished_at}>{shortTime(status.progress.tick.finished_at)}</time></>:<strong>기록 없음</strong>}</div>
-        </div>
-        <h4 className="live-subheading">최근 주문 판단</h4>
-        {decisions.length?<><ul className="live-log">{decisions.slice(0,5).map(decisionRow)}</ul>
-          {decisions.length>5&&<details className="live-more"><summary>이전 판단 {decisions.length-5}건 더 보기</summary>
-            <ul className="live-log">{decisions.slice(5).map(decisionRow)}</ul></details>}
-        </>:<p className="live-empty">기록된 실주문 판단 없음 · 접수와 체결은 위 주문 원장에서 확인</p>}
-      </>}
-      <p className="notification-hint">진단은 최근 매수 후보 1건으로 주문 직전 검사까지만 점검하며, 실주문은 전송하지 않습니다.</p>
     </div>
     <details className="panel live-fold">
       <summary><span><strong>계좌 잔고·기존 보유종목</strong><small>주문 가능 현금, 평가금액, 보유 수량</small></span><ChevronDown size={18}/></summary>

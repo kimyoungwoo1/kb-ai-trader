@@ -2,6 +2,8 @@ import {generateTradeSignals} from '../../src/tradeSignals'
 import {applyCatalystGate,type CatalystSnapshot} from '../../src/marketCatalysts'
 import {isKrxRegularSession as marketOpen} from '../../src/marketSession'
 import {liveCandidates,type Pending} from './liveCandidates'
+import type {ScanReport} from '../../src/liveHealth'
+import {buildScanReport} from './scanReport'
 import {pickUniverse,readLiveUniverse} from './liveUniverse'
 import {LIVE_BUY_LIMIT_WON,liveBuyRequiredCash} from '../../src/livePilotLimits'
 
@@ -15,7 +17,7 @@ export type Post=(path:string,data:unknown)=>Promise<any>
 type ScanSymbol={code:string;name:string}
 type ScanProgress={startedAt:number;symbols:ScanSymbol[];quotes:any[]}
 export type LiveScan={checkedAt:string;candidates:Pending[]}
-type ScanState={scan?:LiveScan;progress?:ScanProgress;retryAfterSlot?:number}
+type ScanState={scan?:LiveScan;report?:ScanReport;progress?:ScanProgress;retryAfterSlot?:number}
 type ScanRow={cycle_slot:number;busy_until:number;state_json:string}
 export type ScanOutcome={
  result:'market_closed'|'stopped'|'idle'|'duplicate'|'busy'|'scanned'|'kb_cooldown'|'error'
@@ -38,6 +40,13 @@ export async function readLiveScan(db:Db):Promise<LiveScan|null>{
  const row=await db.prepare('SELECT state_json FROM live_market_scan WHERE id=1').first()
  const scan=row?parseState(row.state_json).scan:undefined
  return scan&&typeof scan.checkedAt==='string'&&Array.isArray(scan.candidates)?scan:null
+}
+
+/** For the live screen only. Unlike the candidates, it survives a later incomplete scan. */
+export async function readScanReport(db:Db):Promise<ScanReport|null>{
+ const row=await db.prepare('SELECT state_json FROM live_market_scan WHERE id=1').first()
+ const report=row?parseState(row.state_json).report:undefined
+ return report&&typeof report.checkedAt==='string'&&Array.isArray(report.stocks)?report:null
 }
 
 // Only normalized labels and public security codes reach the stored message.
@@ -109,7 +118,7 @@ export async function runMarketScan(db:Db|undefined,post:Post,date=new Date()):P
  if((reserved.meta?.changes??0)!==1)return {result:'busy',message:'다른 서버 실행이 처리 중',scanned:0}
  const save=async(next:ScanState)=>{
   const saved=await db.prepare('UPDATE live_market_scan SET state_json=?,updated_at=?,busy_until=0 WHERE id=1 AND cycle_slot=?')
-   .bind(JSON.stringify(next),new Date().toISOString(),slot).run()
+   .bind(JSON.stringify({report:state.report,...next}),new Date().toISOString(),slot).run()
   return (saved.meta?.changes??0)===1
  }
  const conflict:ScanOutcome={result:'busy',message:'검사 상태 변경 경합 · 후보 반영 안 함',scanned:0}
@@ -156,10 +165,10 @@ export async function runMarketScan(db:Db|undefined,post:Post,date=new Date()):P
   const now=new Date(),checkedAt=now.toISOString()
   const dartReady=disclosures?.success===true&&disclosures.complete===true
   if(!dartReady||news?.success!==true){
-   if(!await save({}))return conflict
    const detail=dartReady?'':dartFailure(disclosures)
-   return {result:'scanned',partial:true,scanned:symbols.length,
-    message:(dartReady?'뉴스 검증 미완료':'공시 검증 미완료'+(detail?' ('+detail+')':''))+' · 신규 매수 보류'}
+   const reason=dartReady?'뉴스 검증 미완료':'공시 검증 미완료'+(detail?' ('+detail+')':'')
+   if(!await save({report:buildScanReport(quotes,[],[],checkedAt,reason)}))return conflict
+   return {result:'scanned',partial:true,scanned:symbols.length,message:reason+' · 신규 매수 보류'}
   }
   const newsSources=(Array.isArray(news.diagnostics)?news.diagnostics:[])
    .filter((x:any)=>x.status===200&&x.count>0).length
@@ -171,7 +180,8 @@ export async function runMarketScan(db:Db|undefined,post:Post,date=new Date()):P
   }
   const signals=applyCatalystGate(generateTradeSignals(quotes,LIVE_BUY_LIMIT_WON,now),catalyst,now).signals
   const candidates=liveCandidates(signals,checkedAt)
-  if(!await save({scan:{checkedAt,candidates}}))return conflict
+  const report=buildScanReport(quotes,signals,candidates,checkedAt,newsSources>0?null:'뉴스 확인 불가')
+  if(!await save({scan:{checkedAt,candidates},report}))return conflict
   return {result:'scanned',scanned:quotes.length,
    message:'시장 정밀검사 '+quotes.length+'종목 · '+(newsSources>0?'매수 후보 '+candidates.length+'종목':'뉴스 확인 불가 · 신규 매수 보류')}
  }catch(error){
