@@ -47,6 +47,12 @@ test('the verdict is good only when a recent scan really completed',()=>{
  assert.doesNotMatch(verdict(health({report:null})).detail,/조건에 맞는/)
  assert.equal(verdict(health({problem:{message:'이전',at:minutesAgo(30)}})).tone,'good')
  assert.match(verdict(health({problem:{message:'KB 조회 실패',at:minutesAgo(1)}})).detail,/KB 조회 실패/)
+ // Unread stocks do not hold back the ones already judged.
+ const partial={message:'정밀검사 11/14종목 완료 · 매수 후보 0종목 · 003470 시세 시간초과',at:minutesAgo(1)}
+ assert.equal(verdict(health({problem:partial})).tone,'good')
+ assert.match(verdict(health({problem:partial})).title,/다시 확인 중/)
+ assert.equal(verdict(health({problem:partial,buyBlock:'처리 중인 주문'})).tone,'info')
+ assert.equal(verdict(health({problem:{...partial,message:'정밀검사 0/14종목 완료 · 신규 매수 보류'}})).tone,'warn')
  assert.match(verdict(health({lastRunAt:minutesAgo(9)})).title,/멈춘/)
  assert.match(verdict(health({lastRunAt:null,lastCompleteAt:null})).title,/멈춘/)
  assert.equal(verdict(health({lastCompleteAt:minutesAgo(20)})).tone,'warn')
