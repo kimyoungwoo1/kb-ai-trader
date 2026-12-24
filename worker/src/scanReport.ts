@@ -1,5 +1,5 @@
 import type {SignalInput,TradeSignal} from '../../src/tradeSignals'
-import type {ScanReport,ScanReportStock} from '../../src/liveHealth'
+import type {ScanHealth,ScanReport,ScanReportStock} from '../../src/liveHealth'
 import type {Pending} from './liveCandidates'
 
 /**
@@ -50,4 +50,38 @@ function buildReport(quotes:SignalInput[],signals:TradeSignal[],candidates:Pendi
 /** A display problem must never cost a scan its candidates. */
 export function buildScanReport(...args:Parameters<typeof buildReport>):ScanReport|undefined{
  try{return buildReport(...args)}catch{return undefined}
+}
+
+export type ScanRun={slot:number;result:string;message:string;finished_at:string}
+const SCAN_ROUND_MINUTES=5
+function problemCause(message:string):string{
+ if(/매도 감시 실패/.test(message))return '보유 종목 시세 확인'
+ if(/공시 검증/.test(message))return '공시 확인'
+ if(/뉴스 검증/.test(message))return '뉴스 확인'
+ if(!/정밀검사|KB /.test(message))return '기타'
+ if(/타임아웃|시간초과|시간 초과/.test(message))return 'KB 시세 응답 지연'
+ const http=/HTTP \d{3}/.exec(message)
+ if(http)return 'KB 시세 '+http[0]
+ if(/검사한도|시간 한도|미조회/.test(message))return 'KB 시세 검사 시간 부족'
+ if(/호출제한/.test(message))return 'KB 호출 제한'
+ if(/인증/.test(message))return 'KB 인증'
+ if(/연결/.test(message))return 'KB 시세 연결 오류'
+ return 'KB 시세 응답 오류'
+}
+/** An unfinished scan is retried within its five-minute round, so rounds say more than attempts. */
+export function summarizeRuns(runs:ScanRun[]):Omit<ScanHealth,'report'|'buyBlock'>{
+ const rounds=new Set<number>(),completed=new Set<number>(),causes=new Map<string,number>()
+ let lastCompleteAt:string|null=null,problem:ScanHealth['problem']=null
+ for(const run of runs){
+  const round=Math.floor(run.slot/SCAN_ROUND_MINUTES)
+  if(run.result==='scanned'){rounds.add(round);completed.add(round);lastCompleteAt=run.finished_at}
+  else if(run.result==='scan_partial'||run.result==='error'){
+   rounds.add(round)
+   const cause=problemCause(run.message)
+   causes.set(cause,(causes.get(cause)??0)+1)
+   problem={message:run.message,at:run.finished_at}
+  }
+ }
+ return {lastRunAt:runs.map(run=>run.finished_at).sort().at(-1)??null,lastCompleteAt,rounds:rounds.size,completed:completed.size,problem,
+  causes:[...causes].map(([label,count])=>({label,count})).sort((a,b)=>b.count-a.count)}
 }

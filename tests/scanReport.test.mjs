@@ -5,7 +5,7 @@ const load=async entry=>{
  const output=await build({entryPoints:[entry],bundle:true,platform:'node',format:'esm',write:false})
  return import('data:text/javascript;base64,'+Buffer.from(output.outputFiles[0].contents).toString('base64'))
 }
-const {missedChecks,buildScanReport}=await load('worker/src/scanReport.ts')
+const {missedChecks,buildScanReport,summarizeRuns}=await load('worker/src/scanReport.ts')
 const {generateTradeSignals}=await load('src/tradeSignals.ts')
 const {scanVerdict}=await load('src/liveHealth.ts')
 const now=new Date('2026-12-24T01:30:00Z') // Thursday 10:30 KST
@@ -38,11 +38,13 @@ test('the report explains each stock and puts candidates first',()=>{
  assert.match(report.stocks[1].reasons[0],/위험 단어/)
 })
 const minutesAgo=minutes=>new Date(now.getTime()-minutes*60_000).toISOString()
-const health=(overrides={})=>({lastRunAt:minutesAgo(1),lastCompleteAt:minutesAgo(4),completed:18,held:1,failed:0,problem:null,buyBlock:null,
+const health=(overrides={})=>({lastRunAt:minutesAgo(1),lastCompleteAt:minutesAgo(4),rounds:18,completed:18,causes:[],problem:null,buyBlock:null,
  report:{checkedAt:minutesAgo(4),held:null,stocks:[]},...overrides})
 test('the verdict is good only when a recent scan really completed',()=>{
  const verdict=(value,enabled=true,armed=true,at=now)=>scanVerdict(value,enabled,armed,at)
  assert.equal(verdict(health()).tone,'good')
+ // Without a stock report nothing may be claimed about candidates.
+ assert.doesNotMatch(verdict(health({report:null})).detail,/조건에 맞는/)
  assert.equal(verdict(health({problem:{message:'이전',at:minutesAgo(30)}})).tone,'good')
  assert.match(verdict(health({problem:{message:'KB 조회 실패',at:minutesAgo(1)}})).detail,/KB 조회 실패/)
  assert.match(verdict(health({lastRunAt:minutesAgo(9)})).title,/멈춘/)
@@ -55,4 +57,12 @@ test('the verdict is good only when a recent scan really completed',()=>{
  assert.equal(verdict(health(),false,false).title,'꺼져 있음')
  const opening=new Date('2026-12-24T00:02:00Z')
  assert.match(verdict(health({lastRunAt:null,lastCompleteAt:null}),true,true,opening).title,/첫 검사 대기/)
+})
+test('retries inside one five-minute round count as one scan, with their causes',()=>{
+ const run=(slot,result,message='')=>({slot,result,message,finished_at:new Date(slot*60_000).toISOString()})
+ const summary=summarizeRuns([run(100,'scan_partial','정밀검사 12/14종목 완료 · 신규 매수 보류 · 000001 시세 시간초과'),run(101,'scanned'),run(102,'idle'),
+  run(105,'error','KB 조회 실패 · KB 현재가 타임아웃'),run(107,'scan_partial','공시 검증 미완료 · 신규 매수 보류'),run(110,'scanned')])
+ assert.equal(summary.rounds,3);assert.equal(summary.completed,2)
+ assert.deepEqual(summary.causes,[{label:'KB 시세 응답 지연',count:2},{label:'공시 확인',count:1}])
+ assert.match(summary.problem.message,/공시/)
 })
