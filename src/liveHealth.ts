@@ -5,7 +5,11 @@ export type ScanReport={checkedAt:string;held:string|null;stocks:ScanReportStock
 export type ScanHealth={
  lastRunAt:string|null;lastCompleteAt:string|null;rounds:number;completed:number
  causes:{label:string;count:number}[];problem:{message:string;at:string}|null;report:ScanReport|null;buyBlock:string|null
+ /** Latest stop-loss check. misses: how many checks in a row could not read a price. Null without holdings. */
+ exit?:{misses:number;at:string;detail:string|null}|null
 }
+export type TokenLog={issuedAt:string|null;failures:number;failedAt:string|null;reason:string|null}
+export type CurrentCheck={label:string;tone:'good'|'warn'|'info';state:string;detail:string;at:string|null}
 export type Verdict={tone:'good'|'info'|'warn'|'muted';title:string;detail:string}
 
 // The server records a run every minute and starts a scan every five.
@@ -23,6 +27,9 @@ export function scanVerdict(health:ScanHealth|null|undefined,enabled:boolean,arm
  if(Math.min(age(health.lastRunAt),sinceOpen)>RUN_STALE_MS)
   return {tone:'warn',title:'서버 감시가 멈춘 것 같습니다',
    detail:health.lastRunAt?'마지막 기록이 '+ago(age(health.lastRunAt))+'입니다. 원래는 1분마다 기록됩니다.':'오늘 서버 기록이 없습니다. 원래는 1분마다 기록됩니다.'}
+ if(health.exit?.misses)return health.exit.misses===1
+  ?{tone:'info',title:'작동 중 · 보유 종목 가격을 다시 확인하는 중',detail:'방금 가격을 읽지 못했습니다. 1분 뒤 다시 확인합니다.'}
+  :{tone:'warn',title:'보유 종목 매도 감시 '+health.exit.misses+'번 연속 실패',detail:'지금은 자동 손절·익절을 판단하지 못합니다. M-able에서 직접 확인해 주세요.'}
  const report=health.report,problem=health.problem
  // A newer hold or failure means the latest attempt cannot lead to a buy.
  if(problem&&(!health.lastCompleteAt||problem.at>health.lastCompleteAt)){
@@ -43,4 +50,23 @@ export function scanVerdict(health:ScanHealth|null|undefined,enabled:boolean,arm
  if(!report)return {tone:'good',title:'정상 작동 중',detail:done+' · 종목별 결과는 다음 검사부터 표시'}
  const met=report.stocks.filter(stock=>stock.outcome==='candidate').length
  return {tone:'good',title:'정상 작동 중',detail:done+' · '+(met?'조건 충족 '+met+'종목, 주문 직전 가격 확인':'조건에 맞는 종목이 없어 매수하지 않음')}
+}
+
+/** What works right now, apart from failures earlier today that have already recovered. */
+export function currentChecks(health:ScanHealth,token:TokenLog|null|undefined,now=new Date()):CurrentCheck[]{
+ const {exit,problem,lastCompleteAt}=health
+ const fresh=!!lastCompleteAt&&now.getTime()-Date.parse(lastCompleteAt)<=SCAN_STALE_MS
+ // Any later KB read proves a usable token even when its issue was not logged.
+ const worked=[token?.issuedAt,lastCompleteAt,exit&&!exit.misses?exit.at:null].filter((at):at is string=>!!at).sort().pop()??null
+ const tokenFailed=!!token?.failedAt&&(!worked||token.failedAt>worked)
+ return [
+  tokenFailed?{label:'KB 토큰',tone:'warn',state:'발급 실패',detail:(token?.reason??'')+' · 매수와 자동 손절이 멈춥니다',at:token?.failedAt??null}
+   :worked?{label:'KB 토큰',tone:'good',state:'정상',detail:token?.issuedAt?'오늘 발급':'KB 조회 성공으로 확인',at:token?.issuedAt??worked}
+   :{label:'KB 토큰',tone:'info',state:'확인 전',detail:'오늘 KB 조회 기록 없음',at:null},
+  !exit?{label:'보유 종목 매도 감시',tone:'info',state:'대상 없음',detail:'자동매매로 산 보유 종목이 없습니다',at:null}
+   :exit.misses?{label:'보유 종목 매도 감시',tone:'warn',state:exit.misses+'번 연속 실패',detail:exit.detail??'가격 확인 실패 · 1분 뒤 다시 확인',at:exit.at}
+   :{label:'보유 종목 매도 감시',tone:'good',state:'정상',detail:'1분마다 가격 확인',at:exit.at},
+  fresh?{label:'매수 후보 검사',tone:'good',state:'정상',detail:'5분마다 검사',at:lastCompleteAt}
+   :{label:'매수 후보 검사',tone:problem?'warn':'info',state:problem?'완료되지 않음':'첫 검사 대기',detail:problem?.message??'5분마다 검사',at:lastCompleteAt??problem?.at??null},
+ ]
 }

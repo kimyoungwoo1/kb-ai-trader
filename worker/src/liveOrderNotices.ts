@@ -96,3 +96,22 @@ export async function announceUnconfirmedOrders(env:Env,reasons:Record<string,st
  }catch{console.warn('Live order delay notice unavailable')}
  return sent
 }
+
+const blockedSellReasons:Record<string,string>={
+ account_not_verified:'KB 주문 가능 수량 조회 실패',real_holding_insufficient:'KB 주문 가능 수량 부족',
+ sell_not_safe:'매수 기록과 맞지 않음',no_trial_shares:'앱이 산 수량 없음',duplicate_or_blocked:'진행 중인 같은 종목 주문 있음',
+}
+/** A stop loss or take profit that is due but was not sent. */
+export async function announceBlockedSells(env:Env,blocked:Array<{code:string;decision:string}>,now=new Date()):Promise<number>{
+ if(!env.PAPER_DB||!blocked.length)return 0
+ const names=await stockNames(env.PAPER_DB,now)
+ let sent=0
+ for(const {code,decision} of blocked)try{
+  const name=names.get(code)??code
+  if(await publishNotification(env,{eventKey:'sell-blocked:'+code+':'+Math.floor(now.getTime()/UNCONFIRMED_REPEAT_MS),kind:'trade',
+   title:'자동 매도 미전송 · '+name,
+   body:'매도 조건이 됐지만 주문을 보내지 못했습니다. 1분마다 다시 시도합니다. M-able에서 직접 확인해 주세요. 이유: '+
+    (blockedSellReasons[decision]??'주문 직전 확인 실패')}))sent++
+ }catch{console.warn('Live blocked sell notice unavailable')}
+ return sent
+}

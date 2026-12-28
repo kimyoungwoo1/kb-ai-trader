@@ -205,7 +205,9 @@ export async function readKbHeldQuantity(env:KbCredentials&KbAccountEgress,code:
    if(rawCode!==code)continue
    const q=stockQuantity(row,'is_no','gnrl_q')
    if(q===null)throw Error('국내주식 보유수량 확인 실패')
-   availableShares+=q
+   // gnrl_q stays 0 for shares bought today, while ordr_psbl_q already counts them.
+   const sellable=num(row?.ordr_psbl_q)
+   availableShares+=Number.isSafeInteger(sellable)?Math.max(q,sellable):q
   }
   if(!Number.isSafeInteger(availableShares))throw Error('KB 보유종목 수량 합산 오류')
   const next=String(holdings.dataBody.nxt_key??'').trim()
@@ -219,17 +221,19 @@ export async function readKbHeldQuantity(env:KbCredentials&KbAccountEgress,code:
  }
  throw Error('KB 보유종목 페이지 한도 초과 · 실주문 차단')
 }
-/** Read-only SSQM1801 orderable stock check before any live SELL. */
-export async function readKbSellableQuantity(env:KbCredentials,code:string):Promise<number>{
+/** Read-only SSQM1801 orderable stock check before any live SELL. This is KB's own answer to
+ * how many shares may be sold now, and the same request the account screen shows. */
+export async function readKbSellableQuantity(env:KbCredentials&KbAccountEgress,code:string):Promise<number>{
  if(!/^[0-9]{6}$/.test(code))throw Error('종목코드 오류')
  const token=await getKbAccessToken(env)
+ const fetchRead=accountRead(env.KB_MARKET_EGRESS)??fetchKbObserved
  let nextKey='',total=0
  const seen=new Set<string>()
  for(let page=0;page<10;page++){
-  const response=await fetchKbObserved(kbBaseUrl(env)+'/api/v1/ssqm1801',{
+  const response=await fetchRead(kbBaseUrl(env)+'/api/v1/ssqm1801',{
    method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
    body:JSON.stringify({dataHeader:{ipAddr:'127.0.0.1',macAddr:'00:00:00:00:00:00'},
-     dataBody:{inq_clsf:'1',is_no:'',mkt_tm_ccd:'1',nxt_key:nextKey}}),
+     dataBody:{inq_clsf:'0',is_no:'',mkt_tm_ccd:'1',nxt_key:nextKey}}),
    signal:AbortSignal.timeout(15000)
   })
   if(!response.ok)throw Error('KB 주문가능 보유수량 HTTP 오류')
@@ -237,7 +241,7 @@ export async function readKbSellableQuantity(env:KbCredentials,code:string):Prom
   if(String(payload?.dataHeader?.resultCode)!=='200'||!Array.isArray(payload?.dataBody?.Record1))
    throw Error('KB 주문가능 보유수량 검증 실패')
   for(const row of payload.dataBody.Record1){
-   if(String(row?.is_no??'').replace(/^A/,'')!==code)continue
+   if(String(row?.is_no??'').trim().replace(/^A(?=[0-9]{6}$)/,'')!==code)continue
    const n=num(row?.ordr_psbl_q)
    if(!Number.isSafeInteger(n))throw Error('KB 매도 가능 수량 숫자 오류')
    total+=n
@@ -294,6 +298,8 @@ async function inspectLiveBuy(db:Db,env:LiveEnv,fill:Pick<LiveFill,'code'|'price
   try{
    const sold=await db.prepare("SELECT COUNT(*) AS n FROM live_order_journal WHERE side='SELL' AND code=?").bind(fill.code).first()
    if(num(sold?.n)!==0)return 'symbol_already_traded'
+   const open=await db.prepare('SELECT COUNT(*) AS n FROM live_order_journal WHERE code=? AND '+openBuySql).bind(fill.code).first()
+   if(num(open?.n)!==0)return 'already_held_in_real_account'
   }catch{return 'journal_unavailable'}
  }
  if(manual){
@@ -381,11 +387,11 @@ async function submitLiveSell(db:Db,env:LiveEnv,fill:LiveFill,now:Date):Promise<
  const buy=await db.prepare("SELECT COUNT(*) AS n FROM live_order_journal WHERE code=? AND id NOT LIKE 'manual-buy-%' AND side='BUY' AND (state='FILLED' OR (state='CANCELED' AND filled_quantity>0))").bind(fill.code).first()
  const existing=await db.prepare("SELECT COUNT(*) AS n FROM live_order_journal WHERE code=? AND side='SELL'").bind(fill.code).first()
  if(num(buy?.n)!==1||num(existing?.n)!==0)return 'sell_not_safe'
- let realHolding:number,realSellable:number
- try{[realHolding,realSellable]=await Promise.all([
-   readKbHeldQuantity(env,fill.code),readKbSellableQuantity(env,fill.code)
- ])}catch{return 'account_not_verified'}
- if(realHolding<shares||realSellable<shares)return 'real_holding_insufficient'
+ // The settled balance is 0 until a purchase settles, so requiring it would block every
+ // stop loss for two trading days. The orderable quantity alone proves the shares can be sold.
+ let sellable:number
+ try{sellable=await readKbSellableQuantity(env,fill.code)}catch{return 'account_not_verified'}
+ if(sellable<shares)return 'real_holding_insufficient'
  const id=identity('SELL',fill.id),day=tradingDay(now),stamp=now.toISOString()
  const sql="INSERT OR IGNORE INTO live_order_journal (id,trading_day,code,side,quantity,limit_price,reserved_won,state,broker_order_id,filled_quantity,created_at,updated_at) "+
   "SELECT ?,?,?,'SELL',?,?,0,'RESERVED',NULL,0,?,? WHERE "+automaticGateSql+" "+

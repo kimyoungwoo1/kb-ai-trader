@@ -54,7 +54,7 @@ export default function LiveAccountHoldings({
    <thead><tr><th>종목</th><th>보유 수량</th><th>주문 가능 수량</th><th>평균 매입가</th><th>현재가</th><th>평가금액</th><th>평가손익</th></tr></thead>
    <tbody>{holdings.map((item,i)=><tr key={domesticCode(item.code)+'-'+i}>
     <td><strong>{item.name}</strong><span className="live-holding-code">{item.code}</span></td>
-    <td data-label="보유 수량">{Number.isFinite(item.quantity)?item.quantity.toLocaleString('ko-KR')+'주':'조회되지 않음'}</td>
+    <td data-label="보유 수량">{Number.isFinite(item.quantity)?item.quantity.toLocaleString('ko-KR')+'주'+(item.unsettled?' (결제 전 포함)':''):'조회되지 않음'}</td>
     <td data-label="주문 가능 수량">{Number.isFinite(item.orderable)?item.orderable.toLocaleString('ko-KR')+'주':'조회되지 않음'}</td>
     <td data-label="평균 매입가">{fmt(item.averagePrice)}</td><td data-label="현재가">{fmt(item.currentPrice)}</td>
     <td data-label="평가금액">{fmt(item.valuation)}</td>

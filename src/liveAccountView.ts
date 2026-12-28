@@ -1,5 +1,5 @@
 export type AccountHolding={
- name:string;code:string;quantity:number;orderable:number;
+ name:string;code:string;quantity:number;orderable:number;unsettled?:boolean;
  averagePrice?:number;currentPrice?:number;valuation?:number;
  profitLoss?:number;yieldRate?:number
 }

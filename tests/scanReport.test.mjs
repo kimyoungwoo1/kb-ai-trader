@@ -7,7 +7,7 @@ const load=async entry=>{
 }
 const {missedChecks,buildScanReport,summarizeRuns}=await load('worker/src/scanReport.ts')
 const {generateTradeSignals}=await load('src/tradeSignals.ts')
-const {scanVerdict}=await load('src/liveHealth.ts')
+const {scanVerdict,currentChecks}=await load('src/liveHealth.ts')
 const now=new Date('2026-12-24T01:30:00Z') // Thursday 10:30 KST
 const quote=(overrides={})=>({code:'030200',name:'KT',price:10300,changeRate:0,volume:1_000_000,openPrice:10100,highPrice:10320,
  lowPrice:10050,averagePrice:10200,tradeValue:10_200_000_000,investor:null,...overrides})
@@ -71,4 +71,24 @@ test('retries inside one five-minute round count as one scan, with their causes'
  assert.equal(summary.rounds,3);assert.equal(summary.completed,2)
  assert.deepEqual(summary.causes,[{label:'KB 시세 응답 지연',count:2},{label:'공시 확인',count:1}])
  assert.match(summary.problem.message,/공시/)
+})
+
+test('a recovered exit failure leaves the current state good and stays only in the past counts',()=>{
+ const run=(slot,result,message)=>({slot,result,message,finished_at:new Date(slot*60_000).toISOString()})
+ const failed=slot=>run(slot,'error','보유 종목 매도 감시 실패 1건 (011200 KB 현재가 타임아웃) · 다음 매수 후보 검사 대기')
+ const scanned=run(100,'scanned','보유 1종목 매도 감시 정상 · 시장 정밀검사 14종목 · 매수 후보 1종목')
+ const summary=summarizeRuns([scanned,failed(101),run(102,'watched','보유 1종목 매도 감시 정상 · 다음 매수 후보 검사 대기')])
+ assert.deepEqual([summary.rounds,summary.completed,summary.problem,summary.exit.misses],[1,1,null,0])
+ assert.deepEqual(summary.causes,[{label:'보유 종목 시세 확인',count:1}])
+ const at=new Date(103*60_000),token={issuedAt:null,failures:4,failedAt:new Date(90*60_000).toISOString(),reason:'시간 초과'}
+ const view=value=>currentChecks({...value,report:null,buyBlock:null},token,at).map(check=>check.tone)
+ assert.deepEqual(view(summary),['good','good','good'])
+ const broken=summarizeRuns([scanned,failed(101),failed(102)])
+ assert.deepEqual([broken.exit.misses,broken.exit.detail],[2,'011200 KB 현재가 타임아웃'])
+ assert.deepEqual(view(broken),['good','warn','good'])
+ assert.equal(currentChecks({...summary,report:null,buyBlock:null},{...token,failedAt:new Date(102.5*60_000).toISOString()},at)[0].tone,'warn')
+ // A scan that finished in the same run as a failed exit check still counts as finished.
+ assert.equal(summarizeRuns([run(105,'error','보유 종목 매도 감시 실패 1건 · 시장 정밀검사 14종목 · 매수 후보 0종목')]).completed,1)
+ assert.equal(scanVerdict(health({exit:broken.exit}),true,true,now).tone,'warn')
+ assert.equal(scanVerdict(health({exit:{...broken.exit,misses:1}}),true,true,now).tone,'info')
 })

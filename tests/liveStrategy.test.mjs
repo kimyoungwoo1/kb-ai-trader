@@ -13,7 +13,7 @@ const bundle=await build({
   build.onLoad({filter:/.*/,namespace:'test'},args=>({contents:args.path==='execution'?
    `export const getLiveGate=async(db)=>({enabled:db.enabled});
     export const inspectBuyJournal=async(db)=>db.blockBuys?'risk_blocked':({dailyBuys:0});
-    export const processLiveFill=async(db,env,fill)=>{globalThis.liveStrategyCalls.push(fill);return fill.code===db.shortCash?'insufficient_cash':'accepted'}`:
+    export const processLiveFill=async(db,env,fill)=>{globalThis.liveStrategyCalls.push(fill);if(db.sellDecision)return db.sellDecision;return fill.code===db.shortCash?'insufficient_cash':'accepted'}`:
    'export const observePaperFill=async()=>{};export const recordLiveDecision=async(db,fill,decision)=>{globalThis.liveStrategyDecisions.push(decision)}'}))
  }}],
 })
@@ -138,7 +138,7 @@ test('exits run without reading the market scan and report holdings they could n
    if(body.stocks[0].code==='000660')throw Error('quote unavailable')
    return {results:[{code:'000270',price:4800,checked_at:new Date().toISOString()}]}
   },now)
-  assert.deepEqual(result,{held:2,failed:1})
+  assert.deepEqual(result,{held:2,failed:1,reason:'000660 quote unavailable'})
   assert.deepEqual(calls.map(x=>[x.code,x.side]),[['000270','SELL']])
   assert.equal(db.scanReads,0)
  }finally{db.owned=[];db.row={state_json:JSON.stringify(snapshot)}}
@@ -154,4 +154,18 @@ test('a candidate the account cannot pay for does not stop a cheaper one behind 
   assert.deepEqual(calls.map(x=>x.code),['028670','011200'])
   assert.deepEqual(decisions,['insufficient_cash','accepted'])
  }finally{db.shortCash=undefined;db.row={state_json:JSON.stringify(snapshot)}}
+})
+
+test('an exit asks once more when a quote fails, and a due sale that is not sent is reported',async()=>{
+ calls.length=0;db.enabled=true;db.sellDecision='account_not_verified'
+ db.owned=[{code:'011200',limit_price:5000,filled_quantity:1,created_at:scanAt}]
+ let reads=0
+ try{
+  const result=await runLiveExits(db,{},async()=>{
+   if(++reads===1)throw Error('KB timeout')
+   return {results:[{code:'011200',price:4800,checked_at:new Date().toISOString()}]}
+  },now)
+  assert.equal(reads,2)
+  assert.deepEqual(result,{held:1,failed:0,blocked:[{code:'011200',decision:'account_not_verified'}]})
+ }finally{db.owned=[];db.sellDecision=undefined}
 })

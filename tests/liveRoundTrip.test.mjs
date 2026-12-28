@@ -11,7 +11,7 @@ const flag='ALLOW_REAL_50000_TRIAL_2026'
 const reply=(dataBody,processCode='0011')=>Response.json({dataHeader:{resultCode:'200',processFlag:'A',processCode},dataBody})
 
 // Runs one order against the production schema with a mocked KB.
-async function tradeAfter(rows,{code='005930',price=9000,side='BUY',heldCode=null,manual=false}={}){
+async function tradeAfter(rows,{code='005930',price=9000,side='BUY',heldCode=null,manual=false,settled='1',orderable='1'}={}){
  const sql=new DatabaseSync(':memory:'),posts=[]
  let orderNo=9000
  sql.exec(readFileSync('worker/schema-paper.sql','utf8'))
@@ -28,7 +28,7 @@ async function tradeAfter(rows,{code='005930',price=9000,side='BUY',heldCode=nul
   if(path==='/oauth2/token')return Response.json({dataBody:{access_token:'mock',expires_in:3600}})
   if(path==='/api/v1/ssqm1802')return reply({ordr_psbl_csh:'280000',mx_ordr_psbl_amt:'280000'})
   if(path==='/api/v1/ssqm2952')return reply({Record1:heldCode?[{is_cd:heldCode,hld_q:'1'}]:[]})
-  if(path==='/api/v1/ssqm1801')return reply({nxt_key:'',Record1:heldCode?[{is_no:heldCode,gnrl_q:'1',ordr_psbl_q:'1'}]:[]})
+  if(path==='/api/v1/ssqm1801')return reply({nxt_key:'',Record1:heldCode?[{is_no:heldCode,gnrl_q:settled,ordr_psbl_q:orderable}]:[]})
   if(path==='/api/v1/ssqm2341')return reply({Record1:[],nxt_key:''})
   assert.equal(path,side==='BUY'?'/api/v1/ssam1802':'/api/v1/ssam1801')
   posts.push(path)
@@ -94,4 +94,13 @@ test('each position can be sold while another symbol has an unfinished sell',asy
  for(const code of ['000270','035720'])
   assert.deepEqual(await tradeAfter(rows,{code,side:'SELL',heldCode:code}),accepted)
  assert.equal((await tradeAfter(rows,{code:'000660',side:'SELL',heldCode:'000660'})).posts,0)
+})
+test('shares bought today can be sold before they settle, but never more than KB says are orderable',async()=>{
+ const rows=[buy('011200','09')],sale={code:'011200',side:'SELL',heldCode:'011200',settled:'0'}
+ assert.deepEqual(await tradeAfter(rows,sale),accepted)
+ assert.deepEqual(await tradeAfter(rows,{...sale,orderable:'0'}),{decision:'real_holding_insufficient',posts:0})
+ assert.deepEqual(await tradeAfter(rows,{...sale,heldCode:null}),{decision:'real_holding_insufficient',posts:0})
+})
+test('a symbol the engine already holds is not bought again',async()=>{
+ assert.deepEqual(await tradeAfter([buy('011200','09')],{code:'011200'}),{decision:'already_held_in_real_account',posts:0})
 })
