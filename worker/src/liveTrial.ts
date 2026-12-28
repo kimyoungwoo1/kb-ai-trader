@@ -284,6 +284,11 @@ async function readLiveProgress(db:Db){
 export async function recordLiveDecision(db:Db|undefined,fill:{id:string;code:string;side:string},decision:string,now=new Date()){
   if(!db||decision==='locked'||!/^\d{6}$/.test(fill.code)||
      !/^[A-Za-z0-9:_.-]{1,120}$/.test(fill.id)||!['BUY','SELL'].includes(fill.side))return
-  await db.prepare('INSERT OR IGNORE INTO live_trial_activity(event_id,code,side,decision,checked_at) VALUES(?,?,?,?,?)')
+  // A signal held by a failed precheck can still be sent on the next minute's retry, so a real
+  // order result replaces the earlier hold. Nothing replaces an order result.
+  const outcomes="('accepted_not_filled','rejected','unknown_order_result','order_auth_not_sent')"
+  await db.prepare('INSERT INTO live_trial_activity(event_id,code,side,decision,checked_at) VALUES(?,?,?,?,?) '+
+    'ON CONFLICT(event_id) DO UPDATE SET decision=excluded.decision,checked_at=excluded.checked_at '+
+    'WHERE excluded.decision IN '+outcomes+' AND live_trial_activity.decision NOT IN '+outcomes)
     .bind(fill.id,fill.code,fill.side,decision,now.toISOString()).run()
 }

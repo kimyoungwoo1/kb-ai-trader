@@ -349,6 +349,17 @@ test('buy account read failures identify the failed prechecks without reserving 
  }finally{broker.restore();restoreClock()}
 })
 
+test('a stock costing more than the orderable cash is named as such and sends no order',async()=>{
+ const restoreClock=holdClock(),broker=mockBroker(),fallback=globalThis.fetch
+ globalThis.fetch=async(url,options)=>String(url).endsWith('/ssqm1802')?
+  Response.json({dataHeader:{resultCode:'200',processFlag:'A'},dataBody:{ordr_psbl_csh:String(fill.price),mx_ordr_psbl_amt:'200000'}}):fallback(url,options)
+ try{
+  const db=new Db()
+  assert.equal(await processLiveFill(db,env('mock-short-cash'),fill,monday),'insufficient_cash')
+  assert.deepEqual(db.actions,[])
+ }finally{globalThis.fetch=fallback;broker.restore();restoreClock()}
+})
+
 test('live buy prechecks prefer private account reads and only fall back for the failing read',async()=>{
  const restoreClock=holdClock()
  const broker=mockBroker()

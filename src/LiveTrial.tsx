@@ -20,6 +20,7 @@ const decisionLabels:Record<string,string>={
  order_auth_not_sent:'KB 인증 실패 · 실제 주문 미전송 (자동매매 재시도 없음)',
  unknown_order_result:'주문 접수 여부 미확정 · 원장 확인 필요',
  budget_exceeded:`1주와 현금 여유분이 ${LIVE_BUY_LIMIT_LABEL} 한도를 초과해 매수 보류`,
+ insufficient_cash:'주문 미전송 · KB 주문가능금액 부족',
  history_unavailable:'KB 주문·체결 조회 미확인 · 신규 매수 보류',
  buying_power_unverified:'주문 미전송 · KB 주문가능금액 확인 실패',
  buy_holdings_unverified:'주문 미전송 · KB 보유수량 교차 확인 실패',

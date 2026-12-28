@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {DatabaseSync} from 'node:sqlite'
 import { build } from 'esbuild'
 const result=await build({entryPoints:['worker/src/liveTrial.ts'],bundle:true,platform:'node',format:'esm',write:false})
 const {liveTrialApi,validateTrialCandidate,observePaperFill,recordLiveDecision}=await import('data:text/javascript;base64,'+Buffer.from(result.outputFiles[0].contents).toString('base64'))
@@ -62,6 +63,23 @@ test('audit only uses committed BUY fill, one unique candidate per day, never br
  assert.equal(await observePaperFill(state,{...fill,side:'SELL'},now),false)
  assert.equal(state.entries.length,1)
  assert.equal(state.entries[0].notional,9000)
+})
+
+test('a later order result replaces a precheck hold of the same signal and is then final',async()=>{
+ const sql=new DatabaseSync(':memory:')
+ sql.exec('CREATE TABLE live_trial_activity (event_id TEXT PRIMARY KEY, code TEXT NOT NULL, side TEXT NOT NULL, decision TEXT NOT NULL, checked_at TEXT NOT NULL)')
+ const state={prepare:text=>({bind:(...params)=>({run:async()=>sql.prepare(text).run(...params)})})}
+ const fill={id:'retried-signal',code:'011200',side:'BUY'}
+ const later=new Date(now.getTime()+60_000)
+ const saved=()=>({...sql.prepare('SELECT decision,checked_at FROM live_trial_activity').get()})
+ try{
+  await recordLiveDecision(state,fill,'buy_holdings_unverified',now)
+  await recordLiveDecision(state,fill,'duplicate_or_blocked',later)
+  assert.deepEqual(saved(),{decision:'buy_holdings_unverified',checked_at:now.toISOString()})
+  await recordLiveDecision(state,fill,'accepted_not_filled',later)
+  await recordLiveDecision(state,fill,'rejected',new Date(later.getTime()+60_000))
+  assert.deepEqual(saved(),{decision:'accepted_not_filled',checked_at:later.toISOString()})
+ }finally{sql.close()}
 })
 
 test('broker decision stays available through status and keeps the original result on replay',async()=>{

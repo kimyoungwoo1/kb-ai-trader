@@ -1,4 +1,5 @@
 import {runLiveExits,runLiveEntries} from './liveStrategy'
+import {announceLiveOrders} from './liveOrderNotices'
 import {fetchDartScan} from './dartScan'
 import {kbQuotePrice} from './kbQuotePrice'
 import {KbWatchUnavailable} from './marketScan'
@@ -1541,6 +1542,11 @@ const service = {
       return;
     }
     context.waitUntil((async()=>{
+      // Right after each order step, so the owner hears of an order before it fills.
+      const announce=async()=>{
+        try{await announceLiveOrders(env)}
+        catch{console.warn('Live order notices unavailable')}
+      };
       let outcome:Awaited<ReturnType<typeof runMonitoredScan>>|null=null;
       if(phase==='market'&&env.PAPER_DB){
         // Stop losses need the token as well, so a missing one is requested before anything else.
@@ -1550,17 +1556,20 @@ const service = {
         let exits={held:0,failed:1};
         try{exits=await runLiveExits(env.PAPER_DB,env,post)}
         catch{console.warn('Live exit check unavailable')}
+        await announce();
         outcome=await runMonitoredScan(env.PAPER_DB,post,gate.enabled,exits,now);
       }
       if(env.PAPER_DB){
         if(phase==='market'){
           try{await runLiveEntries(env.PAPER_DB,env,post)}
           catch{console.warn('Live entry account or quote read unavailable')}
+          await announce();
         }
         // Reconcile only known KB order IDs; never infer that an unanswered
         // order was rejected and never submit a duplicate order.
         try{await reconcileLiveOrders(env.PAPER_DB,env)}
         catch{console.warn('Real pilot reconciliation unavailable')}
+        await announce();
         if(phase==='market'){
           // Cancel still-open limit orders at most once after 5 minutes.
           // An irrevocable D1 cancel claim is written before any broker request.
