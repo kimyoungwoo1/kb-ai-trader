@@ -36,7 +36,7 @@ test('Korean weekday pre-open Cron warms OAuth once and writes only the encrypte
     assert.equal(grants,1)
     assert.ok(stored)
     assert.ok(!stored.includes('mock-open-secret'))
-    for(const minute of [52,54,56,58])
+    for(const minute of [51,52,53,54,55,56,57,58,59])
       await invoke('2026-11-22T23:'+minute+':00Z')
     assert.equal(grants,1)
   }finally{globalThis.fetch=original}

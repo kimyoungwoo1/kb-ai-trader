@@ -9,7 +9,7 @@ import LiveReadiness from './LiveReadiness'
 import {isPositionClosed,domesticCode,reservedPilotAmount,type AccountHolding,type AccountValuation} from './liveAccountView'
 export type LiveOrder={id:string;code:string;side:'BUY'|'SELL';trading_day:string;quantity:number;limit_price:number;reserved_won:number;filled_quantity:number;state:string;broker_order_id:string|null;cancel_status?:string|null;cancel_order_no?:string|null;updated_at:string;retry_exempt?:number;write_diagnostic?:string|null}
 type LiveProgress={
- scan:{checkedAt:string;candidates:number}|null;universe?:{date:string|null;count:number;total:number;ready:boolean;building:boolean;error:string|null}|null;health?:ScanHealth|null;tick:{result:string;message:string;finished_at:string;scanned:number}|null;
+ scan:{checkedAt:string;candidates:number}|null;universe?:{date:string|null;count:number;total:number;ready:boolean;building:boolean;error:string|null}|null;health?:ScanHealth|null;token?:{issuedAt:string|null;failures:number;failedAt:string|null;reason:string|null}|null;tick:{result:string;message:string;finished_at:string;scanned:number}|null;
  decisions:{event_id:string;code:string;side:string;decision:string;checked_at:string}[]
 }
 type TrialStatus={enabled:boolean;armed?:boolean;hardEnabled?:boolean;mode:string;message:string;limits:{budget:number;maxDailyBuys:number;maxSymbols:number;orderType:string};orders?:LiveOrder[];candidates?:{code:string;name?:string|null}[];progress?:LiveProgress|null}
@@ -259,6 +259,8 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
   for(const row of [...(status?.candidates??[]),...holdings])if(row.name&&row.name!=='종목명 없음')names.set(domesticCode(row.code),row.name)
   const decisions=status?.progress?.decisions??[]
   const health=status?.progress?.health
+  const kbToken=status?.progress?.token
+  const tokenFailing=!!kbToken?.failedAt&&(!kbToken.issuedAt||kbToken.failedAt>kbToken.issuedAt)
   const verdict=status&&!statusError?scanVerdict(health,status.enabled,armed):null
   const decisionRow=(item:LiveProgress['decisions'][number])=><li key={item.event_id} className="live-log-row">
     <time dateTime={item.checked_at}>{shortTime(item.checked_at)}</time>
@@ -334,6 +336,9 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
           <div><small>최근 서버 감시</small>{status.progress.tick?<>
             <strong>{status.progress.tick.message}</strong><time dateTime={status.progress.tick.finished_at}>{shortTime(status.progress.tick.finished_at)}</time></>:<strong>기록 없음</strong>}</div>
         </div>
+        {kbToken&&(tokenFailing
+          ?<p className="live-trial-inline-error">KB 토큰 발급 실패 · 오늘 {kbToken.failures}회 · 마지막 {shortTime(kbToken.failedAt!)} · {kbToken.reason} · 쓸 수 있는 토큰이 없으면 매수와 자동 손절이 모두 멈춥니다.</p>
+          :kbToken.issuedAt&&<p className="notification-hint">KB 토큰 {shortTime(kbToken.issuedAt)} 발급{kbToken.failures>0?' · 오늘 실패 '+kbToken.failures+'회':''}</p>)}
         {health?.problem&&<p className="notification-hint live-problem">다시 시도한 이유: {health.causes.map(cause=>cause.label+' '+cause.count+'회').join(', ')} · 마지막 {shortTime(health.problem.at)} · {health.problem.message}</p>}
         {health?.report&&<>
           <h4 className="live-subheading">최근 검사한 종목 <small>{shortTime(health.report.checkedAt)} · {health.report.stocks.length}종목</small></h4>

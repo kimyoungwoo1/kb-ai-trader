@@ -7,7 +7,7 @@ import {buildLiveUniverse,isUniverseBuildTime} from './liveUniverse'
 import { handleNotifications, publishNotification } from './notifications'
 import { liveTrialApi } from './liveTrial'
 import { getLiveGate, reconcileLiveOrders, cancelStaleLiveOrders } from './liveExecution'
-import { getKbAccessToken, clearKbAccessToken, revokeKbAccessToken, kbBaseUrl, KbAuthError, isKbOpeningWarmup, prepareKbOpeningToken } from './kbToken'
+import { getKbAccessToken, clearKbAccessToken, revokeKbAccessToken, kbBaseUrl, KbAuthError, isKbOpeningWarmup, prepareKbOpeningToken, ensureKbToken } from './kbToken'
 import {readKbAccountJson,fetchKbObserved,isKbGatewayFailure,isKbReadTransportFailure,accountRead,marketRead,readWithBackup,type MarketEgress} from './kbAccountRead'
 import {runAccountBatch} from './kbAccountBatch'
 import {accountSnapshots} from './kbAccountSnapshots'
@@ -1543,11 +1543,13 @@ const service = {
     context.waitUntil((async()=>{
       let outcome:Awaited<ReturnType<typeof runMonitoredScan>>|null=null;
       if(phase==='market'&&env.PAPER_DB){
+        // Stop losses need the token as well, so a missing one is requested before anything else.
+        const gate=await getLiveGate(env.PAPER_DB,env,now);
+        if(gate.enabled)await ensureKbToken(env);
         // Exits come first: a slow or failed candidate scan must never delay a stop loss.
         let exits={held:0,failed:1};
         try{exits=await runLiveExits(env.PAPER_DB,env,post)}
         catch{console.warn('Live exit check unavailable')}
-        const gate=await getLiveGate(env.PAPER_DB,env,now);
         outcome=await runMonitoredScan(env.PAPER_DB,post,gate.enabled,exits,now);
       }
       if(env.PAPER_DB){

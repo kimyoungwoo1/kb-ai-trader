@@ -152,3 +152,59 @@ test('concurrent isolates use a single D1 OAuth issuer and the encrypted result'
   assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM kb_oauth_issue_lease').get().n,0)
  }finally{globalThis.fetch=old;sql.close()}
 })
+
+const sqlite=()=>{
+ const sql=new DatabaseSync(':memory:')
+ sql.exec('CREATE TABLE kb_oauth_issue_lease(scope TEXT PRIMARY KEY,owner TEXT NOT NULL,expires_at INTEGER NOT NULL); CREATE TABLE kb_oauth_token_cache(id INTEGER PRIMARY KEY,key_fingerprint TEXT,nonce_b64 TEXT,token_b64 TEXT,expires_at INTEGER); CREATE TABLE kb_oauth_issue_log (id INTEGER PRIMARY KEY CHECK(id=1),day TEXT NOT NULL,issued_at TEXT,failures INTEGER NOT NULL DEFAULT 0,failed_at TEXT,reason TEXT)')
+ return {sql,prepare(query){const stmt=sql.prepare(query);return {first:async()=>stmt.get(),bind(...args){return {first:async()=>stmt.get(...args),run:async()=>{const {changes}=stmt.run(...args);return {meta:{changes}}}}}}}}
+}
+
+test('issuance failures are recorded per day without secrets and shown to a waiting isolate',async ctx=>{
+ const store=sqlite(),env={...config,KB_APP_KEY:'issue-log-key',PAPER_DB:store},old=globalThis.fetch
+ ctx.mock.timers.enable({apis:['Date'],now:new Date('2026-12-27T23:50:00Z')})
+ let status=503
+ globalThis.fetch=async()=>status===200?Response.json({dataBody:{access_token:'logged-secret',expires_in:86400}}):new Response('private body',{status})
+ try{
+  const a=await load('log-a')
+  await assert.rejects(a.getKbAccessToken(env),/HTTP 503/)
+  await assert.rejects(a.getKbAccessToken(env),/HTTP 503/)
+  assert.deepEqual(await a.readKbTokenLog(store),{day:'2026-12-28',issuedAt:null,failures:2,
+   failedAt:'2026-12-27T23:50:00.000Z',reason:'KB 토큰 발급 실패 (HTTP 503)'})
+  // Another server run holds the lease: the page must show why it keeps failing.
+  store.sql.exec("UPDATE kb_oauth_issue_lease SET owner='x'")
+  const scope=Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(['oauth-lease',env.KB_APP_KEY,'https://developer.kbsec.com:32484'])))).toString('base64')
+  store.sql.prepare('INSERT INTO kb_oauth_issue_lease VALUES(?,?,?)').run(scope,'other',Date.now()+45_000)
+  await assert.rejects((await load('log-b')).getKbAccessToken(env),/발급 진행 중.*직전 실패 08:50 KB 토큰 발급 실패 \(HTTP 503\)/)
+  store.sql.exec('DELETE FROM kb_oauth_issue_lease')
+  ctx.mock.timers.setTime(Date.parse('2026-12-27T23:51:00Z'));status=200
+  await a.getKbAccessToken(env)
+  const log=await a.readKbTokenLog(store)
+  assert.equal(log.issuedAt,'2026-12-27T23:51:00.000Z');assert.equal(log.failures,2)
+  assert.ok(!JSON.stringify(store.sql.prepare('SELECT * FROM kb_oauth_issue_log').all()).includes('secret'))
+  ctx.mock.timers.setTime(Date.parse('2026-12-28T23:50:00Z'))
+  assert.equal(await a.readKbTokenLog(store),null)
+ }finally{globalThis.fetch=old;store.sql.close()}
+})
+
+test('one failed server attempt is reused briefly, then KB is asked again',async ctx=>{
+ const store=sqlite(),env={...config,KB_APP_KEY:'hold-failure-key',PAPER_DB:store},old=globalThis.fetch
+ ctx.mock.timers.enable({apis:['Date'],now:new Date('2026-12-28T00:10:00Z')})
+ let asked=0,ok=false
+ globalThis.fetch=async()=>{asked++;return ok?Response.json({dataBody:{access_token:'recovered',expires_in:86400}}):new Response('',{status:500})}
+ try{
+  const a=await load('hold-a')
+  assert.equal(await a.ensureKbToken(env),false)
+  await assert.rejects(a.getKbAccessToken(env),/HTTP 500/)
+  assert.equal(asked,1)
+  // A token another isolate obtained in the meantime is used at once.
+  ok=true
+  await (await load('hold-b')).getKbAccessToken(env)
+  assert.equal(await a.getKbAccessToken(env),'recovered')
+  assert.equal(asked,2)
+  store.sql.exec('DELETE FROM kb_oauth_token_cache')
+  const c=await load('hold-c');ok=false
+  assert.equal(await c.ensureKbToken(env),false)
+  ctx.mock.timers.setTime(Date.parse('2026-12-28T00:11:00Z'));ok=true
+  assert.equal(await c.ensureKbToken(env),true)
+ }finally{globalThis.fetch=old;store.sql.close()}
+})

@@ -384,6 +384,7 @@ async function main(){
       "CREATE TABLE IF NOT EXISTS kb_account_display_snapshot (scope TEXT NOT NULL,item TEXT NOT NULL,checked_at TEXT NOT NULL,nonce TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(scope,item))",
       "CREATE TABLE IF NOT EXISTS kb_oauth_token_cache (id INTEGER PRIMARY KEY CHECK(id=1),key_fingerprint TEXT NOT NULL,nonce_b64 TEXT NOT NULL,token_b64 TEXT NOT NULL,expires_at INTEGER NOT NULL)",
       "CREATE TABLE IF NOT EXISTS kb_oauth_issue_lease (scope TEXT PRIMARY KEY,owner TEXT NOT NULL,expires_at INTEGER NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS kb_oauth_issue_log (id INTEGER PRIMARY KEY CHECK(id=1),day TEXT NOT NULL,issued_at TEXT,failures INTEGER NOT NULL DEFAULT 0,failed_at TEXT,reason TEXT)",
       "CREATE TABLE IF NOT EXISTS live_universe (id INTEGER PRIMARY KEY CHECK(id=1), busy_until INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, state_json TEXT NOT NULL)",
       "CREATE TABLE IF NOT EXISTS live_market_scan (id INTEGER PRIMARY KEY CHECK(id=1), cycle_slot INTEGER NOT NULL DEFAULT -1, busy_until INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, state_json TEXT NOT NULL)",
       "CREATE TABLE IF NOT EXISTS live_execution_gate (id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)), trading_day TEXT, updated_at TEXT NOT NULL)",
