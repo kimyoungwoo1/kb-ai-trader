@@ -721,3 +721,6 @@ footer{display:flex;justify-content:space-between;padding:19px 2px 0;color:#6574
   .live-page .live-balance-table td:first-child{align-items:baseline;padding-bottom:6px}
   .live-page .live-balance-table td[data-label]:before{content:attr(data-label);color:#a9b8cc}
 }
+
+.build-version{color:#8fa3c4;font-size:12px;white-space:nowrap}
+@media(max-width:700px){.build-version{font-size:11px;white-space:normal;text-align:right}}
