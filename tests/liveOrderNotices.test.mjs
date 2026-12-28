@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs'
 import {DatabaseSync} from 'node:sqlite'
 import {build} from 'esbuild'
 const built=await build({entryPoints:['worker/src/liveOrderNotices.ts'],bundle:true,platform:'node',format:'esm',write:false})
-const {announceLiveOrders,announceUnconfirmedOrders,orderNotice}=await import('data:text/javascript;base64,'+Buffer.from(built.outputFiles[0].contents).toString('base64'))
+const {announceLiveOrders,announceUnconfirmedOrders,announceBlockedSells,orderNotice}=await import('data:text/javascript;base64,'+Buffer.from(built.outputFiles[0].contents).toString('base64'))
 const now=new Date('2026-12-28T02:13:30.000Z')
 function open(){
  const sql=new DatabaseSync(':memory:')
@@ -76,5 +76,16 @@ test('an accepted buy that stays unconfirmed warns that no stop loss runs, with 
   assert.equal(inbox()[0].title,'매수 체결 확인 지연 · 011200')
   assert.match(inbox()[0].body,/손절·익절이 작동하지 않습니다.*이유: KB 조회 시간 초과/)
   assert.equal(await announceUnconfirmedOrders({PAPER_DB:db},reasons,new Date(later.getTime()+30*60_000)),1)
+ }finally{sql.close()}
+})
+test('a due sale that was not sent is pushed with its reason, once per half hour',async()=>{
+ const {sql,db,inbox}=open()
+ try{
+  const blocked=[{code:'011200',decision:'real_holding_insufficient'}]
+  assert.equal(await announceBlockedSells({PAPER_DB:db},[],now),0)
+  assert.equal(await announceBlockedSells({PAPER_DB:db},blocked,now),1)
+  assert.equal(await announceBlockedSells({PAPER_DB:db},blocked,now),0)
+  assert.equal(inbox()[0].title,'자동 매도 미전송 · 011200')
+  assert.match(inbox()[0].body,/주문 가능 수량 부족/)
  }finally{sql.close()}
 })

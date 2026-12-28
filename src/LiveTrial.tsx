@@ -2,7 +2,7 @@ import {LIVE_BUY_CONFIRMATION,LIVE_BUY_LIMIT_LABEL,LIVE_BUY_LIMIT_WON,LIVE_MAX_P
 import {kstTradingDay} from './marketSession'
 import { useCallback, useEffect, useState } from 'react'
 import { AlertTriangle, CheckCircle2, ChevronDown, Lock, RefreshCw, ShieldCheck, Clock } from 'lucide-react'
-import {scanVerdict,type ScanHealth} from './liveHealth'
+import {scanVerdict,currentChecks,type ScanHealth} from './liveHealth'
 import LiveOrderLookup from './LiveOrderLookup'
 import LiveAccountHoldings from './LiveAccountHoldings'
 import LiveReadiness from './LiveReadiness'
@@ -261,7 +261,9 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
   const decisions=status?.progress?.decisions??[]
   const health=status?.progress?.health
   const kbToken=status?.progress?.token
-  const tokenFailing=!!kbToken?.failedAt&&(!kbToken.issuedAt||kbToken.failedAt>kbToken.issuedAt)
+  const orders=status?.orders??[]
+  const heldCodes=new Set(orders.filter(order=>order.side==='BUY'&&order.filled_quantity>0&&!isPositionClosed(order)&&
+    !orders.some(sale=>sale.side==='SELL'&&sale.state==='FILLED'&&sale.code===order.code&&sale.trading_day>=order.trading_day)).map(order=>order.code))
   const verdict=status&&!statusError?scanVerdict(health,status.enabled,armed):null
   const decisionRow=(item:LiveProgress['decisions'][number])=><li key={item.event_id} className="live-log-row">
     <time dateTime={item.checked_at}>{shortTime(item.checked_at)}</time>
@@ -337,16 +339,23 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
           <div><small>최근 서버 감시</small>{status.progress.tick?<>
             <strong>{status.progress.tick.message}</strong><time dateTime={status.progress.tick.finished_at}>{shortTime(status.progress.tick.finished_at)}</time></>:<strong>기록 없음</strong>}</div>
         </div>
-        {kbToken&&(tokenFailing
-          ?<p className="live-trial-inline-error">KB 토큰 발급 실패 · 오늘 {kbToken.failures}회 · 마지막 {shortTime(kbToken.failedAt!)} · {kbToken.reason} · 쓸 수 있는 토큰이 없으면 매수와 자동 손절이 모두 멈춥니다.</p>
-          :kbToken.issuedAt&&<p className="notification-hint">KB 토큰 {shortTime(kbToken.issuedAt)} 발급{kbToken.failures>0?' · 오늘 실패 '+kbToken.failures+'회':''}</p>)}
-        {health?.problem&&<p className="notification-hint live-problem">다시 시도한 이유: {health.causes.map(cause=>cause.label+' '+cause.count+'회').join(', ')} · 마지막 {shortTime(health.problem.at)} · {health.problem.message}</p>}
+        {health&&status.enabled&&<>
+          <h4 className="live-subheading">지금 상태</h4>
+          <div className="live-pulse live-checks">{currentChecks(health,kbToken).map(check=><div key={check.label} className={'is-'+check.tone}>
+            <small>{check.label}</small><strong>{check.state}</strong><span>{check.detail}{check.at?' · '+shortTime(check.at):''}</span></div>)}</div>
+        </>}
+        {!!(health?.causes.length||kbToken?.failures)&&<details className="live-more live-past"><summary>오늘 지난 실패 기록 (지금 상태와 별개)</summary>
+          {!!kbToken?.failures&&<p className="notification-hint">KB 토큰 발급 실패 {kbToken.failures}회{kbToken.failedAt?' · 마지막 '+shortTime(kbToken.failedAt):''}{kbToken.reason?' · '+kbToken.reason:''}</p>}
+          {!!health?.causes.length&&<p className="notification-hint">다시 시도한 이유: {health.causes.map(cause=>cause.label+' '+cause.count+'회').join(', ')}</p>}
+          {health?.problem&&<p className="notification-hint">마지막 검사 실패 {shortTime(health.problem.at)} · {health.problem.message}</p>}
+        </details>}
         {health?.report&&<>
           <h4 className="live-subheading">최근 검사한 종목 <small>{shortTime(health.report.checkedAt)} · {health.report.stocks.length}종목</small></h4>
           {health.report.held&&<p className="live-trial-inline-error">{health.report.held} · 이 검사로는 매수하지 않습니다.</p>}
           <ul className="live-log">{health.report.stocks.map(stock=><li key={stock.code} className="live-scan-row">
             <StockName code={stock.code} name={stock.name}/><span className="live-scan-price">{stock.price===null?'-':won(stock.price)}</span>
-            {stock.outcome==='candidate'?<span className="live-log-result is-info">조건 충족 · 검사 후 3분 안에 {won(stock.trigger??0)}{stock.ceiling?'~'+won(stock.ceiling):' 이상'}이면 주문 직전 검사로 진행</span>
+            {stock.outcome==='candidate'&&heldCodes.has(stock.code)?<span className="live-log-result is-muted">이미 보유 중 · 추가 매수하지 않음</span>
+              :stock.outcome==='candidate'?<span className="live-log-result is-info">조건 충족 · 검사 후 3분 안에 {won(stock.trigger??0)}{stock.ceiling?'~'+won(stock.ceiling):' 이상'}이면 주문 직전 검사로 진행</span>
               :<span className={'live-log-result is-'+(stock.outcome==='missed'?'muted':'warn')}>{stock.reasons.join(' · ')}</span>}
           </li>)}</ul>
         </>}

@@ -1,5 +1,5 @@
-import {runLiveExits,runLiveEntries} from './liveStrategy'
-import {announceLiveOrders,announceUnconfirmedOrders} from './liveOrderNotices'
+import {runLiveExits,runLiveEntries,type ExitCheck} from './liveStrategy'
+import {announceLiveOrders,announceUnconfirmedOrders,announceBlockedSells} from './liveOrderNotices'
 import {fetchDartScan} from './dartScan'
 import {kbQuotePrice} from './kbQuotePrice'
 import {KbWatchUnavailable} from './marketScan'
@@ -1553,10 +1553,12 @@ const service = {
         const gate=await getLiveGate(env.PAPER_DB,env,now);
         if(gate.enabled)await ensureKbToken(env);
         // Exits come first: a slow or failed candidate scan must never delay a stop loss.
-        let exits={held:0,failed:1};
+        let exits:ExitCheck={held:0,failed:1};
         try{exits=await runLiveExits(env.PAPER_DB,env,post)}
         catch{console.warn('Live exit check unavailable')}
         await announce();
+        try{await announceBlockedSells(env,exits.blocked??[])}
+        catch{console.warn('Live blocked sell notices unavailable')}
         outcome=await runMonitoredScan(env.PAPER_DB,post,gate.enabled,exits,now);
       }
       if(env.PAPER_DB){
