@@ -46,24 +46,53 @@ export function orderNotice(row:Row,name:string,now=new Date()):{stage:string;ti
  }
 }
 
-export async function announceLiveOrders(env:Env,now=new Date()):Promise<number>{
- const db=env.PAPER_DB
- if(!db)return 0
- const found=await db.prepare('SELECT id,code,side,quantity,limit_price,filled_quantity,state,broker_order_id,write_diagnostic,updated_at '+
-  'FROM live_order_journal WHERE updated_at>=? ORDER BY updated_at LIMIT 10')
-  .bind(new Date(now.getTime()-RECENT_MS).toISOString()).all()
- const rows:Row[]=found?.results??[]
- if(!rows.length)return 0
+const COLUMNS='id,code,side,quantity,limit_price,filled_quantity,state,broker_order_id,write_diagnostic,updated_at'
+async function stockNames(db:any,now:Date):Promise<Map<string,string>>{
  const names=new Map<string,string>()
  try{
   for(const item of [...(await readLiveUniverse(db,now)??[]),...((await readLiveScan(db))?.candidates??[])])
    if(item.name)names.set(item.code,item.name)
  }catch{/* The stock code alone still identifies the order. */}
+ return names
+}
+
+export async function announceLiveOrders(env:Env,now=new Date()):Promise<number>{
+ const db=env.PAPER_DB
+ if(!db)return 0
+ const found=await db.prepare('SELECT '+COLUMNS+' FROM live_order_journal WHERE updated_at>=? ORDER BY updated_at LIMIT 10')
+  .bind(new Date(now.getTime()-RECENT_MS).toISOString()).all()
+ const rows:Row[]=found?.results??[]
+ if(!rows.length)return 0
+ const names=await stockNames(db,now)
  let sent=0
  for(const row of rows)try{
   const notice=orderNotice(row,names.get(row.code)??row.code,now)
   if(notice&&await publishNotification(env,{eventKey:'order:'+row.id+':'+notice.stage,kind:'trade',
    title:notice.title,body:notice.body}))sent++
  }catch{console.warn('Live order notice unavailable')}
+ return sent
+}
+
+/** An order KB accepted but whose result stays unread has no stop loss yet, so the owner must know. */
+const UNCONFIRMED_AFTER_MS=3*60_000
+const UNCONFIRMED_REPEAT_MS=30*60_000
+export async function announceUnconfirmedOrders(env:Env,reasons:Record<string,string>,now=new Date()):Promise<number>{
+ const db=env.PAPER_DB
+ const ids=Object.keys(reasons)
+ if(!db||!ids.length)return 0
+ const found=await db.prepare('SELECT '+COLUMNS+" FROM live_order_journal WHERE state IN ('ACCEPTED','PARTIAL') AND created_at<=? ORDER BY created_at LIMIT 10")
+  .bind(new Date(now.getTime()-UNCONFIRMED_AFTER_MS).toISOString()).all()
+ const rows=((found?.results??[]) as Row[]).filter(row=>ids.includes(row.id))
+ if(!rows.length)return 0
+ const names=await stockNames(db,now)
+ let sent=0
+ for(const row of rows)try{
+  const name=names.get(row.code)??row.code
+  if(await publishNotification(env,{eventKey:'order:'+row.id+':unconfirmed-'+Math.floor(now.getTime()/UNCONFIRMED_REPEAT_MS),
+   kind:'trade',title:(row.side==='BUY'?'매수':'매도')+' 체결 확인 지연 · '+name,
+   body:'KB 체결 결과를 아직 확인하지 못했습니다.'+
+    (row.side==='BUY'?' 확인될 때까지 자동 손절·익절이 작동하지 않습니다.':'')+
+    ' M-able에서 직접 확인해 주세요. 이유: '+reasons[row.id]}))sent++
+ }catch{console.warn('Live order delay notice unavailable')}
  return sent
 }

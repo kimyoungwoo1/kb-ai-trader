@@ -8,7 +8,7 @@ import {LIVE_BUY_LIMIT_LABEL,LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BU
  */
 import {accountRead,fetchKbObserved,type KbAccountEgress} from './kbAccountRead'
 import {readKbBuyingPower,evaluateBuyPreview} from './liveRiskPreflight'
-import {lookupKbOrder,lookupKbCancelEvidence,listKbRecentOrders,classifyKbOrderHistoryError,confirmKbCancelLines,makeLimitOrder} from './kbOrderContract'
+import {lookupKbOrder,describeOrderLookupError,lookupKbCancelEvidence,listKbRecentOrders,classifyKbOrderHistoryError,confirmKbCancelLines,makeLimitOrder} from './kbOrderContract'
 import {submitKbLimitOnce,submitKbCancelOnce,type BrokerWriteDiagnostic,type BrokerWriteObserver} from './kbOrderSubmit'
 import {getKbAccessToken,kbBaseUrl,type KbCredentials} from './kbToken'
 import {readLiveBuyJournalSummary,transitionOrder,MAX_MANUAL_BUY_FAILURES,openBuySql,dailyBuysBlocked,type OrderRecord} from './liveOrderJournal'
@@ -739,8 +739,10 @@ export async function closeManualPosition(db:Db,env:LiveEnv,id:string,now=new Da
  return {decision:'closed',message:'KB 매도 체결과 보유 0주 확인 · 수동 매수 기록을 종결했습니다.'}
 }
 
-export async function reconcileLiveOrders(db:Db|undefined,env:LiveEnv):Promise<{checked:number;updated:number;unresolved:number}>{
- if(!db)return {checked:0,updated:0,unresolved:0}
+export async function reconcileLiveOrders(db:Db|undefined,env:LiveEnv):Promise<{checked:number;updated:number;unresolved:number;reasons:Record<string,string>}>{
+ // Why each order could not be settled in this run, for the owner's delay notice.
+ const reasons:Record<string,string>={}
+ if(!db)return {checked:0,updated:0,unresolved:0,reasons}
  const result=await db.prepare("SELECT * FROM live_order_journal WHERE state IN ('SENDING','UNKNOWN','ACCEPTED','PARTIAL','CANCEL_REQUESTED') ORDER BY created_at LIMIT 10").all()
  const rows=Array.isArray(result?.results)?result.results:[]
  let checked=0,updated=0,unresolved=0
@@ -783,9 +785,9 @@ export async function reconcileLiveOrders(db:Db|undefined,env:LiveEnv):Promise<{
    let found
    // Stop-loss checks start only after a fill is confirmed, so this read also gets the Seoul route.
    try{found=await lookupKbOrder(env,dateToKb(row.tradingDay),row.brokerOrderId,row.code,row.side,env.KB_MARKET_EGRESS)}
-   catch{unresolved++;continue}
+   catch(error){reasons[row.id]=describeOrderLookupError(error);unresolved++;continue}
    checked++
-   if(!found.found||!found.order){unresolved++;continue}
+   if(!found.found||!found.order){reasons[row.id]='KB 오늘 내역에 이 주문번호 없음';unresolved++;continue}
    actual=found.order
   }
   if(canceled){
@@ -802,13 +804,14 @@ export async function reconcileLiveOrders(db:Db|undefined,env:LiveEnv):Promise<{
   if(!actual){unresolved++;continue}
   if(actual.orderQuantity!==row.quantity||actual.orderPrice!==row.limitPrice||
      actual.filledQuantity<row.filledQuantity){
+    reasons[row.id]='주문 내용 불일치 · KB '+actual.orderQuantity+'주 × '+actual.orderPrice+'원, 체결 '+actual.filledQuantity+'주'
     unresolved++;continue
   }
   let next:'ACCEPTED'|'PARTIAL'|'FILLED'|'CANCEL_REQUESTED'
   if(actual.filledQuantity===row.quantity&&actual.remainingQuantity===0)next='FILLED'
   else if(actual.remainingQuantity>0)
    next=row.state==='CANCEL_REQUESTED'?'CANCEL_REQUESTED':actual.filledQuantity>0?'PARTIAL':'ACCEPTED'
-  else{unresolved++;continue}
+  else{reasons[row.id]='KB 체결·미체결 수량이 주문 수량과 맞지 않음';unresolved++;continue}
   if(next===row.state&&actual.filledQuantity===row.filledQuantity)continue
   try{
    transitionOrder(row,next,actual.filledQuantity,row.brokerOrderId)
@@ -817,5 +820,5 @@ export async function reconcileLiveOrders(db:Db|undefined,env:LiveEnv):Promise<{
    if(changed(updatedRow))updated++;else unresolved++
   }catch{unresolved++}
  }
- return {checked,updated,unresolved}
+ return {checked,updated,unresolved,reasons}
 }

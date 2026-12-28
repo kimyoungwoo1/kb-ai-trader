@@ -1,5 +1,5 @@
 import {runLiveExits,runLiveEntries} from './liveStrategy'
-import {announceLiveOrders} from './liveOrderNotices'
+import {announceLiveOrders,announceUnconfirmedOrders} from './liveOrderNotices'
 import {fetchDartScan} from './dartScan'
 import {kbQuotePrice} from './kbQuotePrice'
 import {KbWatchUnavailable} from './marketScan'
@@ -1567,9 +1567,12 @@ const service = {
         }
         // Reconcile only known KB order IDs; never infer that an unanswered
         // order was rejected and never submit a duplicate order.
-        try{await reconcileLiveOrders(env.PAPER_DB,env)}
+        let unconfirmed:Record<string,string>={};
+        try{unconfirmed=(await reconcileLiveOrders(env.PAPER_DB,env)).reasons}
         catch{console.warn('Real pilot reconciliation unavailable')}
         await announce();
+        try{await announceUnconfirmedOrders(env,unconfirmed)}
+        catch{console.warn('Live order delay notices unavailable')}
         if(phase==='market'){
           // Cancel still-open limit orders at most once after 5 minutes.
           // An irrevocable D1 cancel claim is written before any broker request.

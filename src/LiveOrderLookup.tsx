@@ -3,7 +3,7 @@ import {useState} from 'react'
 type Order={orderNo:string;orderDate:string;code:string;side:'BUY'|'SELL'|'UNKNOWN';
  orderQuantity:number;filledQuantity:number;remainingQuantity:number;orderPrice:number}
 type RecentResponse={success:boolean;orders:Order[];checkedDates:string[];failedDates:string[];
- partial:boolean;message:string;view_checked_at?:string;view_cache_age_ms?:number}
+ partial:boolean;message:string;failedReasons?:Record<string,string>;failedAttempts?:Record<string,string[]>;view_checked_at?:string;view_cache_age_ms?:number}
 type ExactResponse={success:boolean;found:boolean;message:string;order?:Order}
 const API='/api/live/trial'
 const won=(n:number)=>n.toLocaleString('ko-KR')
@@ -62,7 +62,7 @@ export default function LiveOrderLookup({token}:{token:string}){
   {recent&&<div style={{display:'grid',gap:9}} aria-live="polite">
    <p className="notification-hint">{recent.message} · 확인 완료 {recent.checkedDates.length}거래일{recent.view_checked_at?' · 조회 '+new Date(recent.view_checked_at).toLocaleTimeString('ko-KR',{timeZone:'Asia/Seoul'}):''}{(recent.view_cache_age_ms??0)>0?' · 표시용 캐시':''}</p>
    {recent.partial&&<p role="alert" className="live-trial-inline-error">
-     일부 조회 실패/페이지 제한이 발생했습니다. 조회되지 않은 거래일: {recent.failedDates.join(', ')||'목록 제한'}
+     일부 조회 실패/페이지 제한이 발생했습니다. 조회되지 않은 거래일: {recent.failedDates.map(day=>day+' ('+[recent.failedReasons?.[day],...(recent.failedAttempts?.[day]??[])].filter(Boolean).join(' · ')+')').join(', ')||'목록 제한'}
    </p>}
    {recent.orders.length>0?<div className="notification-list">
      {recent.orders.map((o,i)=><article key={o.orderDate+'-'+o.orderNo+'-'+o.code+'-'+i}

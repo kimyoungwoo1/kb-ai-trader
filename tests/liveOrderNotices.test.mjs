@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs'
 import {DatabaseSync} from 'node:sqlite'
 import {build} from 'esbuild'
 const built=await build({entryPoints:['worker/src/liveOrderNotices.ts'],bundle:true,platform:'node',format:'esm',write:false})
-const {announceLiveOrders,orderNotice}=await import('data:text/javascript;base64,'+Buffer.from(built.outputFiles[0].contents).toString('base64'))
+const {announceLiveOrders,announceUnconfirmedOrders,orderNotice}=await import('data:text/javascript;base64,'+Buffer.from(built.outputFiles[0].contents).toString('base64'))
 const now=new Date('2026-12-28T02:13:30.000Z')
 function open(){
  const sql=new DatabaseSync(':memory:')
@@ -62,4 +62,19 @@ test('refused, unsent, uncertain and sell orders each say what happened',()=>{
  assert.equal(title({state:'CANCELED'}),'매수 주문 취소 · HMM')
  assert.equal(title({state:'ACCEPTED',side:'SELL'}),'매도 주문 접수 · HMM')
  assert.equal(title({state:'CANCEL_REQUESTED'}),undefined)
+})
+test('an accepted buy that stays unconfirmed warns that no stop loss runs, with the reason, once per half hour',async()=>{
+ const {sql,db,add,inbox}=open()
+ const reasons={'trial-buy-1':'KB 조회 시간 초과'}
+ try{
+  add('trial-buy-1','ACCEPTED',now)
+  assert.equal(await announceUnconfirmedOrders({PAPER_DB:db},reasons,now),0)
+  const later=new Date(now.getTime()+4*60_000)
+  assert.equal(await announceUnconfirmedOrders({PAPER_DB:db},{},later),0)
+  assert.equal(await announceUnconfirmedOrders({PAPER_DB:db},reasons,later),1)
+  assert.equal(await announceUnconfirmedOrders({PAPER_DB:db},reasons,later),0)
+  assert.equal(inbox()[0].title,'매수 체결 확인 지연 · 011200')
+  assert.match(inbox()[0].body,/손절·익절이 작동하지 않습니다.*이유: KB 조회 시간 초과/)
+  assert.equal(await announceUnconfirmedOrders({PAPER_DB:db},reasons,new Date(later.getTime()+30*60_000)),1)
+ }finally{sql.close()}
 })
