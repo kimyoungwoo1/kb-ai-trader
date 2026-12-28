@@ -9,7 +9,7 @@ import {LIVE_BUY_LIMIT_LABEL,LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BU
 import { getLiveGate, disarmLiveTrading, armLiveTrading, submitManualLimitBuy, diagnoseManualBuy, diagnoseAutoBuy, resolveMissingLiveOrder, recoverMissingLiveOrder, closeManualPosition, type LiveEnv } from './liveExecution'
 import { evaluateBuyPreview, readKbBuyingPower } from './liveRiskPreflight'
 import { lookupKbOrder, listKbRecentOrders, listKbRecentOrdersForView } from './kbOrderContract'
-import {KbAuthError} from './kbToken'
+import {KbAuthError,readKbTokenLog} from './kbToken'
 import type {BrokerWriteDiagnostic} from './kbOrderSubmit'
 import {diagnoseLiveReadiness} from './liveReadiness'
 /**
@@ -269,14 +269,15 @@ async function readScanHealth(db:Db,now=new Date()){
 
 async function readLiveProgress(db:Db){
   try{
-    const [scan,universe,health,tick,decisions]=await Promise.all([
+    const [scan,universe,health,token,tick,decisions]=await Promise.all([
       readLiveScan(db),
       readUniverseStatus(db).catch(()=>null),
       readScanHealth(db),
+      readKbTokenLog(db),
       db.prepare("SELECT result,message,finished_at,scanned FROM server_paper_cron_runs WHERE result<>'idle' ORDER BY slot DESC LIMIT 1").first(),
       db.prepare('SELECT event_id,code,side,decision,checked_at FROM live_trial_activity ORDER BY checked_at DESC,event_id DESC LIMIT 10').all(),
     ])
-    return {scan:scan?{checkedAt:scan.checkedAt,candidates:scan.candidates.length}:null,universe,health,tick:tick??null,decisions:decisions.results??[]}
+    return {scan:scan?{checkedAt:scan.checkedAt,candidates:scan.candidates.length}:null,universe,health,token,tick:tick??null,decisions:decisions.results??[]}
   }catch{return null}
 }
 

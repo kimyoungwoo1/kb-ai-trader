@@ -16,6 +16,33 @@ let cached: CachedToken | null = null
 let inflight: Promise<string> | null = null
 let inflightKey = ''
 let rejectedToken: string | null = null
+let recentFailure: { key: string; until: number; error: KbAuthError } | null = null
+
+/** Today's issuance record for the live screen. Fixed texts only: never a token, key or KB response body. */
+export type KbTokenLog = { day: string; issuedAt: string | null; failures: number; failedAt: string | null; reason: string | null }
+const kstDay=(at=Date.now())=>new Date(at+9*3600_000).toISOString().slice(0,10)
+const kstClock=(at:string)=>new Date(Date.parse(at)+9*3600_000).toISOString().slice(11,16)
+async function recordIssue(env:KbCredentials,reason:string|null){
+ if(!env.PAPER_DB)return
+ const now=new Date().toISOString()
+ try{
+  await env.PAPER_DB.prepare(`INSERT INTO kb_oauth_issue_log(id,day,issued_at,failures,failed_at,reason) VALUES(1,?,?,?,?,?)
+    ON CONFLICT(id) DO UPDATE SET
+    issued_at=COALESCE(excluded.issued_at,CASE WHEN kb_oauth_issue_log.day=excluded.day THEN kb_oauth_issue_log.issued_at END),
+    failures=excluded.failures+CASE WHEN kb_oauth_issue_log.day=excluded.day THEN kb_oauth_issue_log.failures ELSE 0 END,
+    failed_at=COALESCE(excluded.failed_at,CASE WHEN kb_oauth_issue_log.day=excluded.day THEN kb_oauth_issue_log.failed_at END),
+    reason=COALESCE(excluded.reason,CASE WHEN kb_oauth_issue_log.day=excluded.day THEN kb_oauth_issue_log.reason END),
+    day=excluded.day`)
+    .bind(kstDay(),reason?null:now,reason?1:0,reason?now:null,reason).run()
+ }catch{/* A missing record must never block authentication. */}
+}
+export async function readKbTokenLog(db:any):Promise<KbTokenLog|null>{
+ try{
+  const row=await db.prepare('SELECT day,issued_at,failures,failed_at,reason FROM kb_oauth_issue_log WHERE id=1').first()
+  return row&&row.day===kstDay()?{day:row.day,issuedAt:row.issued_at??null,failures:Number(row.failures)||0,
+   failedAt:row.failed_at??null,reason:row.reason??null}:null
+ }catch{return null}
+}
 
 // A fresh Cloudflare isolate used to contact KB OAuth for every first request.
 // Store only AES-GCM encrypted access tokens in the existing server-side D1.
@@ -102,14 +129,17 @@ export async function revokeKbAccessToken(env: KbCredentials, token: string): Pr
 export function isKbOpeningWarmup(scheduledAt:Date,now:Date):boolean {
   const scheduled=scheduledAt.getTime(), actual=now.getTime()
   return scheduledAt.getUTCDay()<=4 && scheduledAt.getUTCHours()===23 &&
-    [50,52,54,56,58].includes(scheduledAt.getUTCMinutes()) &&
+    scheduledAt.getUTCMinutes()>=50 &&
     actual>=scheduled && actual-scheduled<120_000 &&
     now.getUTCHours()===23
 }
 
 // Opening warmup needs a token that covers the close reconciliation at 15:35 KST.
 // Normal quote/account/order callers keep the original expiry and reuse policy.
-export async function getKbAccessToken(env: KbCredentials, minimumValidUntil=0): Promise<string> {
+// holdFailureMs lets the later KB reads of the same server run reuse one failed attempt
+// instead of each asking KB again.
+export async function getKbAccessToken(env: KbCredentials, minimumValidUntil=0,
+  {timeoutMs=12_000,holdFailureMs=0}: {timeoutMs?:number;holdFailureMs?:number} = {}): Promise<string> {
   if (!env.KB_APP_KEY || !env.KB_APP_SECRET) throw new KbAuthError('KB 인증키가 없습니다.', 503)
   const key = env.KB_APP_KEY + '\n' + kbBaseUrl(env)
   if (cached?.key === key && Date.now() < cached.expiresAt && cached.expiresAt >= minimumValidUntil) return cached.token
@@ -117,6 +147,7 @@ export async function getKbAccessToken(env: KbCredentials, minimumValidUntil=0):
   const load = async (): Promise<string> => {
     const shared=await loadSharedToken(env,key)
     if(shared && cached?.key===key && cached.expiresAt>=minimumValidUntil)return shared
+    if(recentFailure?.key===key&&Date.now()<recentFailure.until)throw recentFailure.error
     // Cross-isolate lease: wait briefly for the issuer's encrypted result.
     // Older/missing schema or a D1 failure preserves the original fallback.
     const db=env.PAPER_DB
@@ -134,7 +165,11 @@ export async function getKbAccessToken(env: KbCredentials, minimumValidUntil=0):
           const ready=await loadSharedToken(env,key)
           if(ready&&cached?.key===key&&cached.expiresAt>=minimumValidUntil)return ready
         }
-        if(!ownsLease)throw new KbAuthError('다른 서버의 KB 토큰 발급 진행 중 · 다음 조회에서 재사용',503)
+        if(!ownsLease){
+          const log=await readKbTokenLog(db)
+          throw new KbAuthError('다른 서버의 KB 토큰 발급 진행 중 · 다음 조회에서 재사용'+
+            (log?.reason&&log.failedAt&&(!log.issuedAt||log.failedAt>log.issuedAt)?' · 직전 실패 '+kstClock(log.failedAt)+' '+log.reason:''),503)
+        }
       }catch(error){
         if(error instanceof KbAuthError)throw error
         scope=undefined
@@ -158,7 +193,7 @@ export async function getKbAccessToken(env: KbCredentials, minimumValidUntil=0):
             dataHeader: { ipAddr: '127.0.0.1', macAddr: '00:00:00:00:00:00' },
             dataBody: { appKey: env.KB_APP_KEY, appSecret: env.KB_APP_SECRET, grantType: 'client_credentials' },
           }),
-          signal: AbortSignal.timeout(12_000),
+          signal: AbortSignal.timeout(timeoutMs),
         },{requestId,attempt:attempt+1})
         if (response.status === 522 && attempt === 0) {
           await response.body?.cancel().catch(() => {})
@@ -195,7 +230,15 @@ export async function getKbAccessToken(env: KbCredentials, minimumValidUntil=0):
     entry.shared = await saveSharedToken(env,token,expiresAt)
     cached = entry
     rejectedToken=null
+    recentFailure=null
+    await recordIssue(env,null)
     return token
+    }catch(error){
+      if(error instanceof KbAuthError){
+        if(holdFailureMs>0)recentFailure={key,until:Date.now()+holdFailureMs,error}
+        await recordIssue(env,error.message)
+      }
+      throw error
     }finally{
       if(ownsLease&&scope)try{
         await db.prepare('DELETE FROM kb_oauth_issue_lease WHERE scope=? AND owner=?').bind(scope,owner).run()
@@ -212,13 +255,22 @@ export async function getKbAccessToken(env: KbCredentials, minimumValidUntil=0):
   }
 }
 
+// Two attempts of 20 s still end inside the 45 s issue lease and before the next minute's run.
+const KB_TOKEN_SERVER_TIMEOUT_MS=20_000
+
+/** During market hours: retry a missing token every minute, not only when a scan is due. */
+export async function ensureKbToken(env:KbCredentials):Promise<boolean>{
+  try{await getKbAccessToken(env,0,{timeoutMs:KB_TOKEN_SERVER_TIMEOUT_MS,holdFailureMs:15_000});return true}
+  catch{return false}
+}
+
 // Return metadata only; a warmup is ready only if its token covers the session
 // and is available in the encrypted shared cache for a different Worker isolate.
 export async function prepareKbOpeningToken(env:KbCredentials, now=new Date()) {
   const closeKst=new Date(now.getTime()+9*3600_000)
   closeKst.setUTCHours(15,35,0,0)
   const minimumValidUntil=closeKst.getTime()-9*3600_000
-  const token=await getKbAccessToken(env,minimumValidUntil)
+  const token=await getKbAccessToken(env,minimumValidUntil,{timeoutMs:KB_TOKEN_SERVER_TIMEOUT_MS})
   const entry=cached
   if(!entry || entry.token!==token || entry.key!==env.KB_APP_KEY+'\n'+kbBaseUrl(env))
     throw new KbAuthError('장 시작 전 토큰 상태 확인 실패',502)

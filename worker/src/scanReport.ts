@@ -58,6 +58,7 @@ function problemCause(message:string):string{
  if(/공시 검증/.test(message))return '공시 확인'
  if(/뉴스 검증/.test(message))return '뉴스 확인'
  if(!/정밀검사|KB /.test(message))return '기타'
+ if(/토큰|KB 인증 서버/.test(message))return 'KB 토큰 발급'
  if(/타임아웃|시간초과|시간 초과/.test(message))return 'KB 시세 응답 지연'
  const http=/HTTP \d{3}/.exec(message)
  if(http)return 'KB 시세 '+http[0]
