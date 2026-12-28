@@ -1,3 +1,4 @@
+import { BUILD_LABEL } from './buildInfo'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import './styles.css'
 import { generateTradeSignals } from './tradeSignals'
@@ -417,6 +418,7 @@ export default function App() {
 
   return <div className="app-shell"><aside className="sidebar"><div className="brand"><div className="brand-mark">KB</div><div><strong>KB AI TRADER</strong><span>SWING TERMINAL</span></div></div><nav className="nav-list"><button className={'nav-item ' + (activePage === 'dashboard' ? 'active' : '')} onClick={() => setActivePage('dashboard')}>계좌 대시보드</button><button className={'nav-item ' + (activePage === 'live' ? 'active' : '')} onClick={() => setActivePage('live')}>실계좌 자동매매</button><button className={'nav-item ' + (activePage === 'manual' ? 'active' : '')} onClick={() => setActivePage('manual')}>지정가 주문</button><button className={'nav-item ' + (activePage === 'news' ? 'active' : '')} onClick={() => setActivePage('news')}>시장 뉴스</button><button className={'nav-item ' + (activePage === 'notifications' ? 'active' : '')} onClick={() => setActivePage('notifications')}>알림 센터</button><div className="nav-item">보유 종목</div></nav><div className="sidebar-bottom"><div className="security-card">실주문 상태 · 자동매매 메뉴에서 확인</div><button className="nav-item" onClick={logout}>로그아웃</button></div></aside>
     <main className="main"><header className="topbar"><div className="breadcrumbs">WORKSPACE / <b>{activePage === 'dashboard' ? '계좌 현황' : activePage === 'news' ? '시장 뉴스' : activePage === 'notifications' ? '알림 센터' : activePage === 'live' ? '실계좌 자동매매' : '지정가 주문'}</b></div><div className="top-actions">
+      <span className="build-version">{BUILD_LABEL}</span>
       <div className="connection">KB증권 계좌 연동</div>
     </div></header><div className="content">{activePage === 'dashboard' && <section className="page-heading"><div><div className="eyebrow">PERSONAL TRADING SPACE</div><h1>계좌 현황</h1><p>KB증권 실계좌 보유 종목 조회</p></div><button className="outline-button" onClick={refresh} disabled={loading}>{loading ? '조회 중...' : '계좌 새로고침'}</button></section>}
       {activePage === 'manual' ? <ManualLimitOrder token={token} /> : activePage === 'live' ? <LiveTrial token={token} holdings={holdings} accountSummary={accountSummary} deposit={deposit} depositMessage={depositMessage} accountMessage={message} accountLoading={loading} onRefreshAccount={refresh} /> : activePage === 'notifications' ? <NotificationCenter token={token} /> : activePage === 'dashboard' ? <>

@@ -428,6 +428,13 @@ async function main(){
   }
   console.log('2/7 테스트 및 프런트엔드 빌드')
   exec('node',['--experimental-strip-types','--test','tests/tradeSignals.test.mjs','tests/marketCatalysts.test.mjs', 'tests/kbOAuthReuse.test.mjs','tests/kbSharedToken.test.mjs','tests/kbOpeningWarmup.test.mjs','tests/kbAccountRead.test.mjs','tests/kbAccountBatch.test.mjs','tests/accountBatchRouting.test.mjs', 'tests/kbQuoteBatch.test.mjs', 'tests/notifications.test.mjs','tests/notificationPreferences.test.mjs','tests/deploySmoke.test.mjs','tests/liveTrial.test.mjs','tests/liveStrategy.test.mjs','tests/liveCandidates.test.mjs','tests/dailyRange.test.mjs','tests/marketScan.test.mjs','tests/liveUniverse.test.mjs','tests/deploymentStatus.test.mjs','tests/liveOrderJournal.test.mjs','tests/kbOrderContract.test.mjs','tests/kbOrderSubmit.test.mjs','tests/liveRiskPreflight.test.mjs','tests/liveTrialPreflight.test.mjs','tests/liveExecution.test.mjs','tests/liveRoundTrip.test.mjs','tests/liveManualClose.test.mjs','tests/livePilot50000.test.mjs','tests/liveCancel.test.mjs','tests/deployProbePolicy.test.mjs','tests/liveTrialUi.test.mjs','tests/kbRecentOrders.test.mjs','tests/liveHoldingsCrossCheck.test.mjs','tests/liveAccountView.test.mjs','tests/kbCancelProof.test.mjs','tests/liveReadiness.test.mjs','tests/deployOAuthDiagnostics.test.mjs','tests/kbSocketReadOnly.test.mjs','tests/kbTlsProofWorker.test.mjs','tests/kbPrivateEgress.test.mjs'])
+  // Shown in the dashboard header so the user can tell which release is live.
+  try{
+    const [sha,subject]=exec('git',['log','-1','--format=%h%n%s']).trim().split('\n')
+    const pr=/\(#(\d+)\)$/.exec(subject||'')?.[1]
+    process.env.VITE_BUILD_VERSION=pr?'v'+pr+' ('+sha+')':sha
+  }catch{console.warn('○ 화면 표시용 버전 확인 실패 · 배포는 계속')}
+  process.env.VITE_BUILD_TIME=new Date().toISOString()
   exec('npm',['run','build'])
   const dir=resolve(cwd,'dist')
   ensure(existsSync(join(dir,'index.html')),'index.html 빌드 누락')
