@@ -1,6 +1,8 @@
 import { fetchKbObserved, isKbAccountReadPath } from '../src/kbAccountRead'
 
-const allowedPaths = new Set(['/api/v1/ivu10140', '/api/v1/ivu10430'])
+// The app key and secret for this path arrive in the body over the private binding and are never logged.
+const tokenPath = '/oauth2/token'
+const allowedPaths = new Set([tokenPath, '/api/v1/ivu10140', '/api/v1/ivu10430'])
 
 export default {
  async fetch(request: Request): Promise<Response> {
@@ -13,7 +15,8 @@ export default {
   const requestId = request.headers.get('X-KB-Request-ID') || ''
   const attempt = Number(request.headers.get('X-KB-Attempt'))
   const timeout = Number(request.headers.get('X-KB-Timeout'))
-  if (!authorization || (!isKbAccountReadPath(path) && !appKey) || !/^[a-f0-9-]{36}$/i.test(requestId) ||
+  const keyed = path === tokenPath || (!!authorization && (isKbAccountReadPath(path) || !!appKey))
+  if (!keyed || !/^[a-f0-9-]{36}$/i.test(requestId) ||
       ![1, 2].includes(attempt) || !Number.isInteger(timeout) || timeout < 1 || timeout > 22000)
    return new Response(null, { status: 400 })
 
@@ -26,7 +29,7 @@ export default {
   try {
    const response = await fetchKbObserved('https://developer.kbsec.com:32484'+path, {
     method: 'POST',
-    headers: { Authorization: authorization, ...(appKey ? {appKey} : {}), 'Content-Type': 'application/json' },
+    headers: { ...(authorization ? {Authorization: authorization} : {}), ...(appKey ? {appKey} : {}), 'Content-Type': 'application/json' },
     body: await request.text(), redirect: 'manual',
     signal: AbortSignal.any([request.signal, AbortSignal.timeout(timeout)]),
    }, {requestId,attempt})

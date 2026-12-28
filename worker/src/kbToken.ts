@@ -1,4 +1,4 @@
-import {fetchKbObserved} from './kbAccountRead'
+import {marketRead,isKbGatewayFailure,type MarketEgress} from './kbAccountRead'
 /**
  * KB OAuth token cache: a token is reused for up to 23 hours or its shorter reported lifetime by requests
  * routed to the same Cloudflare Worker isolate. It is NEVER returned to browsers,
@@ -8,6 +8,7 @@ export type KbCredentials = {
   KB_APP_KEY?: string
   KB_APP_SECRET?: string
   KB_BASE_URL?: string
+  KB_MARKET_EGRESS?: MarketEgress // Seoul route; asked for the token before the direct one
   PAPER_DB?: any // optional shared encrypted OAuth token cache
 }
 
@@ -182,20 +183,22 @@ export async function getKbAccessToken(env: KbCredentials, minimumValidUntil=0,
     }
     const requestId=crypto.randomUUID()
     let response: Response | undefined
-    // Retry an explicit gateway 522 or transport failure once. The whole
-    // attempt sequence is shared by concurrent callers.
+    // The direct Cloudflare-KB path hung for over an hour on 2026-12-28 while KB itself was up,
+    // so the Seoul route goes first. A gateway or transport failure is retried once on the direct
+    // route. The whole attempt sequence is shared by concurrent callers.
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        response = await fetchKbObserved(kbBaseUrl(env) + '/oauth2/token', {
+        response = await marketRead(kbBaseUrl(env) + '/oauth2/token', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             dataHeader: { ipAddr: '127.0.0.1', macAddr: '00:00:00:00:00:00' },
             dataBody: { appKey: env.KB_APP_KEY, appSecret: env.KB_APP_SECRET, grantType: 'client_credentials' },
           }),
-          signal: AbortSignal.timeout(timeoutMs),
-        },{requestId,attempt:attempt+1})
-        if (response.status === 522 && attempt === 0) {
+        },{requestId,attempt:attempt+1},timeoutMs,env.KB_MARKET_EGRESS)
+        // 404: the Seoul Worker does not allow the token path yet.
+        if (attempt === 0 && (response.status === 522 ||
+            (env.KB_MARKET_EGRESS && (response.status === 404 || isKbGatewayFailure(response.status))))) {
           await response.body?.cancel().catch(() => {})
           await new Promise(resolve => setTimeout(resolve, 400))
           continue
