@@ -357,6 +357,7 @@ test('live buy prechecks prefer private account reads and only fall back for the
  const config={...env('mock-private-account'),KB_MARKET_EGRESS:{
   async fetch(request){
    const path=new URL(request.url).pathname
+   if(path==='/oauth2/token')return new Response(null,{status:404})
    privateCalls.push(path)
    if(path.endsWith('/ssqm1802'))return new Response(null,{status:522})
    return Response.json({dataHeader:{resultCode:'200'},dataBody:{Record1:[],nxt_key:''}})

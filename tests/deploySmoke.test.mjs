@@ -105,6 +105,7 @@ test('deploy probe checks valuation after a holdings timeout and recovers only h
  const isolated={...env,KB_APP_KEY:'deploy-isolated-holdings-timeout',KB_MARKET_EGRESS:{
   async fetch(request){
    const path=new URL(request.url).pathname
+   if(path==='/oauth2/token')return new Response(null,{status:404})
    reads.push(path)
    if(path.endsWith('/ssqm1801')&&++holdings===1)
     return new Response(null,{status:502,headers:{'X-KB-Egress-Error':'timeout'}})

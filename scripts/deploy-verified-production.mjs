@@ -254,6 +254,22 @@ async function readProductionHealth(){
     await delay(attempt*1000)
   }
 }
+// Replaces only the code of the Seoul read Worker; its placement and private access settings stay.
+// The main Worker falls back to the direct route, so a failure here must not stop the release.
+async function updateMarketEgress(){
+  const temp=mkdtempSync(join(tmpdir(),'kb-egress-deploy-'))
+  try{
+    const output=join(temp,'index.mjs')
+    exec('npx',['esbuild','worker/market-egress/index.ts','--bundle','--format=esm','--platform=browser','--target=es2022','--outfile='+output])
+    const form=new FormData()
+    form.append('metadata',JSON.stringify({main_module:'index.mjs'}))
+    form.append('index.mjs',new Blob([readFileSync(output)],{type:'application/javascript+module'}),'index.mjs')
+    await api('https://api.cloudflare.com/client/v4/accounts/'+accountId+'/workers/scripts/kb-ai-trader-market-egress/content',{method:'PUT',body:form})
+    console.log('✓ 서울 경유 조회 Worker 코드 갱신')
+  }catch(error){
+    console.warn('○ 서울 경유 조회 Worker 갱신 실패 · 직접 연결로 계속 · '+String(error?.message||'').slice(0,200))
+  }finally{rmSync(temp,{force:true,recursive:true})}
+}
 async function main(){
   if(process.env.WORKERS_CI==='1')ensure(process.env.WORKERS_CI_BRANCH==='main','Cloudflare 자동 운영 배포는 main 브랜치에서만 허용합니다.')
   ensure(existsSync('worker/wrangler.jsonc'),'저장소 루트에서 실행해야 합니다.')
@@ -460,6 +476,7 @@ async function main(){
       ...(tlsProofOnly?['--external:cloudflare:sockets']:[]),'--outfile='+output])
     source=readFileSync(output)
   } finally {rmSync(temp,{force:true,recursive:true})}
+  if(marketEgress)await updateMarketEgress()
   if(!tlsProofOnly)ensure(source.includes(Buffer.from('/api/auth/login')),'Worker 로그인 코드 누락')
   else ensure(source.includes(Buffer.from('/api/deploy/tls-proof')),'격리 TLS 진단 코드 누락')
   let jwt

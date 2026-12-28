@@ -208,3 +208,37 @@ test('one failed server attempt is reused briefly, then KB is asked again',async
   assert.equal(await c.ensureKbToken(env),true)
  }finally{globalThis.fetch=old;store.sql.close()}
 })
+
+test('the token is asked through the Seoul route first and directly only when that route fails',async()=>{
+ const egressArtifact=await build({entryPoints:['worker/market-egress/index.ts'],bundle:true,platform:'node',format:'esm',write:false})
+ const seoul=(await import('data:text/javascript;base64,'+Buffer.from(egressArtifact.outputFiles[0].contents).toString('base64'))).default
+ const old=globalThis.fetch,log=console.log,lines=[];let kb=0
+ globalThis.fetch=async(url,init)=>{
+  kb++;assert.match(String(url),/\/oauth2\/token$/)
+  assert.equal(JSON.parse(init.body).dataBody.appSecret,config.KB_APP_SECRET)
+  return Response.json({dataBody:{access_token:'route-token-'+kb,expires_in:3600}})
+ }
+ console.log=line=>lines.push(String(line))
+ try{
+  let seen=0
+  const env=(id,egress)=>({...config,KB_APP_KEY:id,KB_MARKET_EGRESS:egress})
+  const viaSeoul=env('route-seoul',{fetch:request=>{seen++;return seoul.fetch(request)}})
+  assert.equal(await (await load('route-a')).getKbAccessToken(viaSeoul),'route-token-1')
+  assert.equal(seen,1);assert.equal(kb,1)
+  const failures=[async()=>new Response(null,{status:404}),async()=>new Response(null,{status:502,headers:{'X-KB-Egress-Error':'timeout'}}),
+   async()=>new Response(null,{status:503}),async()=>{throw new TypeError('binding')}]
+  for(const [index,fail] of failures.entries()){
+   const before=kb
+   await (await load('route-f'+index)).getKbAccessToken(env('route-fail-'+index,{fetch:fail}))
+   assert.equal(kb,before+1)
+  }
+  const before=kb
+  await assert.rejects((await load('route-401')).getKbAccessToken(env('route-401',{fetch:async()=>new Response(null,{status:401})})),/HTTP 401/)
+  assert.equal(kb,before)
+  assert.ok(!lines.join().includes(config.KB_APP_SECRET)&&!lines.join().includes('route-token'))
+  // Other paths still need a token, and order paths stay closed.
+  const ask=path=>seoul.fetch(new Request('https://x'+path,{method:'POST',body:'{}',headers:{'X-KB-Request-ID':crypto.randomUUID(),'X-KB-Attempt':'1','X-KB-Timeout':'1000'}}))
+  assert.equal((await ask('/api/v1/ivu10140')).status,400)
+  assert.equal((await ask('/api/v1/ssam1802')).status,404)
+ }finally{globalThis.fetch=old;console.log=log}
+})
