@@ -9,7 +9,7 @@ import { handleNotifications, publishNotification } from './notifications'
 import { liveTrialApi } from './liveTrial'
 import { getLiveGate, reconcileLiveOrders, cancelStaleLiveOrders } from './liveExecution'
 import { getKbAccessToken, clearKbAccessToken, revokeKbAccessToken, kbBaseUrl, KbAuthError, isKbOpeningWarmup, prepareKbOpeningToken, ensureKbToken } from './kbToken'
-import {readKbAccountJson,fetchKbObserved,isKbGatewayFailure,isKbReadTransportFailure,accountRead,marketRead,readWithBackup,type MarketEgress} from './kbAccountRead'
+import {readKbAccountJson,fetchKbObserved,isKbGatewayFailure,isKbReadTransportFailure,accountRead,accountScreenTurns,accountReadFailureText,marketRead,readWithBackup,type MarketEgress} from './kbAccountRead'
 import {runAccountBatch} from './kbAccountBatch'
 import {accountSnapshots} from './kbAccountSnapshots'
 
@@ -78,6 +78,8 @@ function readXmlLink(xml: string): string {
 }
 
 const accountBatchRequests = new WeakSet<Request>();
+// The deployment probe has its own recovery and time limit, so it keeps to the first two turns.
+const deployProbeRequests = new WeakSet<Request>();
 type CronQuotes = Map<string, { payload: Record<string, unknown>; receivedAt: number }>;
 // Public RSS only. Never cache personalized analysis, credentials or account data.
 const publicRssCache = new Map<string,{xml:string;status:number;contentType:string;at:number}>();
@@ -115,7 +117,7 @@ const service = {
             method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+env.DASHBOARD_API_KEY},
             body:'{}',signal:probeSignal,
           });
-          if (env.KB_MARKET_EGRESS) accountBatchRequests.add(subrequest);
+          if (env.KB_MARKET_EGRESS) { accountBatchRequests.add(subrequest); deployProbeRequests.add(subrequest); }
           const reply=await service.fetch(subrequest,env);
           const result=await reply.json() as Record<string,unknown>;
           // Categorize *only* authentication diagnostics. Never expose raw
@@ -179,6 +181,7 @@ const service = {
       }
     }
     const fromAccountBatch = accountBatchRequests.has(request);
+    const accountTurns = deployProbeRequests.has(request) ? accountScreenTurns.slice(0, 2) : accountScreenTurns;
     // One authenticated request returns the completed account views within the UI deadline.
     if (url.pathname === "/api/kb/account-batch" && request.method === "POST") {
       const key=String(env.KB_APP_KEY||'')+'|'+String(env.KB_BASE_URL||'')
@@ -306,12 +309,11 @@ const service = {
         message: error instanceof KbAuthError ? error.message : "KB 인증 실패" }, 502); }
       const checked=await readKbAccountJson(`${baseUrl}/api/v1/ssqm1801`,
         {Authorization:`Bearer ${accessToken}`,"Content-Type":"application/json"},{dataHeader:{ipAddr:"127.0.0.1",macAddr:"00:00:00:00:00:00"},dataBody:{mkt_tm_ccd:"1",nxt_key:"",inq_clsf:"0",is_no:""}},request.signal,!fromAccountBatch,
-        fromAccountBatch ? accountRead(env.KB_MARKET_EGRESS, { holdingsBackupDelayMs:1_500, directTimeoutMs:8_000 }) : undefined);
+        fromAccountBatch ? accountRead(env.KB_MARKET_EGRESS, accountTurns) : undefined);
       if(!checked.success){
         return json({success:false,stage:"holdings_response",http_status:checked.status,
           error_type:checked.issue,content_type:checked.contentType,retried:checked.retried,
-          message:"KB 보유주식 응답 오류 · "+checked.issue+
-            (checked.status?" (KB HTTP "+checked.status+")":"")},502);
+          message:accountReadFailureText("보유주식",checked)},502);
       }
       const holdingsResult=checked.data;
       return json({
@@ -336,12 +338,11 @@ const service = {
         message: error instanceof KbAuthError ? error.message : "KB 인증 실패" }, 502); }
       const checked=await readKbAccountJson(`${baseUrl}/api/v1/ssqm0004`,
         {Authorization:`Bearer ${accessToken}`,"Content-Type":"application/json"},{dataHeader:{ipAddr:"127.0.0.1",macAddr:"00:00:00:00:00:00"},dataBody:{}},request.signal,!fromAccountBatch,
-        fromAccountBatch ? accountRead(env.KB_MARKET_EGRESS, { directTimeoutMs:8_000 }) : undefined);
+        fromAccountBatch ? accountRead(env.KB_MARKET_EGRESS, accountTurns) : undefined);
       if(!checked.success){
         return json({success:false,stage:"deposit_response",http_status:checked.status,
           error_type:checked.issue,content_type:checked.contentType,retried:checked.retried,
-          message:"KB 예수금 응답 오류 · "+checked.issue+
-            (checked.status?" (KB HTTP "+checked.status+")":"")},502);
+          message:accountReadFailureText("예수금",checked)},502);
       }
       const depositResult=checked.data;
       return json({ success: true, api: "SSQM0004", message: "예수금내역 조회 요청이 성공했습니다.", data: depositResult, checked_at: new Date().toISOString() });
@@ -358,12 +359,11 @@ const service = {
         message: error instanceof KbAuthError ? error.message : "KB 인증 실패" }, 502); }
       const checked=await readKbAccountJson(`${baseUrl}/api/v1/ssqm2952`,
         {Authorization:`Bearer ${accessToken}`,"Content-Type":"application/json"},{dataHeader:{ipAddr:"127.0.0.1",macAddr:"00:00:00:00:00:00"},dataBody:{excg_mktpr_ccd:"A"}},request.signal,!fromAccountBatch,
-        fromAccountBatch ? accountRead(env.KB_MARKET_EGRESS, { directTimeoutMs:8_000 }) : undefined);
+        fromAccountBatch ? accountRead(env.KB_MARKET_EGRESS, accountTurns) : undefined);
       if(!checked.success){
         return json({success:false,stage:"valuation_response",http_status:checked.status,
           error_type:checked.issue,content_type:checked.contentType,retried:checked.retried,
-          message:"KB 계좌자산평가 응답 오류 · "+checked.issue+
-            (checked.status?" (KB HTTP "+checked.status+")":"")},502);
+          message:accountReadFailureText("계좌자산평가",checked)},502);
       }
       const valuationResult=checked.data;
       return json({ success: true, api: "SSQM2952", message: "계좌자산평가 조회 요청이 성공했습니다.", data: valuationResult, checked_at: new Date().toISOString() });
