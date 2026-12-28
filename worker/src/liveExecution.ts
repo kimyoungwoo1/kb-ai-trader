@@ -313,6 +313,7 @@ async function inspectLiveBuy(db:Db,env:LiveEnv,fill:Pick<LiveFill,'code'|'price
  const preview=evaluateBuyPreview(fill.code,fill.price,quantity,balances,{
   now,manual,dailyBuys:summary.dailyBuys,activeTrialOrders:summary.active,otherTrialSymbols:summary.symbols
  })
+ if(preview.requiredCash>Math.min(balances.orderableCash,balances.buyingPower))return 'insufficient_cash'
  if(!preview.permitted||summary.principal+preview.requiredCash>MAX_PILOT_WON)return 'risk_blocked'
  // Persistent consent replaces the daily click, so check the current day's
  // KB order-history path before placing a new buy.
@@ -780,7 +781,8 @@ export async function reconcileLiveOrders(db:Db|undefined,env:LiveEnv):Promise<{
   }
   if(!actual&&!canceled){
    let found
-   try{found=await lookupKbOrder(env,dateToKb(row.tradingDay),row.brokerOrderId,row.code,row.side)}
+   // Stop-loss checks start only after a fill is confirmed, so this read also gets the Seoul route.
+   try{found=await lookupKbOrder(env,dateToKb(row.tradingDay),row.brokerOrderId,row.code,row.side,env.KB_MARKET_EGRESS)}
    catch{unresolved++;continue}
    checked++
    if(!found.found||!found.order){unresolved++;continue}

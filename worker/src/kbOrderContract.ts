@@ -7,7 +7,7 @@ import {LIVE_BUY_LIMIT_LABEL,LIVE_BUY_LIMIT_WON,isLiveOrderTick,liveBuyRequiredC
  * Read-only order lookup is supported and never retries a write.
  */
 import {getKbAccessToken,kbBaseUrl,KbAuthError,type KbCredentials} from './kbToken'
-import {fetchKbObserved,isKbGatewayFailure,isKbReadTransportFailure,marketRead,type MarketEgress} from './kbAccountRead'
+import {accountRead,fetchKbObserved,isKbGatewayFailure,isKbReadTransportFailure,marketRead,type MarketEgress} from './kbAccountRead'
 
 type Input = {code:string;quantity:number;price:number}
 export type OrderLine = {
@@ -181,18 +181,19 @@ export async function lookupKbCancelEvidence(
  throw Error('KB 취소확인 페이지 상한 초과 · 취소 완료 미확정')
 }
 
-export async function lookupKbOrder(env:KbCredentials,day:string,orderNo:string,code:string,side:'BUY'|'SELL'){
+export async function lookupKbOrder(env:KbCredentials,day:string,orderNo:string,code:string,side:'BUY'|'SELL',egress?:MarketEgress){
  if(!/^[0-9]{1,15}$/.test(orderNo)||!six(code)||!/^20[0-9]{6}$/.test(day))
   throw Error('조회 조건 오류')
  const token=await getKbAccessToken(env)
+ const fetchRead=accountRead(egress)??fetchKbObserved
  let nextKey=''
  const visited=new Set<string>()
  for(let page=0;page<10;page++){
    const {path,body}=makeOrderInquiry(day,nextKey)
    // Query is read-only. Returned data is filtered to requested order only.
-   const response=await fetchKbObserved(kbBaseUrl(env)+path,{
+   const response=await fetchRead(kbBaseUrl(env)+path,{
      method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
-     body:JSON.stringify(body),signal:AbortSignal.timeout(15000)
+     body:JSON.stringify(body),signal:AbortSignal.timeout(egress?25_000:15_000)
    })
    if(!response.ok)throw Error('체결조회 HTTP '+response.status)
    const parsed=parseOrderLines(await response.json())

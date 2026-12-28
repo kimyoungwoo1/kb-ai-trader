@@ -67,3 +67,24 @@ test('read-only reconciliation fetches SSQM2341 only and never sends a buy order
   assert.equal(calls.filter(c=>c.url.includes('ssam')).length,0)
  }finally{globalThis.fetch=real}
 })
+test('a fill lookup uses the Seoul route first and falls back to the direct read',async()=>{
+ const real=globalThis.fetch
+ let direct=0,seoul=()=>Response.json(fillSample())
+ globalThis.fetch=async input=>{
+  if(String(input).endsWith('/oauth2/token'))return Response.json({dataBody:{access_token:'token-value',expires_in:180}})
+  assert.ok(String(input).endsWith('/api/v1/ssqm2341'))
+  direct++
+  return Response.json(fillSample())
+ }
+ const paths=[]
+ const egress={async fetch(request){paths.push(new URL(request.url).pathname);return seoul()}}
+ const lookup=()=>lookupKbOrder({KB_APP_KEY:'test-seoul-key',KB_APP_SECRET:'secret'},'20261109','0060000705','005930','BUY',egress)
+ try{
+  assert.equal((await lookup()).found,true)
+  assert.equal(direct,0)
+  seoul=()=>new Response(null,{status:502,headers:{'X-KB-Egress-Error':'timeout'}})
+  assert.equal((await lookup()).found,true)
+  assert.equal(direct,1)
+  assert.deepEqual(paths,['/api/v1/ssqm2341','/api/v1/ssqm2341'])
+ }finally{globalThis.fetch=real}
+})

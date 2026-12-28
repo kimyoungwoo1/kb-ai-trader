@@ -7,6 +7,7 @@ type PushKind='trade'|'error'|'recovery'|'daily'
 type PushPrefs=Record<PushKind,boolean>
 const DEFAULT_PREFS:PushPrefs={trade:true,error:true,recovery:true,daily:true}
 const PREF_KINDS:{kind:PushKind;label:string;hint:string}[]=[
+  {kind:'trade',label:'주문·체결',hint:'실계좌 매수·매도 주문의 접수, 체결, 취소, 거부'},
   {kind:'error',label:'서버/API 장애',hint:'연속 오류 및 데이터 검사 실패'},
   {kind:'recovery',label:'장애 복구',hint:'서버 검사 정상화 알림'},
 ]
@@ -104,10 +105,10 @@ export default function NotificationCenter({token}:{token:string}){
     }catch(error){setMessage('설정 저장 실패 · '+(error instanceof Error?error.message:'서버 오류'))}
     finally{setPrefsSaving(false)}
   }
-  const kindLabel:Record<string,string>={trade:'가상 체결(종료)',error:'서버 장애',recovery:'장애 복구',daily:'일일 요약(종료)',test:'테스트'}
+  const kindLabel:Record<string,string>={trade:'주문·체결',error:'서버 장애',recovery:'장애 복구',daily:'일일 요약(종료)',test:'테스트'}
   return <section className="notification-page">
     <div className="page-heading"><div><div className="eyebrow">SERVER ALERTS · PUSH NOTIFICATIONS</div>
-      <h1>알림 센터</h1><p>서버 장애와 복구 알림을 한곳에서 확인합니다.</p></div>
+      <h1>알림 센터</h1><p>주문·체결과 서버 장애 알림을 한곳에서 확인합니다.</p></div>
       <button className="outline-button" disabled={busy} onClick={()=>void load()}><RefreshCw size={14}/> 새로고침</button>
     </div>
     <div className="notification-settings panel">

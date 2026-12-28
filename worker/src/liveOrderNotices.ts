@@ -1,0 +1,69 @@
+import {publishNotification} from './notifications'
+import {readLiveUniverse} from './liveUniverse'
+import {readLiveScan} from './marketScan'
+
+/**
+ * Tells the owner about every real order from the moment KB answers it, before any fill.
+ * Reads the order journal only and never changes it. The notification inbox keeps one entry
+ * per order and stage, so repeated or overlapping server runs cannot send a notice twice.
+ */
+type Env=Parameters<typeof publishNotification>[0]
+type Row={id:string;code:string;side:'BUY'|'SELL';quantity:number;limit_price:number;filled_quantity:number;
+ state:string;broker_order_id:string|null;write_diagnostic:string|null;updated_at:string}
+
+/** Older changes stay silent, so a deployment never announces past orders. */
+const RECENT_MS=10*60_000
+/** A send that is still unanswered after this long was interrupted. */
+const STUCK_SENDING_MS=2*60_000
+
+export function orderNotice(row:Row,name:string,now=new Date()):{stage:string;title:string;body:string}|null{
+ const side=row.side==='BUY'?'매수':'매도'
+ const label=name===row.code?row.code:name+' ('+row.code+')'
+ const order=label+' '+row.quantity+'주 × '+Number(row.limit_price).toLocaleString('ko-KR')+'원'
+ const number=row.broker_order_id?' · KB 주문번호 '+row.broker_order_id:''
+ const make=(stage:string,result:string,detail:string)=>
+  ({stage,title:side+' '+result+' · '+name,body:order+' · '+detail+number})
+ let diagnostic:any=null
+ try{diagnostic=JSON.parse(row.write_diagnostic||'null')}catch{/* Shown without the KB reason. */}
+ switch(row.state){
+  case 'ACCEPTED':return make('accepted','주문 접수','KB가 주문을 접수했습니다. 아직 체결 전입니다.')
+  case 'PARTIAL':return make('partial-'+row.filled_quantity,'일부 체결',row.filled_quantity+'주 체결')
+  case 'FILLED':return make('filled','체결 완료',row.filled_quantity+'주 모두 체결됐습니다.')
+  case 'CANCELED':return make('canceled','주문 취소',row.filled_quantity>0?
+   row.filled_quantity+'주 체결 후 나머지 취소':'체결 없이 취소됐습니다.')
+  case 'REJECTED':{
+   if(diagnostic?.post_started===false)
+    return make('rejected','주문 미전송','전송 직전 확인에 실패해 KB로 보내지 않았습니다.')
+   const reason=typeof diagnostic?.process_message==='string'&&diagnostic.process_message!=='미제공'?
+    ' KB 안내: '+diagnostic.process_message.slice(0,120):''
+   return make('rejected','주문 거부','KB가 주문을 받지 않았습니다.'+reason)
+  }
+  case 'SENDING':if(!(now.getTime()-Date.parse(row.updated_at)>=STUCK_SENDING_MS))return null
+  // An interrupted send is as uncertain as an unanswered one.
+  // falls through
+  case 'UNKNOWN':return make('unknown','주문 결과 미확인','접수 여부를 알 수 없습니다. M-able에서 주문내역을 확인해 주세요.')
+  default:return null
+ }
+}
+
+export async function announceLiveOrders(env:Env,now=new Date()):Promise<number>{
+ const db=env.PAPER_DB
+ if(!db)return 0
+ const found=await db.prepare('SELECT id,code,side,quantity,limit_price,filled_quantity,state,broker_order_id,write_diagnostic,updated_at '+
+  'FROM live_order_journal WHERE updated_at>=? ORDER BY updated_at LIMIT 10')
+  .bind(new Date(now.getTime()-RECENT_MS).toISOString()).all()
+ const rows:Row[]=found?.results??[]
+ if(!rows.length)return 0
+ const names=new Map<string,string>()
+ try{
+  for(const item of [...(await readLiveUniverse(db,now)??[]),...((await readLiveScan(db))?.candidates??[])])
+   if(item.name)names.set(item.code,item.name)
+ }catch{/* The stock code alone still identifies the order. */}
+ let sent=0
+ for(const row of rows)try{
+  const notice=orderNotice(row,names.get(row.code)??row.code,now)
+  if(notice&&await publishNotification(env,{eventKey:'order:'+row.id+':'+notice.stage,kind:'trade',
+   title:notice.title,body:notice.body}))sent++
+ }catch{console.warn('Live order notice unavailable')}
+ return sent
+}

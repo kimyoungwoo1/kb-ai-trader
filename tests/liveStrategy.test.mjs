@@ -13,7 +13,7 @@ const bundle=await build({
   build.onLoad({filter:/.*/,namespace:'test'},args=>({contents:args.path==='execution'?
    `export const getLiveGate=async(db)=>({enabled:db.enabled});
     export const inspectBuyJournal=async(db)=>db.blockBuys?'risk_blocked':({dailyBuys:0});
-    export const processLiveFill=async(db,env,fill)=>{globalThis.liveStrategyCalls.push(fill);return 'accepted'}`:
+    export const processLiveFill=async(db,env,fill)=>{globalThis.liveStrategyCalls.push(fill);return fill.code===db.shortCash?'insufficient_cash':'accepted'}`:
    'export const observePaperFill=async()=>{};export const recordLiveDecision=async(db,fill,decision)=>{globalThis.liveStrategyDecisions.push(decision)}'}))
  }}],
 })
@@ -142,4 +142,16 @@ test('exits run without reading the market scan and report holdings they could n
   assert.deepEqual(calls.map(x=>[x.code,x.side]),[['000270','SELL']])
   assert.equal(db.scanReads,0)
  }finally{db.owned=[];db.row={state_json:JSON.stringify(snapshot)}}
+})
+
+test('a candidate the account cannot pay for does not stop a cheaper one behind it',async()=>{
+ calls.length=0;decisions.length=0
+ const cheaper={...candidate,code:'011200'}
+ db.enabled=true;db.owned=[];db.shortCash=candidate.code
+ db.row={state_json:JSON.stringify({scan:{checkedAt:scanAt,candidates:[candidate,cheaper]}})}
+ try{
+  await runLiveEntries(db,{},async()=>({results:[candidate,cheaper].map(({code})=>({code,price:5150,checked_at:new Date().toISOString()}))}),now)
+  assert.deepEqual(calls.map(x=>x.code),['028670','011200'])
+  assert.deepEqual(decisions,['insufficient_cash','accepted'])
+ }finally{db.shortCash=undefined;db.row={state_json:JSON.stringify(snapshot)}}
 })

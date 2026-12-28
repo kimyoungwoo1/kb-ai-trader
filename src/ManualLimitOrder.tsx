@@ -17,6 +17,7 @@ const results: Record<string, string> = {
   not_claimed: '주문 전송권을 확보하지 못했습니다. 주문 기록을 확인하세요.',
   budget_exceeded: '지정가와 수량이 시험 주문 한도를 초과했습니다.',
   history_unavailable: 'KB 주문·체결 조회를 완료하지 못해 전송을 보류했습니다.',
+ insufficient_cash:'주문 미전송 · KB 주문가능금액 부족',
  buying_power_unverified:'주문 미전송 · KB 주문가능금액 확인 실패',
  buy_holdings_unverified:'주문 미전송 · KB 보유수량 교차 확인 실패',
  buy_account_checks_failed:'주문 미전송 · KB 주문가능금액과 보유수량 모두 확인 실패',
