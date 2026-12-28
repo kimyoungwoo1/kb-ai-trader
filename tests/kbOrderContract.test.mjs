@@ -88,3 +88,26 @@ test('a fill lookup uses the Seoul route first and falls back to the direct read
   assert.deepEqual(paths,['/api/v1/ssqm2341','/api/v1/ssqm2341'])
  }finally{globalThis.fetch=real}
 })
+test('split-fill detail rows and unreadable rows of other orders do not hide the looked-up order',async()=>{
+ const own=fillSample().dataBody.Record1[0]
+ const detail={ordr_no:'0000000000',stnd_is_no:' ',trd_dl_ccd_nm:'',ordr_q:'0',tl_ccls_q:'3',nccls_q:'0',ordr_uprc:'0'}
+ const broken={...own,ordr_no:'0060000999',nccls_q:'2'}
+ const answer=rows=>({...fillSample(),dataBody:{nxt_key:'',Record1:rows}})
+ assert.equal(parseOrderLines(answer([detail,own])).lines.length,1)
+ assert.throws(()=>parseOrderLines(answer([broken,own])),/검증 실패/)
+ assert.throws(()=>parseOrderLines(answer([{...own,nccls_q:'2'}]),own.ordr_no),/검증 실패/)
+ assert.throws(()=>parseOrderLines(answer([{...own,stnd_is_no:'KR7011200003',ordr_uprc:'23700.00'}])),
+  error=>/종목코드 "AA9999999999", 주문단가 "99999.99"/.test(error.message)&&!/23700|0060000705/.test(error.message))
+ const real=globalThis.fetch
+ let rows=[detail,broken,own]
+ globalThis.fetch=async input=>String(input).endsWith('/oauth2/token')?
+  Response.json({dataBody:{access_token:'token-value',expires_in:180}}):Response.json(answer(rows))
+ const lookup=()=>lookupKbOrder({KB_APP_KEY:'test-mixed-rows',KB_APP_SECRET:'secret'},'20261109','0060000705','005930','BUY')
+ try{
+  assert.equal((await lookup()).found,true)
+  rows=[broken]
+  await assert.rejects(lookup,/1개 해석 실패/)
+  rows=[detail]
+  assert.equal((await lookup()).found,false)
+ }finally{globalThis.fetch=real}
+})

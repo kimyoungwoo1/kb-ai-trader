@@ -67,13 +67,33 @@ export function parseCancelAck(response:unknown){
   String(data?.dataHeader?.processCode)==='0014' &&
   /^[0-9]+$/.test(String(data?.dataBody?.ordr_no??'').trim())
 }
-export function parseOrderLines(response:unknown):{lines:OrderLine[];nextKey:string}{
+/** KB adds detail rows under an order that filled in several parts: an all-zero order number and
+ * no stock code. The order's own row already carries the total fill, so they are not orders. */
+const isFillDetailRow=(row:any)=>/^0+$/.test(String(row?.ordr_no??'').trim())&&String(row?.stnd_is_no??'').trim()===''
+/** Names the unreadable fields by shape only (digits as 9, letters as A), never their values. */
+function rowProblem(row:any):string{
+ const shape=(value:unknown)=>value===undefined?'없음':
+  '"'+String(value??'').slice(0,24).replace(/[0-9]/g,'9').replace(/[A-Za-z]/g,'A').replace(/[^9A.,+\- ]/g,'?')+'"'
+ const bad=[['주문번호',row?.ordr_no,/^\s*[0-9]+\s*$/],['종목코드',row?.stnd_is_no,/^\s*A?[0-9]{6}\s*$/],
+  ...[['주문수량',row?.ordr_q],['체결수량',row?.tl_ccls_q],['미체결수량',row?.nccls_q],['주문단가',row?.ordr_uprc]]
+   .map(([label,value])=>[label,value,/^\s*[0-9][0-9,]*\s*$/])] as Array<[string,unknown,RegExp]>
+ const fields=bad.filter(([,value,ok])=>!ok.test(String(value??''))).map(([label,value])=>label+' '+shape(value))
+ return fields.length?fields.join(', '):'주문·체결·미체결 수량 합계'
+}
+/** With a target order number, an unreadable row of a different order does not hide the target.
+ * It is counted instead, so that a missing target is never taken as proof of absence. */
+export function parseOrderLines(response:unknown,targetOrderNo?:string):{lines:OrderLine[];nextKey:string;unreadable:number;problem:string}{
  const data=response as any
- if(String(data?.dataHeader?.resultCode)!=='200'||data?.dataHeader?.processFlag!=='A')
-  throw Error('KB 체결조회 업무 응답 실패')
+ if(String(data?.dataHeader?.resultCode)!=='200'||data?.dataHeader?.processFlag!=='A'){
+  const code=[data?.dataHeader?.resultCode,data?.dataHeader?.processCode,data?.dataHeader?.processFlag]
+   .map(value=>/^[A-Za-z0-9_-]{1,16}$/.test(String(value??''))?String(value):'-').join('/')
+  throw Error('KB 체결조회 업무 응답 실패 '+code)
+ }
  const list=data?.dataBody?.Record1
  if(!Array.isArray(list))throw Error('체결조회 Record1 형식 오류')
- const lines:OrderLine[]=list.map((row:any)=>{
+ let unreadable=0,problem=''
+ const lines:OrderLine[]=list.flatMap((row:any)=>{
+   if(isFillDetailRow(row))return []
    const no=String(row?.ordr_no??'').trim()
    const rawCode=String(row?.stnd_is_no??'').trim()
    const code=rawCode.startsWith('A')?rawCode.slice(1):rawCode
@@ -81,12 +101,15 @@ export function parseOrderLines(response:unknown):{lines:OrderLine[];nextKey:str
    const side:OrderLine['side']=sideRaw==='매수'?'BUY':sideRaw==='매도'?'SELL':'UNKNOWN'
    const q=number(row?.ordr_q),f=number(row?.tl_ccls_q),rem=number(row?.nccls_q),p=number(row?.ordr_uprc)
    if(!/^[0-9]+$/.test(no)||!six(code)||![q,f,rem,p].every(Number.isSafeInteger)||
-     q<0||f<0||rem<0||f+rem>q)throw Error('체결조회 행 수량/번호 검증 실패')
-   return {orderNo:no,code,side,orderQuantity:q,filledQuantity:f,
+     q<0||f<0||rem<0||f+rem>q){
+    if(targetOrderNo!==undefined&&no!==targetOrderNo){unreadable++;problem=problem||rowProblem(row);return []}
+    throw Error('체결조회 행 검증 실패 · '+rowProblem(row))
+   }
+   return [{orderNo:no,code,side,orderQuantity:q,filledQuantity:f,
      remainingQuantity:rem,orderPrice:p,cancelOrAmend:String(row?.crct_cncl_ccd??'').trim(),
-     originalOrderNo:String(row?.orgn_ordr_no??'').trim()}
+     originalOrderNo:String(row?.orgn_ordr_no??'').trim()}]
  })
- return {lines,nextKey:String(data?.dataBody?.nxt_key??'').trim()}
+ return {lines,nextKey:String(data?.dataBody?.nxt_key??'').trim(),unreadable,problem}
 }
 export function findOrder(lines:OrderLine[],orderNo:string,code:string,side:'BUY'|'SELL'){
  const match=lines.filter(x=>x.orderNo===orderNo&&x.code===code&&x.side===side)
@@ -186,7 +209,7 @@ export async function lookupKbOrder(env:KbCredentials,day:string,orderNo:string,
   throw Error('조회 조건 오류')
  const token=await getKbAccessToken(env)
  const fetchRead=accountRead(egress)??fetchKbObserved
- let nextKey=''
+ let nextKey='',unreadable=0,problem=''
  const visited=new Set<string>()
  for(let page=0;page<10;page++){
    const {path,body}=makeOrderInquiry(day,nextKey)
@@ -196,15 +219,27 @@ export async function lookupKbOrder(env:KbCredentials,day:string,orderNo:string,
      body:JSON.stringify(body),signal:AbortSignal.timeout(egress?25_000:15_000)
    })
    if(!response.ok)throw Error('체결조회 HTTP '+response.status)
-   const parsed=parseOrderLines(await response.json())
+   const parsed=parseOrderLines(await response.json(),orderNo)
+   unreadable+=parsed.unreadable
+   problem=problem||parsed.problem
    const found=findOrder(parsed.lines,orderNo,code,side)
    if(found)return {found:true,order:found,verifiedPages:page+1}
+   if(!parsed.nextKey&&unreadable)throw Error('체결조회 행 '+unreadable+'개 해석 실패 · '+problem)
    if(!parsed.nextKey)return {found:false,order:null,verifiedPages:page+1}
    if(visited.has(parsed.nextKey))throw Error('KB 체결조회 다음키 반복')
    visited.add(parsed.nextKey)
    nextKey=parsed.nextKey
  }
  throw Error('KB 체결조회 페이지 상한 초과 · 주문 상태 미확정')
+}
+
+/** Fixed, display-safe reason why a fill could not be confirmed. Never a raw KB response. */
+export function describeOrderLookupError(error:unknown):string{
+ if(error instanceof KbAuthError)return 'KB 인증 실패'
+ if(error instanceof Error&&['TimeoutError','AbortError'].includes(error.name))return 'KB 조회 시간 초과'
+ if(error instanceof TypeError)return 'KB 연결 오류'
+ if(error instanceof Error&&/^(?:KB )?체결조회 /.test(error.message))return error.message.slice(0,200)
+ return 'KB 응답 형식 오류'
 }
 
 /** Read-only discovery: users never need to remember a historical order number.
@@ -344,7 +379,10 @@ export async function listKbRecentOrders(env:KbCredentials,days:1|3|5=3,now=new 
       throw Error('KB_ORDER_RECORD1_MISSING')
     let parsed
     try{parsed=parseOrderLines(payload)}
-    catch{throw Error('KB_ORDER_RECORD_ROW_INVALID')}
+    catch(error){
+     attempts.push(describeOrderLookupError(error))
+     throw Error('KB_ORDER_RECORD_ROW_INVALID')
+    }
     for(const line of parsed.lines)records.push({...line,orderDate:day})
     if(!parsed.nextKey){dayComplete=true;break}
     if(visited.has(parsed.nextKey))throw Error('KB_ORDER_NEXT_KEY_REPEATED')
@@ -388,7 +426,8 @@ export async function listKbRecentOrdersForView(env:KbCredentials,days:1|3|5,now
   console.log(JSON.stringify({event:'kb_order_view_cache',hit:true,days}))
   return {...cached.result,view_checked_at:new Date(cached.at).toISOString(),view_cache_age_ms:at-cached.at}
  }
- const result=await listKbRecentOrders(env,days,now)
+ // One day leaves time for the Seoul route plus its direct retries.
+ const result=await listKbRecentOrders(env,days,now,days===1?env.KB_MARKET_EGRESS:undefined)
  const checkedAt=Date.now()
  if(!result.partial&&result.checkedDates.length===days){
   if(completedOrderViews.size>=8)completedOrderViews.delete(completedOrderViews.keys().next().value!)
