@@ -156,7 +156,9 @@ export default function App() {
           const timestamp = typeof saved?.checked_at === 'string' ? saved.checked_at : undefined
           const lastTime = timestamp && (!checkedAt[endpoint] || timestamp > checkedAt[endpoint])
             ? timestamp : checkedAt[endpoint]
-          const detail = !result && batchFailure ? reason : reason + ' (HTTP ' + (Number(result?.status) || 502) +
+          // Our own API answers 502 when KB never replied, so the number would only mislead here.
+          const noReply = result?.error_type === 'TIMEOUT' || result?.error_type === 'NETWORK'
+          const detail = noReply || (!result && batchFailure) ? reason : reason + ' (HTTP ' + (Number(result?.status) || 502) +
             (result?.stage ? ', 단계 ' + String(result.stage).slice(0, 50) : '') + ')'
           failures.push(label + ': ' + detail + (lastTime ? ' · 마지막 성공값 ' + displayTime(lastTime) : ''))
           return timestamp && saved.data && (!checkedAt[endpoint] || timestamp > checkedAt[endpoint])

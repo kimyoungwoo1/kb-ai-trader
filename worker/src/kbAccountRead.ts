@@ -162,89 +162,85 @@ export async function readWithBackup(
   return finish(await other.done)
 }
 
-async function readHoldingsWithBackup(
-  primary: (signal: AbortSignal) => Promise<Response>,
-  backup: (signal: AbortSignal) => Promise<Response>,
+export type AccountReadTurn = { route: 'private' | 'direct'; startMs: number; timeoutMs: number }
+/** Account screen only. Single KB reads sometimes hang while the next one answers at once, so later
+ * turns overlap. All turns end within the 20 s limit of readKbAccountJson, with at most two open. */
+export const accountScreenTurns: readonly AccountReadTurn[] = [
+  {route:'private', startMs:0, timeoutMs:6_000},
+  {route:'direct', startMs:1_500, timeoutMs:8_000},
+  {route:'private', startMs:7_000, timeoutMs:8_000},
+  {route:'direct', startMs:10_000, timeoutMs:9_000},
+]
+
+/** Uses the first usable answer and cancels the rest. The second turn starts early when the first
+ * one fails; later turns keep their start time so that a failing KB is not hit in a burst. */
+async function readInTurns(
+  turns: readonly AccountReadTurn[],
+  read: (turn: AccountReadTurn, signal: AbortSignal) => Promise<Response>,
   parentSignal: AbortSignal | null | undefined,
-  delayMs: number,
 ): Promise<Response> {
-  parentSignal?.throwIfAborted()
-  const primaryAbort = new AbortController()
-  const backupAbort = new AbortController()
-  const signalFor = (controller: AbortController) => parentSignal
-    ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal
-  const settle = (pending: Promise<Response>): Promise<ReadOutcome> =>
-    pending.then(response => ({response}), error => ({error}))
-  const usable = (outcome: ReadOutcome, isPrimary: boolean): boolean =>
-    'response' in outcome && !isKbGatewayFailure(outcome.response.status) &&
-    (!isPrimary || outcome.response.status !== 404)
-  const unwrap = (outcome: ReadOutcome): Response => {
-    if ('response' in outcome) return outcome.response
-    throw outcome.error
+  const startedAt = Date.now()
+  const running = new Map<number, {abort: AbortController; done: Promise<{index: number; outcome: ReadOutcome}>}>()
+  let next = 0
+  let last: ReadOutcome = {error: new TypeError('KB account read not started')}
+  let stop = () => {}
+  const stopped = new Promise<null>(resolve => { stop = () => resolve(null) })
+  parentSignal?.addEventListener('abort', stop, {once:true})
+  try {
+    while (true) {
+      parentSignal?.throwIfAborted()
+      const wait = next < turns.length ? turns[next].startMs - (Date.now() - startedAt) : null
+      if (wait !== null && (wait <= 0 || (next === 1 && !running.size))) {
+        const index = next++
+        const abort = new AbortController()
+        const signal = parentSignal ? AbortSignal.any([parentSignal, abort.signal]) : abort.signal
+        running.set(index, {abort, done: read(turns[index], signal)
+          .then(response => ({index, outcome: {response}}), error => ({index, outcome: {error}}))})
+        continue
+      }
+      if (wait === null && !running.size) {
+        if ('response' in last) return last.response
+        throw last.error
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const settled = await Promise.race([
+        stopped, ...[...running.values()].map(item => item.done),
+        ...(wait === null ? [] : [new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), wait) })]),
+      ])
+      clearTimeout(timer)
+      if (!settled) continue
+      running.delete(settled.index)
+      const {outcome} = settled
+      if ('error' in outcome) {
+        if (!isKbReadTransportFailure(outcome.error)) throw outcome.error
+      } else if (!isKbGatewayFailure(outcome.response.status) &&
+        (turns[settled.index].route === 'direct' || outcome.response.status !== 404)) {
+        return outcome.response
+      }
+      if ('response' in last) await last.response.body?.cancel().catch(()=>{})
+      last = outcome
+    }
+  } finally {
+    parentSignal?.removeEventListener('abort', stop)
+    for (const item of running.values()) {
+      item.abort.abort()
+      void item.done.then(({outcome}) => 'response' in outcome ? outcome.response.body?.cancel() : undefined).catch(()=>{})
+    }
   }
-  const discard = (controller: AbortController, pending: Promise<ReadOutcome>) => {
-    controller.abort()
-    void pending.then(outcome => {
-      if ('response' in outcome) return outcome.response.body?.cancel().catch(()=>{})
-    }).catch(()=>{})
-  }
-
-  const firstRead = settle(primary(signalFor(primaryAbort)))
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const delay = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), delayMs) })
-  const first = await Promise.race([firstRead, delay])
-  clearTimeout(timer)
-  if (first && usable(first, true)) return unwrap(first)
-  if (first && 'error' in first && !isKbReadTransportFailure(first.error)) throw first.error
-  if (parentSignal?.aborted) {
-    discard(primaryAbort, firstRead)
-    parentSignal.throwIfAborted()
-  }
-
-  const secondRead = settle(backup(signalFor(backupAbort)))
-  if (first) {
-    discard(primaryAbort, firstRead)
-    return unwrap(await secondRead)
-  }
-  const next = await Promise.race([
-    firstRead.then(outcome => ({outcome, primary: true})),
-    secondRead.then(outcome => ({outcome, primary: false})),
-  ])
-  const otherRead = next.primary ? secondRead : firstRead
-  const otherAbort = next.primary ? backupAbort : primaryAbort
-  if (usable(next.outcome, next.primary)) {
-    discard(otherAbort, otherRead)
-    return unwrap(next.outcome)
-  }
-  const other = await otherRead
-  if (usable(other, !next.primary) || next.primary) {
-    discard(next.primary ? primaryAbort : backupAbort, next.primary ? firstRead : secondRead)
-    return unwrap(other)
-  }
-  discard(primaryAbort, firstRead)
-  return unwrap(next.outcome)
 }
 
 // Route only explicitly permitted, read-only account APIs through the private Worker.
-type AccountReadOptions = { holdingsBackupDelayMs?: number; directTimeoutMs?: number }
-export const accountRead = (egress?: MarketEgress, options: AccountReadOptions = {}): typeof fetchKbObserved | undefined => {
+export const accountRead = (egress?: MarketEgress, turns?: readonly AccountReadTurn[]): typeof fetchKbObserved | undefined => {
   if (!egress) return undefined
   return async (endpoint, init, trace = {requestId:crypto.randomUUID(),attempt:1}) => {
     const url = new URL(endpoint)
     if (url.origin !== 'https://developer.kbsec.com:32484' || init.method !== 'POST' || !isKbAccountReadPath(url.pathname))
       return fetchKbObserved(endpoint, init, trace)
-    const {holdingsBackupDelayMs,directTimeoutMs}=options
-    const direct=(parentSignal: AbortSignal | null | undefined)=>{
-      const timeout=directTimeoutMs===undefined ? undefined : AbortSignal.timeout(directTimeoutMs)
-      const signal=timeout&&parentSignal ? AbortSignal.any([timeout,parentSignal]) : timeout??parentSignal
-      return fetchKbObserved(endpoint,{...init,signal,redirect:'manual'},{...trace,attempt:2})
-    }
-    if (holdingsBackupDelayMs !== undefined && url.pathname === '/api/v1/ssqm1801' && typeof init.body === 'string') {
-      return readHoldingsWithBackup(
-        signal => marketRead(endpoint, {...init,signal,redirect:'manual'}, {...trace,attempt:1}, 6000, egress, 750),
-        direct,
-        init.signal, holdingsBackupDelayMs,
-      )
+    if (turns) {
+      return readInTurns(turns, ({route,timeoutMs}, signal) => route === 'private'
+        ? marketRead(endpoint, {...init,signal,redirect:'manual'}, {...trace,attempt:1}, timeoutMs, egress, 750)
+        : fetchKbObserved(endpoint, {...init,signal:AbortSignal.any([signal,AbortSignal.timeout(timeoutMs)]),redirect:'manual'},
+          {...trace,attempt:2}), init.signal)
     }
     try {
       const response = await marketRead(endpoint, {...init, redirect:'manual'}, { ...trace, attempt:1 }, 6000, egress, 750)
@@ -255,7 +251,12 @@ export const accountRead = (egress?: MarketEgress, options: AccountReadOptions =
       if (!isKbReadTransportFailure(error)) throw error
     }
     init.signal?.throwIfAborted()
-    return direct(init.signal)
+    return fetchKbObserved(endpoint,{...init,redirect:'manual'},{...trace,attempt:2})
   }
 }
 
+/** Says in plain words what failed; KB sends no HTTP status when it never answers. */
+export const accountReadFailureText = (name: string, result: Extract<SafeAccountResult,{success:false}>) =>
+  'KB ' + name + ' ' + (result.issue === 'TIMEOUT' ? '조회 실패 · KB가 제한 시간 안에 응답하지 않음'
+    : result.issue === 'NETWORK' ? '조회 실패 · KB 서버 연결 끊김'
+    : '응답 오류 · ' + result.issue + (result.status ? ' (KB HTTP ' + result.status + ')' : ''))
