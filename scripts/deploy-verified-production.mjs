@@ -722,7 +722,7 @@ async function main(){
       catch{console.error('⚠ 기존 Cron 스케줄 복구 실패 · 운영 설정 확인 필요')}
       throw error
     }
-    console.log('✓ 단일 Cron 등록 확인 · 평일 08:50·08:52·08:54·08:56·08:58 KB 인증 준비 · 정규장 1분 감시 · 15:35 마감 작업')
+    console.log('✓ 단일 Cron 등록 확인 · 평일 08:50~08:59 매분 KB 인증 준비 · 정규장 1분 감시 · 15:35 마감 작업 · 15:40·15:45 토큰 만료 시각 점검')
   }
   console.log('✅ 운영 반영 성공: '+domain)
 }

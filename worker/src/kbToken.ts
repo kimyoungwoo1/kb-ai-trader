@@ -12,8 +12,9 @@ export type KbCredentials = {
   PAPER_DB?: any // optional shared encrypted OAuth token cache
 }
 
-type CachedToken = { token: string; key: string; expiresAt: number; shared?: { fingerprint:string; nonce:string } }
+type CachedToken = { token: string; key: string; expiresAt: number; checkedAt?: number; shared?: { fingerprint:string; nonce:string } }
 let cached: CachedToken | null = null
+const SHARED_RECHECK_MS = 5*60_000
 let inflight: Promise<string> | null = null
 let inflightKey = ''
 let rejectedToken: string | null = null
@@ -77,7 +78,7 @@ async function loadSharedToken(env:KbCredentials,key:string):Promise<string|null
   const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:b64ToBytes(row.nonce_b64)},aes,b64ToBytes(row.token_b64))
   const token=new TextDecoder().decode(plain)
   if(!token||token===rejectedToken)return null
-  cached={key,token,expiresAt,shared:{fingerprint,nonce:row.nonce_b64}}
+  cached={key,token,expiresAt,checkedAt:Date.now(),shared:{fingerprint,nonce:row.nonce_b64}}
   return token
  }catch{return null}
 }
@@ -135,6 +136,59 @@ export function isKbOpeningWarmup(scheduledAt:Date,now:Date):boolean {
     now.getUTCHours()===23
 }
 
+/** One token request over both routes. KB answers with the token that is still valid and its remaining
+ * lifetime, so asking early never moves the expiry. */
+async function requestKbToken(env:KbCredentials,timeoutMs:number):Promise<{token:string;lifetime:number;reported:boolean}>{
+  const requestId=crypto.randomUUID()
+  let response: Response | undefined
+  // The direct Cloudflare-KB path hung for over an hour on 2026-12-28 while KB itself was up,
+  // so the Seoul route goes first. A gateway or transport failure is retried once on the direct
+  // route. The whole attempt sequence is shared by concurrent callers.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      response = await marketRead(kbBaseUrl(env) + '/oauth2/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          dataHeader: { ipAddr: '127.0.0.1', macAddr: '00:00:00:00:00:00' },
+          dataBody: { appKey: env.KB_APP_KEY, appSecret: env.KB_APP_SECRET, grantType: 'client_credentials' },
+        }),
+      },{requestId,attempt:attempt+1},timeoutMs,env.KB_MARKET_EGRESS)
+      // 404: the Seoul Worker does not allow the token path yet.
+      if (attempt === 0 && (response.status === 522 ||
+          (env.KB_MARKET_EGRESS && (response.status === 404 || isKbGatewayFailure(response.status))))) {
+        await response.body?.cancel().catch(() => {})
+        await new Promise(resolve => setTimeout(resolve, 400))
+        continue
+      }
+      break
+    } catch (error) {
+      if (attempt === 0) {
+        await new Promise(resolve => setTimeout(resolve, 400))
+        continue
+      }
+      const reason = error instanceof Error && error.name === 'TimeoutError' ? '응답 시간 초과' : '네트워크 연결 실패'
+      throw new KbAuthError('KB 인증 서버 '+reason+' (재시도 2회 실패)', 502)
+    }
+  }
+  if (!response) throw new KbAuthError('KB 인증 서버 응답 없음', 502)
+  if (!response.ok) {
+    const status = response.status
+    await response.body?.cancel().catch(() => {})
+    throw new KbAuthError('KB 토큰 발급 실패 (HTTP ' + status + ')',
+      status === 429 ? 429 : 502, status === 429, status)
+  }
+  let data: any
+  try { data = await response.json() } catch { throw new KbAuthError('KB 인증 응답 형식 오류', 502) }
+  const token = data?.dataBody?.access_token
+  if (typeof token !== 'string' || token.length === 0)
+    throw new KbAuthError('KB 토큰 발급 실패 (HTTP 200)', 502)
+  const reported = Number(data?.dataBody?.expires_in ?? data?.expires_in)
+  // Honor explicit expiry. If absent, conservatively reuse for only 5 minutes.
+  const lifetime = Number.isFinite(reported) && reported > 0 ? reported : 300
+  return {token,lifetime,reported:lifetime===reported}
+}
+
 // Opening warmup needs a token that covers the close reconciliation at 15:35 KST.
 // Normal quote/account/order callers keep the original expiry and reuse policy.
 // holdFailureMs lets the later KB reads of the same server run reuse one failed attempt
@@ -143,6 +197,11 @@ export async function getKbAccessToken(env: KbCredentials, minimumValidUntil=0,
   {timeoutMs=12_000,holdFailureMs=0}: {timeoutMs?:number;holdFailureMs?:number} = {}): Promise<string> {
   if (!env.KB_APP_KEY || !env.KB_APP_SECRET) throw new KbAuthError('KB 인증키가 없습니다.', 503)
   const key = env.KB_APP_KEY + '\n' + kbBaseUrl(env)
+  // The token can be replaced after the close, so an isolate follows the shared copy instead of trusting its own for hours.
+  if (cached?.key === key && Date.now() < cached.expiresAt && env.PAPER_DB && Date.now()-(cached.checkedAt??0) >= SHARED_RECHECK_MS) {
+    cached.checkedAt = Date.now()
+    await loadSharedToken(env, key)
+  }
   if (cached?.key === key && Date.now() < cached.expiresAt && cached.expiresAt >= minimumValidUntil) return cached.token
   if (inflight?.then && inflightKey === key) return inflight
   const load = async (): Promise<string> => {
@@ -181,55 +240,9 @@ export async function getKbAccessToken(env: KbCredentials, minimumValidUntil=0,
       const ready=await loadSharedToken(env,key)
       if(ready&&cached?.key===key&&cached.expiresAt>=minimumValidUntil)return ready
     }
-    const requestId=crypto.randomUUID()
-    let response: Response | undefined
-    // The direct Cloudflare-KB path hung for over an hour on 2026-12-28 while KB itself was up,
-    // so the Seoul route goes first. A gateway or transport failure is retried once on the direct
-    // route. The whole attempt sequence is shared by concurrent callers.
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        response = await marketRead(kbBaseUrl(env) + '/oauth2/token', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            dataHeader: { ipAddr: '127.0.0.1', macAddr: '00:00:00:00:00:00' },
-            dataBody: { appKey: env.KB_APP_KEY, appSecret: env.KB_APP_SECRET, grantType: 'client_credentials' },
-          }),
-        },{requestId,attempt:attempt+1},timeoutMs,env.KB_MARKET_EGRESS)
-        // 404: the Seoul Worker does not allow the token path yet.
-        if (attempt === 0 && (response.status === 522 ||
-            (env.KB_MARKET_EGRESS && (response.status === 404 || isKbGatewayFailure(response.status))))) {
-          await response.body?.cancel().catch(() => {})
-          await new Promise(resolve => setTimeout(resolve, 400))
-          continue
-        }
-        break
-      } catch (error) {
-        if (attempt === 0) {
-          await new Promise(resolve => setTimeout(resolve, 400))
-          continue
-        }
-        const reason = error instanceof Error && error.name === 'TimeoutError' ? '응답 시간 초과' : '네트워크 연결 실패'
-        throw new KbAuthError('KB 인증 서버 '+reason+' (재시도 2회 실패)', 502)
-      }
-    }
-    if (!response) throw new KbAuthError('KB 인증 서버 응답 없음', 502)
-    if (!response.ok) {
-      const status = response.status
-      await response.body?.cancel().catch(() => {})
-      throw new KbAuthError('KB 토큰 발급 실패 (HTTP ' + status + ')',
-        status === 429 ? 429 : 502, status === 429, status)
-    }
-    let data: any
-    try { data = await response.json() } catch { throw new KbAuthError('KB 인증 응답 형식 오류', 502) }
-    const token = data?.dataBody?.access_token
-    if (typeof token !== 'string' || token.length === 0)
-      throw new KbAuthError('KB 토큰 발급 실패 (HTTP 200)', 502)
-    const reported = Number(data?.dataBody?.expires_in ?? data?.expires_in)
-    // Honor explicit expiry. If absent, conservatively reuse for only 5 minutes.
-    const lifetime = Number.isFinite(reported) && reported > 0 ? reported : 300
+    const {token,lifetime}=await requestKbToken(env,timeoutMs)
     const expiresAt=Date.now() + Math.min(23 * 60 * 60, Math.max(1, lifetime - 60)) * 1000
-    const entry:CachedToken = { token, key, expiresAt }
+    const entry:CachedToken = { token, key, expiresAt, checkedAt: Date.now() }
     entry.shared = await saveSharedToken(env,token,expiresAt)
     cached = entry
     rejectedToken=null
@@ -284,4 +297,61 @@ export async function prepareKbOpeningToken(env:KbCredentials, now=new Date()) {
   if(!entry.shared && env.PAPER_DB)
     entry.shared=await saveSharedToken(env,entry.token,entry.expiresAt)
   return {ready:!!entry.shared,reason:entry.shared?'ready':'shared_cache_unavailable',expiresAt:entry.expiresAt}
+}
+
+const KST_MS=9*3600_000,DAY_MS=24*3600_000
+/** True when a token that expires at this moment would run out during the next weekday's session,
+ * or too late in the pre-open window for a renewal before the open. */
+export function expiresDuringNextSession(expiresAt:number,now=new Date()):boolean{
+  const next=new Date(now.getTime()+KST_MS+DAY_MS)
+  if(next.getUTCDay()===0||next.getUTCDay()===6)return false // It lapses over the weekend anyway.
+  const midnight=Date.UTC(next.getUTCFullYear(),next.getUTCMonth(),next.getUTCDate())-KST_MS
+  return expiresAt>midnight+(8*60+57)*60_000&&expiresAt<midnight+(15*60+35)*60_000
+}
+
+export function isKbTokenRealign(scheduledAt:Date,now:Date):boolean{
+  const at=new Date(scheduledAt.getTime()+KST_MS)
+  return at.getUTCDay()>=1&&at.getUTCDay()<=5&&at.getUTCHours()===15&&[40,45].includes(at.getUTCMinutes())&&
+    now.getTime()>=scheduledAt.getTime()&&now.getTime()-scheduledAt.getTime()<120_000
+}
+
+// KB's published samples do not show this body, so the likely token fields are tried in turn.
+async function revokeAtKb(env:KbCredentials,token:string):Promise<boolean>{
+  for(const field of ['token','accessToken','access_token'])try{
+    const init={method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      dataHeader:{ipAddr:'127.0.0.1',macAddr:'00:00:00:00:00:00'},
+      dataBody:{appKey:env.KB_APP_KEY,appSecret:env.KB_APP_SECRET,[field]:token}})}
+    const response=await marketRead(kbBaseUrl(env)+'/oauth2/revoke',init,{requestId:crypto.randomUUID(),attempt:1},10_000,env.KB_MARKET_EGRESS)
+    const reply:any=await response.json().catch(()=>null)
+    if(response.ok&&reply&&reply.dataHeader?.processFlag!=='B')return true
+  }catch{/* The next request shows whether the old token is really gone. */}
+  return false
+}
+
+/** After the close: replaces a token that would otherwise expire while the market is open tomorrow. */
+export async function realignKbToken(env:KbCredentials,now=new Date()):Promise<'kept'|'replaced'|'unchanged'|'lost'>{
+  if(!env.KB_APP_KEY||!env.KB_APP_SECRET||!env.PAPER_DB)return 'kept'
+  const key=env.KB_APP_KEY+'\n'+kbBaseUrl(env)
+  const store=async(token:string,lifetime:number)=>{
+    const expiresAt=Date.now()+Math.min(23*60*60,Math.max(1,lifetime-60))*1000
+    const shared=await saveSharedToken(env,token,expiresAt)
+    cached={token,key,expiresAt,checkedAt:Date.now(),shared}
+  }
+  const old=await requestKbToken(env,KB_TOKEN_SERVER_TIMEOUT_MS)
+  if(!old.reported)return 'kept'
+  await store(old.token,old.lifetime)
+  if(!expiresDuringNextSession(Date.now()+old.lifetime*1000,now))return 'kept'
+  await revokeAtKb(env,old.token)
+  let next:Awaited<ReturnType<typeof requestKbToken>>
+  try{next=await requestKbToken(env,KB_TOKEN_SERVER_TIMEOUT_MS)}
+  catch(error){
+    // The old token may be dead. Drop it so that every later caller asks for a new one.
+    await revokeKbAccessToken(env,old.token)
+    await recordIssue(env,error instanceof KbAuthError?error.message:'KB 토큰 교체 실패')
+    return 'lost'
+  }
+  if(next.token===old.token)return 'unchanged'
+  await store(next.token,next.lifetime)
+  await recordIssue(env,null)
+  return 'replaced'
 }
