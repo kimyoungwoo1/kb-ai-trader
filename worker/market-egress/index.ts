@@ -1,8 +1,8 @@
 import { fetchKbObserved, isKbAccountReadPath } from '../src/kbAccountRead'
 
-// The app key and secret for this path arrive in the body over the private binding and are never logged.
-const tokenPath = '/oauth2/token'
-const allowedPaths = new Set([tokenPath, '/api/v1/ivu10140', '/api/v1/ivu10430'])
+// The app key and secret for these paths arrive in the body over the private binding and are never logged.
+const tokenPaths = new Set(['/oauth2/token', '/oauth2/revoke'])
+const allowedPaths = new Set([...tokenPaths, '/api/v1/ivu10140', '/api/v1/ivu10430'])
 
 export default {
  async fetch(request: Request): Promise<Response> {
@@ -15,7 +15,7 @@ export default {
   const requestId = request.headers.get('X-KB-Request-ID') || ''
   const attempt = Number(request.headers.get('X-KB-Attempt'))
   const timeout = Number(request.headers.get('X-KB-Timeout'))
-  const keyed = path === tokenPath || (!!authorization && (isKbAccountReadPath(path) || !!appKey))
+  const keyed = tokenPaths.has(path) || (!!authorization && (isKbAccountReadPath(path) || !!appKey))
   if (!keyed || !/^[a-f0-9-]{36}$/i.test(requestId) ||
       ![1, 2].includes(attempt) || !Number.isInteger(timeout) || timeout < 1 || timeout > 22000)
    return new Response(null, { status: 400 })

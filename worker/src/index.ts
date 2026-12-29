@@ -8,7 +8,7 @@ import {buildLiveUniverse,isUniverseBuildTime} from './liveUniverse'
 import { handleNotifications, publishNotification } from './notifications'
 import { liveTrialApi } from './liveTrial'
 import { getLiveGate, reconcileLiveOrders, cancelStaleLiveOrders } from './liveExecution'
-import { getKbAccessToken, clearKbAccessToken, revokeKbAccessToken, kbBaseUrl, KbAuthError, isKbOpeningWarmup, prepareKbOpeningToken, ensureKbToken } from './kbToken'
+import { getKbAccessToken, clearKbAccessToken, revokeKbAccessToken, kbBaseUrl, KbAuthError, isKbOpeningWarmup, prepareKbOpeningToken, ensureKbToken, isKbTokenRealign, realignKbToken } from './kbToken'
 import {readKbAccountJson,fetchKbObserved,isKbGatewayFailure,isKbReadTransportFailure,accountRead,accountScreenTurns,accountReadFailureText,marketRead,readWithBackup,type MarketEgress} from './kbAccountRead'
 import {runAccountBatch} from './kbAccountBatch'
 import {accountSnapshots} from './kbAccountSnapshots'
@@ -1513,6 +1513,19 @@ const service = {
           console.warn(JSON.stringify({event:'kb_opening_oauth_unavailable',scheduled_at:scheduledAt.toISOString(),
             upstream_status:error instanceof KbAuthError ? error.upstreamStatus??null : null}));
         }
+      })());
+      return;
+    }
+    if(isKbTokenRealign(scheduledAt,now)){
+      context.waitUntil((async()=>{
+        let result:string;
+        try{result=await realignKbToken(env,now);}catch{result='unavailable';}
+        console.log(JSON.stringify({event:'kb_token_realign',result}));
+        // The 15:45 run is the second and last try of the day.
+        if(result!=='kept'&&result!=='replaced'&&scheduledAt.getUTCMinutes()===45)
+          await publishNotification(env,{eventKey:'token-realign:'+scheduledAt.toISOString().slice(0,10),kind:'error',
+            title:'KB AI TRADER · KB 토큰 교체 실패',
+            body:'장 마감 후 토큰을 새로 받지 못했습니다. 내일 장중에 토큰이 만료될 수 있습니다.'}).catch(()=>{});
       })());
       return;
     }

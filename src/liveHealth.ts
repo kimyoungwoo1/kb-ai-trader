@@ -61,7 +61,7 @@ export function currentChecks(health:ScanHealth,token:TokenLog|null|undefined,no
  const tokenFailed=!!token?.failedAt&&(!worked||token.failedAt>worked)
  return [
   tokenFailed?{label:'KB 토큰',tone:'warn',state:'발급 실패',detail:(token?.reason??'')+' · 매수와 자동 손절이 멈춥니다',at:token?.failedAt??null}
-   :worked?{label:'KB 토큰',tone:'good',state:'정상',detail:token?.issuedAt?'오늘 발급':'KB 조회 성공으로 확인',at:token?.issuedAt??worked}
+   :worked?{label:'KB 토큰',tone:'good',state:'정상',detail:token?.issuedAt?'KB에서 받은 시각':'KB 조회 성공으로 확인',at:token?.issuedAt??worked}
    :{label:'KB 토큰',tone:'info',state:'확인 전',detail:'오늘 KB 조회 기록 없음',at:null},
   !exit?{label:'보유 종목 매도 감시',tone:'info',state:'대상 없음',detail:'자동매매로 산 보유 종목이 없습니다',at:null}
    :exit.misses?{label:'보유 종목 매도 감시',tone:'warn',state:exit.misses+'번 연속 실패',detail:exit.detail??'가격 확인 실패 · 1분 뒤 다시 확인',at:exit.at}

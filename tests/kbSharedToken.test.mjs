@@ -242,3 +242,58 @@ test('the token is asked through the Seoul route first and directly only when th
   assert.equal((await ask('/api/v1/ssam1802')).status,404)
  }finally{globalThis.fetch=old;console.log=log}
 })
+
+test('after the close a token that would expire during tomorrow session is replaced once',async ctx=>{
+ ctx.mock.timers.enable({apis:['Date'],now:new Date('2026-12-29T01:05:00Z')})
+ const old=globalThis.fetch;let current=null,serial=0,revoked=0,acceptRevoke=true
+ // Behaves like KB: a valid token is returned again with its remaining lifetime.
+ globalThis.fetch=async(url,init)=>{
+  const body=JSON.parse(init.body).dataBody
+  if(String(url).endsWith('/oauth2/revoke')){
+   if(!acceptRevoke||body.access_token!==current?.token)return Response.json({dataHeader:{processFlag:'B'}},{status:500})
+   revoked++;current=null;return Response.json({dataHeader:{processFlag:'A'}})
+  }
+  if(!current||current.until<=Date.now())current={token:'kb-'+(++serial),until:Date.now()+86400_000}
+  return Response.json({dataBody:{access_token:current.token,expires_in:Math.floor((current.until-Date.now())/1000)}})
+ }
+ const store=sqlite(),env={...config,KB_APP_KEY:'realign-key',PAPER_DB:store}
+ const at=iso=>ctx.mock.timers.setTime(Date.parse(iso))
+ try{
+  const a=await load('realign-a'),b=await load('realign-b')
+  assert.equal(await a.getKbAccessToken(env),'kb-1');assert.equal(await b.getKbAccessToken(env),'kb-1')
+  at('2026-12-29T06:40:00Z');acceptRevoke=false
+  assert.equal(await b.realignKbToken(env),'unchanged')
+  assert.equal(await a.getKbAccessToken(env),'kb-1')
+  at('2026-12-29T06:45:00Z');acceptRevoke=true
+  assert.equal(await b.realignKbToken(env),'replaced');assert.equal(revoked,1)
+  // An isolate that still remembers the revoked token follows the shared copy.
+  at('2026-12-29T06:51:00Z')
+  assert.equal(await a.getKbAccessToken(env),'kb-2')
+  // The new token covers all of tomorrow's session, so it is left alone.
+  assert.equal(await b.realignKbToken(env),'kept');assert.equal(revoked,1)
+  assert.equal(b.expiresDuringNextSession(Date.parse('2026-12-29T23:51:00Z'),new Date('2026-12-29T06:40:00Z')),false)
+  assert.equal(b.expiresDuringNextSession(Date.parse('2026-12-30T00:20:00Z'),new Date('2026-12-29T06:40:00Z')),true)
+  assert.equal(b.expiresDuringNextSession(Date.parse('2027-01-02T01:00:00Z'),new Date('2027-01-01T06:40:00Z')),false)
+  assert.equal(b.isKbTokenRealign(new Date('2026-12-29T06:40:00Z'),new Date('2026-12-29T06:40:05Z')),true)
+  assert.equal(b.isKbTokenRealign(new Date('2026-12-29T05:40:00Z'),new Date('2026-12-29T05:40:05Z')),false)
+ }finally{globalThis.fetch=old;store.sql.close()}
+})
+
+test('a replacement that cannot be fetched drops the revoked token instead of reusing it',async ctx=>{
+ ctx.mock.timers.enable({apis:['Date'],now:new Date('2026-12-29T01:05:00Z')})
+ const old=globalThis.fetch;let down=false,asked=0
+ globalThis.fetch=async url=>{
+  if(String(url).endsWith('/oauth2/revoke')){down=true;return Response.json({dataHeader:{processFlag:'A'}})}
+  asked++
+  return down?new Response('',{status:500}):Response.json({dataBody:{access_token:'before',expires_in:asked===1?86400:66300}})
+ }
+ const store=sqlite(),env={...config,KB_APP_KEY:'realign-lost',PAPER_DB:store}
+ try{
+  const a=await load('realign-lost')
+  await a.getKbAccessToken(env)
+  ctx.mock.timers.setTime(Date.parse('2026-12-29T06:40:00Z'))
+  assert.equal(await a.realignKbToken(env),'lost')
+  assert.equal(store.sql.prepare('SELECT COUNT(*) AS n FROM kb_oauth_token_cache').get().n,0)
+  await assert.rejects(a.getKbAccessToken(env),/HTTP 500/)
+ }finally{globalThis.fetch=old;store.sql.close()}
+})
