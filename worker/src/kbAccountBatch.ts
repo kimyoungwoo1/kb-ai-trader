@@ -65,7 +65,7 @@ export async function runAccountBatch(key:string,fetchRoute:(route:string,signal
     if(!reachable)break
    }
   }
- }finally{clearTimeout(timer)}
+ }finally{clearTimeout(timer!)}
  const result:AccountBatchResult={success:true,results,checked_at:new Date().toISOString()}
  // Cache a consistent read-only UI snapshot for at most 10 seconds, or a
  // gateway failure for 15 seconds to prevent refresh storms.

@@ -55,23 +55,6 @@ export function transitionOrder(row:OrderRecord,next:OrderState,filledQuantity=r
  if(!Number.isFinite(at.getTime()))throw Error('유효하지 않은 처리 시간')
  return {...row,state:next,filledQuantity,brokerOrderId,updatedAt:at.toISOString()}
 }
-export function canSendBrokerOrder(row:OrderRecord):boolean{
- // Only a persisted RESERVED row may be submitted exactly once. Once SENDING
- // was persisted, timeouts become UNKNOWN and MUST NOT resend.
- return row.state==='RESERVED'&&validateOrderIntent(row)===null
-}
-export function mustReconcileBeforeNextOrder(row:OrderRecord):boolean{
- return ['SENDING','UNKNOWN','ACCEPTED','PARTIAL','CANCEL_REQUESTED'].includes(row.state)
-}
-export const LIVE_ORDER_API_CONTRACT={
- buy:{tr:'SSAM1802',method:'POST',path:'/api/v1/ssam1802'},
- sell:{tr:'SSAM1801',method:'POST',path:'/api/v1/ssam1801'},
- fills:{tr:'SSQM2341',method:'POST',path:'/api/v1/ssqm2341'},
- // These paths identify candidate KB operations only. Never send an order
- // without validating the provider's full field-level contract and responses.
- verified:false,
-} as const
-
 // Automatic orders still count every buy attempt. Manual buys do not have
 // a daily accepted-order count cap, but filled buys share the same daily limit. Keep a separate three-failure safety cap
 // and require evidence before releasing any rejected or uncertain attempt.

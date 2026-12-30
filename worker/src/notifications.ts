@@ -17,18 +17,17 @@ function parsePreferences(value:unknown):PushPreferences {
   return result;
 }
 export async function readPushPreferences(db:Db):Promise<PushPreferences>{
-  const row=await db.prepare('SELECT settings_json FROM paper_notification_settings WHERE id=1').first<{settings_json:string}>();
+  const row=await db.prepare('SELECT settings_json FROM paper_notification_settings WHERE id=1').first() as {settings_json:string}|null;
   if(!row)return {...DEFAULT_PUSH_PREFERENCES};
   try{return parsePreferences(JSON.parse(row.settings_json));}catch{return {...DEFAULT_PUSH_PREFERENCES};}
 }
 
 type PushEnv = { PAPER_DB?: Db; VAPID_PUBLIC_KEY?: string; VAPID_PRIVATE_KEY?: string; VAPID_SUBJECT?: string };
 type Subscription = {
-  endpoint:string; expirationTime?:number|null;
+  endpoint:string; expirationTime:number|null;
   keys:{p256dh:string;auth:string};
 };
 export type NotificationInput = { eventKey:string; kind:NoticeKind; title:string; body:string };
-type Notice = {id:number;kind:string;title:string;body:string;created_at:string;read_at:string|null};
 const respond = (data:unknown,status=200)=>Response.json(data,{status,headers:{'Cache-Control':'no-store'}});
 const MAX_SUBSCRIPTIONS=8;
 const endpointAllowed=(raw:string):boolean=>{
@@ -56,8 +55,8 @@ export async function handleNotifications(env:PushEnv,body:unknown):Promise<Resp
   try{
     if(action==='list'){
       const rows=await db.prepare('SELECT id,kind,title,body,created_at,read_at FROM paper_notifications ORDER BY id DESC LIMIT 80').all();
-      const unread=await db.prepare('SELECT COUNT(*) AS n FROM paper_notifications WHERE read_at IS NULL').first<{n:number}>();
-      const devices=await db.prepare('SELECT COUNT(*) AS n FROM paper_push_subscriptions').first<{n:number}>();
+      const unread=await db.prepare('SELECT COUNT(*) AS n FROM paper_notifications WHERE read_at IS NULL').first() as {n:number}|null;
+      const devices=await db.prepare('SELECT COUNT(*) AS n FROM paper_push_subscriptions').first() as {n:number}|null;
       const preferences=await readPushPreferences(db);
       return respond({success:true,notifications:rows.results||[],unread:Number(unread?.n)||0,devices:Number(devices?.n)||0,
         preferences, vapidPublicKey:env.VAPID_PUBLIC_KEY||'',pushAvailable:!!(env.VAPID_PUBLIC_KEY&&env.VAPID_PRIVATE_KEY&&env.VAPID_SUBJECT)});
@@ -76,7 +75,7 @@ export async function handleNotifications(env:PushEnv,body:unknown):Promise<Resp
       if(!env.VAPID_PUBLIC_KEY||!env.VAPID_PRIVATE_KEY) return respond({success:false,message:'서버 웹 푸시 키가 아직 설정되지 않았습니다.'},503);
       if(!validSubscription(input.subscription))return respond({success:false,message:'지원하지 않는 웹 푸시 구독 정보입니다.'},400);
       const sub=input.subscription as Subscription;
-      const count=await db.prepare('SELECT COUNT(*) AS n FROM paper_push_subscriptions').first<{n:number}>();
+      const count=await db.prepare('SELECT COUNT(*) AS n FROM paper_push_subscriptions').first() as {n:number}|null;
       const exists=await db.prepare('SELECT endpoint FROM paper_push_subscriptions WHERE endpoint=?').bind(sub.endpoint).first();
       if(!exists&&Number(count?.n)>=MAX_SUBSCRIPTIONS)return respond({success:false,message:'등록 기기 8개 제한입니다. 다른 기기의 알림을 먼저 해제해 주세요.'},409);
       await db.prepare('INSERT INTO paper_push_subscriptions(endpoint,subscription_json,created_at,updated_at) VALUES(?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET subscription_json=excluded.subscription_json, updated_at=excluded.updated_at')

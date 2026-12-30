@@ -31,7 +31,7 @@ async function verifyRoot():Promise<EgressRootResult>{
   }finally{if(timer!==undefined)clearTimeout(timer)}
  }
  try{
-  socket=connect({hostname:'developer.kbsec.com',port:32484},{secureTransport:'on'})
+  socket=connect({hostname:'developer.kbsec.com',port:32484},{secureTransport:'on'} as SocketOptions)
   void socket.closed.catch(()=>{})
   await bounded(socket.opened)
   stage='WRITE'

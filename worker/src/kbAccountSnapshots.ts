@@ -65,5 +65,5 @@ export async function accountSnapshots(env: KbCredentials, batch: AccountBatchRe
  }
  try { return await Promise.race([readAndWrite(), deadline]) }
  catch { return {} }
- finally { clearTimeout(timer) }
+ finally { clearTimeout(timer!) }
 }

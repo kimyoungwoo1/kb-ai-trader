@@ -75,7 +75,7 @@ export async function kbReadOnlyTlsRequest(input:KbSocketReadRequest):Promise<{
  let writer:WritableStreamDefaultWriter<Uint8Array>|undefined
  let reader:ReadableStreamDefaultReader<Uint8Array>|undefined
  try{
-  socket=connect({hostname:host,port},{secureTransport:'on'})
+  socket=connect({hostname:host,port},{secureTransport:'on'} as SocketOptions)
   void socket.closed.catch(()=>{})
   await endBy(socket.opened,deadline)
   phase='WRITE'

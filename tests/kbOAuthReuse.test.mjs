@@ -8,7 +8,7 @@ const bundle = await build({
 })
 const { default: worker } = await import('data:text/javascript;base64,'
   + Buffer.from(bundle.outputFiles[0].contents).toString('base64'))
-const endpoint = 'https://kb-ai-trader.ksmsy1.workers.dev/api/kb/quote'
+const endpoint = 'https://kb-ai-trader.ksmsy1.workers.dev/api/kb/quotes'
 const env = {
   KB_APP_KEY: 'test-key', KB_APP_SECRET: 'test-secret',
   DASHBOARD_API_KEY: 'dashboard-test-token',
@@ -17,7 +17,7 @@ const env = {
 const quote = (code = '005930', key = env.DASHBOARD_API_KEY) => new Request(endpoint, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
-  body: JSON.stringify({ code, exchange: '1' }),
+  body: JSON.stringify({ stocks: [{ code }] }),
 })
 
 test('multiple existing KB price calls share the token for up to 23 hours', async () => {
@@ -42,7 +42,7 @@ test('multiple existing KB price calls share the token for up to 23 hours', asyn
     let response = await worker.fetch(quote(), env)
     assert.equal(response.status, 200)
     const value = await response.json()
-    assert.equal(value.price, 80000)
+    assert.equal(value.results[0].price, 80000)
     assert.equal(JSON.stringify(value).includes('private-test-token'), false)
     clock += 30_000
     await worker.fetch(quote('035720'), env)

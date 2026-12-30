@@ -83,10 +83,10 @@ export async function runLiveExits(db:any,env:LiveEnv,post:Post,now=new Date()):
   // Each attempt has its own ID, so overlapping runs still share one and only one is sent.
   const attempts=Number(holding.sell_attempts)||0
   const fill:LiveFill={id:'live-exit-'+holding.code+'-'+Date.parse(holding.created_at)+(attempts?'-r'+attempts:''),code:holding.code,
-   side:'SELL',price:quote.price,quantity:Number(holding.filled_quantity),at:quote.checked_at}
+   side:'SELL',price:quote.price!,quantity:Number(holding.filled_quantity),at:quote.checked_at}
   if(!confirmed){
    await recordLiveDecision(db,{...fill,id:fill.id+'-price-check'},'price_suspect')
-   miss(holding.code,'비정상 시세 '+quote.price.toLocaleString('en-US')+'원')
+   miss(holding.code,'비정상 시세 '+quote.price!.toLocaleString('en-US')+'원')
    continue
   }
   const decision=await processLiveFill(db,env,fill)

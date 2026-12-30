@@ -8,7 +8,6 @@ import {stockNames} from './liveOrderNotices'
 import {dailyBuysBlocked,readLiveBuyJournalSummary} from './liveOrderJournal'
 import {LIVE_BUY_LIMIT_LABEL,LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS,LIVE_BUY_CONFIRMATION,liveBuyRequiredCash} from '../../src/livePilotLimits'
 import { getLiveGate, disarmLiveTrading, armLiveTrading, submitManualLimitBuy, diagnoseManualBuy, diagnoseAutoBuy, resolveMissingLiveOrder, recoverMissingLiveOrder, closeManualPosition, type LiveEnv } from './liveExecution'
-import { evaluateBuyPreview, readKbBuyingPower } from './liveRiskPreflight'
 import { lookupKbOrder, listKbRecentOrders, listKbRecentOrdersForView } from './kbOrderContract'
 import {KbAuthError,readKbTokenLog} from './kbToken'
 import type {BrokerWriteDiagnostic} from './kbOrderSubmit'
@@ -120,44 +119,12 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
         broker_record_found:'해당 날짜에 같은 종목의 KB 주문이 있습니다. 주문번호와 상태를 대조해 주세요.',
         ineligible:'종결할 수 없는 주문이거나 처리 중 상태가 변경됐습니다.',
       }
-      return reply({success:decision==='resolved'||decision==='no_record_today'||decision==='retry_verified',decision,message:messages[decision]},decision==='resolved'||decision==='no_record_today'||decision==='retry_verified'?200:409)
+      return reply({success:decision==='resolved'||decision==='no_record_today'||decision==='retry_verified',decision,message:messages[result.decision]},decision==='resolved'||decision==='no_record_today'||decision==='retry_verified'?200:409)
     }
     if(action==='readiness'){
       // Read-only D1/KB checks; never runs a broker order or changes the gate.
       const diagnostic=await diagnoseLiveReadiness(db,env||{})
       return reply(diagnostic)
-    }
-    if(action==='preflight'){
-      const code=String(body.code||''),quantity=Number(body.quantity),limitPrice=Number(body.limitPrice)
-      if(!env?.KB_APP_KEY||!env?.KB_APP_SECRET)
-        return reply({success:false,message:'KB 실계좌 인증 설정이 없어 주문 안전성 점검을 중단합니다.'},503)
-      if(!/^[0-9]{6}$/.test(code)||quantity!==1||
-        !Number.isSafeInteger(limitPrice)||limitPrice<1||
-        liveBuyRequiredCash(limitPrice)>LIVE_TRIAL_BUDGET)
-        return reply({success:false,locked:true,message:'종목코드·주문 수량·지정가·'+LIVE_BUY_LIMIT_LABEL+' 한도를 확인해 주세요.'},400)
-      const day=kstTradingDay()
-      // Read authoritative order journal first. Never infer safety from a
-      // browser-local balance or uncommitted simulated position.
-      let journal
-      try{journal=await readLiveBuyJournalSummary(db,day,body.manual===true)}
-      catch{return reply({success:false,locked:true,message:'D1 실주문 원장 검증 실패 · 안전 차단'},503)}
-      // Read-only request against KB's per-symbol buying power endpoint.
-      // A provider error is a rejection of this preflight, NEVER a trade trigger.
-      let balances
-      try{balances=await readKbBuyingPower(env,code)}
-      catch{return reply({success:false,locked:true,message:'KB 주문가능금액 실조회 실패 · 주문 안전성 점검 보류'},503)}
-      const preview=evaluateBuyPreview(code,limitPrice,quantity,balances,{
-        manual:body.manual===true,dailyBuys:journal.dailyBuys,activeTrialOrders:journal.active,
-        otherTrialSymbols:journal.symbols,
-      })
-      if(journal.principal+preview.requiredCash>LIVE_TRIAL_BUDGET){
-        preview.permitted=false
-        preview.reasons.push('기존 시험 주문 예약금 포함 '+LIVE_BUY_LIMIT_LABEL+' 한도 초과')
-      }
-      return reply({success:true,locked:true,executionEnabled:false,mode:'READ_ONLY_PREFLIGHT',
-        preview,message:preview.permitted?
-          '실계좌 주문가능금액·시험 한도 점검 통과. 실제 주문은 잠금 상태로 전송되지 않았습니다.':
-          '실계좌 주문 안전성 점검에서 차단 조건이 발견됐습니다. 실제 주문은 전송되지 않았습니다.'})
     }
     if(action==='recentOrders'){
       if(!env?.KB_APP_KEY||!env?.KB_APP_SECRET)

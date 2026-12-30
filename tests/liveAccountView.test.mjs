@@ -40,7 +40,6 @@ test('live trial passes existing account state without rewriting authenticated K
  const app=readFileSync('src/App.tsx','utf8')
  const trial=readFileSync('src/LiveTrial.tsx','utf8')
  const card=readFileSync('src/LiveAccountHoldings.tsx','utf8')
- const risk=readFileSync('src/LiveRiskPreview.tsx','utf8')
  assert.match(app,/<LiveTrial token=\{token\} holdings=\{holdings\} accountSummary=\{accountSummary\}/)
  assert.match(app,/onRefreshAccount=\{refresh\}/)
  assert.match(trial,/<LiveAccountHoldings /)
@@ -48,8 +47,6 @@ test('live trial passes existing account state without rewriting authenticated K
  assert.match(card,/보유종목별 수량 · 평가금액/)
  assert.match(card,/실계좌 공통 매수 한도/)
  assert.match(card,/조회되지 않음/)
- assert.match(risk,/findAccountHolding\(holdings,code\)/)
- assert.match(risk,/기존 보유종목은 실주문 시 별도 확인/)
 })
 
 test('partially filled canceled purchase still consumes conservative 50k pilot capacity',()=>{

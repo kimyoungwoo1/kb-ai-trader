@@ -147,7 +147,7 @@ export async function readWithBackup(
   const primary = start(false)
   let timer: ReturnType<typeof setTimeout> | undefined
   const early = await Promise.race([primary.done, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), delayMs) })])
-  clearTimeout(timer)
+  clearTimeout(timer!)
   if (early) return finish(early)
   if (!takeBackup()) return finish(await primary.done)
   const second = start(true)
@@ -207,7 +207,7 @@ async function readInTurns(
         stopped, ...[...running.values()].map(item => item.done),
         ...(wait === null ? [] : [new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), wait) })]),
       ])
-      clearTimeout(timer)
+      clearTimeout(timer!)
       if (!settled) continue
       running.delete(settled.index)
       const {outcome} = settled

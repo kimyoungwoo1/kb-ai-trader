@@ -37,7 +37,7 @@ async function rootConnectionCheck():Promise<SafeResult>{
   }finally{if(timer!==undefined)clearTimeout(timer)}
  }
  try{
-  socket=connect({hostname:'developer.kbsec.com',port:32484},{secureTransport:'on'})
+  socket=connect({hostname:'developer.kbsec.com',port:32484},{secureTransport:'on'} as SocketOptions)
   void socket.closed.catch(()=>{})
   await bounded(socket.opened)
   phase='WRITE'
@@ -248,7 +248,7 @@ async function runKbHttpFlowProof(env:Env, token:string, viaPrivate:boolean){
    ?await env.KB_MARKET_EGRESS!.fetch(new Request('https://market-egress.internal'+path,init))
    :await fetch(base+path,init)
   if(!response.ok)await response.body?.cancel().catch(()=>{})
-  const data=response.ok?await response.json().catch(()=>null):null
+  const data=response.ok?await response.json<any>().catch(()=>null):null
   const error=response.headers.get('X-KB-Egress-Error')
   const valid=response.ok&&data?.dataBody&&typeof data.dataBody==='object'&&
    ['','0','0000','200'].includes(String(data.dataHeader?.resultCode??''))

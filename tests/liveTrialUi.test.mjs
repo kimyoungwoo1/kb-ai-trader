@@ -20,14 +20,6 @@ test('client rejects bad stock, quantity and price values before contacting KB',
  assert.match(validateLiveBuyInput('263750','1','9000.5'),/지정가/)
  assert.match(validateLiveBuyInput('263750','99999999999999','100000'),/수량/)
 })
-test('risk UI never silently disables an over-limit check or retains earlier results',()=>{
- const source=readFileSync('src/LiveRiskPreview.tsx','utf8')
- assert.match(source,/disabled=\{busy\}/)
- assert.doesNotMatch(source,/disabled=\{!valid\|\|busy\}/)
- assert.match(source,/if\(inputIssue\)\{[^}]*setError\(/)
- assert.match(source,/const invalidate=\(\)=>\{[^}]*setReport\(null\)/s)
- assert.match(source,/requestSequence\.current===requestId/)
-})
 test('server-confirmed lock response is presented with a live status announcement',()=>{
  const source=readFileSync('src/LiveTrial.tsx','utf8')
  assert.match(source,/action:'disable'/)
