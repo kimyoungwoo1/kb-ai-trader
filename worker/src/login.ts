@@ -90,11 +90,12 @@ export function clientAddress(raw: string | null): string {
 async function claimTry(db: any, kind: keyof typeof LIMITS, address: string, now: number): Promise<(() => Promise<void>) | null> {
   const keys = [[kind + ':ip:' + address, LIMITS[kind].ip], [kind + ':all', LIMITS[kind].all]] as const
   for (const [key, limit] of keys) {
-    const result = await db.prepare(`INSERT INTO login_attempts(key,started_at,tries) VALUES(?1,?2,1)
+    const expired = now - WINDOW_MS
+    const result = await db.prepare(`INSERT INTO login_attempts(key,started_at,tries) VALUES(?,?,1)
       ON CONFLICT(key) DO UPDATE SET
-       tries=CASE WHEN started_at<=?3 THEN 1 ELSE tries+1 END,
-       started_at=CASE WHEN started_at<=?3 THEN ?2 ELSE started_at END
-      WHERE started_at<=?3 OR tries<?4`).bind(key, now, now - WINDOW_MS, limit).run()
+       tries=CASE WHEN started_at<=? THEN 1 ELSE tries+1 END,
+       started_at=CASE WHEN started_at<=? THEN excluded.started_at ELSE started_at END
+      WHERE started_at<=? OR tries<?`).bind(key, now, expired, expired, expired, limit).run()
     if (result.meta.changes !== 1) return null
   }
   return async () => {

@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '22.16.0' # same as the Cloudflare build, which runs these tests before it deploys
       - name: Install dependencies
         run: npm install --no-audit --no-fund
       - name: Validate safe Cloudflare deploy and D1 setup scripts
