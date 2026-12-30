@@ -38,7 +38,7 @@ const candidate={code:'028670',name:'test',trigger:5140,ceiling:5200,scanAt}
 const snapshot={scan:{checkedAt:scanAt,candidates:[candidate]}}
 const db={
  enabled:true,scanReads:0,row:{state_json:JSON.stringify(snapshot)},owned:[],
- prepare(sql){const self=this;return {async first(){assert.match(sql,/FROM live_market_scan/);self.scanReads++;return self.row},async all(){return {results:self.owned}}}},
+ prepare(sql){const self=this;return {async first(){assert.match(sql,/FROM live_market_scan/);self.scanReads++;return self.row},bind(){return this},async all(){return {results:self.owned}}}},
 }
 test('live buys run without any paper fill and retain a separate signal identity',async()=>{
  calls.length=0

@@ -11,7 +11,7 @@ import {readKbBuyingPower,evaluateBuyPreview} from './liveRiskPreflight'
 import {lookupKbOrder,describeOrderLookupError,lookupKbCancelEvidence,listKbRecentOrders,classifyKbOrderHistoryError,confirmKbCancelLines,makeLimitOrder} from './kbOrderContract'
 import {submitKbLimitOnce,submitKbCancelOnce,type BrokerWriteDiagnostic,type BrokerWriteObserver} from './kbOrderSubmit'
 import {getKbAccessToken,kbBaseUrl,type KbCredentials} from './kbToken'
-import {readLiveBuyJournalSummary,transitionOrder,MAX_MANUAL_BUY_FAILURES,openBuySql,dailyBuysBlocked,type OrderRecord} from './liveOrderJournal'
+import {readLiveBuyJournalSummary,transitionOrder,MAX_MANUAL_BUY_FAILURES,openBuySql,openCancelSql,blockingSellSql,dailyBuysBlocked,type OrderRecord} from './liveOrderJournal'
 
 type Db=any
 export type LiveEnv=KbCredentials&KbAccountEgress&{LIVE_TRADING_HARD_ENABLE?:string}
@@ -76,7 +76,7 @@ export async function diagnoseManualBuy(db:Db,env:LiveEnv,input:{code:string;pri
  let journal:Awaited<ReturnType<typeof readLiveBuyJournalSummary>>|undefined
  try{
   journal=await readLiveBuyJournalSummary(db,tradingDay(now),true)
-  const cancel=await db.prepare("SELECT COUNT(*) AS n FROM live_cancel_journal WHERE status IN ('CLAIMED','UNKNOWN','REJECTED')").first()
+  const cancel=await db.prepare("SELECT COUNT(*) AS n "+openCancelSql).first()
   const remaining=journal.dailyBuys===0&&journal.active===0&&journal.symbols<LIVE_MAX_POSITIONS&&num(cancel?.n)===0
   add('D1 원장 및 실패 안전 제한',remaining?'PASS':'BLOCKED', '당일 차단 건수 '+journal.dailyBuys+' · 진행 주문 '+journal.active+' · 보유 종목 '+journal.symbols+'/'+LIVE_MAX_POSITIONS+' · 미확정 취소 '+String(cancel?.n??'미확인'))
  }catch{add('D1 원장 및 재시험 제한','BLOCKED','원장 또는 취소 상태 읽기 실패')}
@@ -131,12 +131,12 @@ export async function armLiveTrading(db:Db|undefined,env:LiveEnv,confirmation:st
  try{
   const [active,cancels]=await Promise.all([
    db.prepare("SELECT COUNT(*) AS n FROM live_order_journal WHERE state IN ('RESERVED','SENDING','UNKNOWN','ACCEPTED','PARTIAL','CANCEL_REQUESTED')").first(),
-   db.prepare("SELECT COUNT(*) AS n FROM live_cancel_journal WHERE status IN ('CLAIMED','UNKNOWN','REJECTED')").first()
+   db.prepare("SELECT COUNT(*) AS n "+openCancelSql).first()
   ])
   if(num(active?.n)!==0||num(cancels?.n)!==0)return false
   const armed=await db.prepare("INSERT INTO live_execution_gate(id,enabled,trading_day,updated_at) SELECT 1,1,?,? "+
    "WHERE NOT EXISTS(SELECT 1 FROM live_order_journal WHERE state IN ('RESERVED','SENDING','UNKNOWN','ACCEPTED','PARTIAL','CANCEL_REQUESTED')) "+
-   "AND NOT EXISTS(SELECT 1 FROM live_cancel_journal WHERE status IN ('CLAIMED','UNKNOWN','REJECTED')) "+
+   "AND NOT EXISTS(SELECT 1 "+openCancelSql+") "+
    "ON CONFLICT(id) DO UPDATE SET enabled=1,trading_day=excluded.trading_day,updated_at=excluded.updated_at")
    .bind(persistentApproval,now.toISOString()).run()
   return changed(armed)
@@ -281,7 +281,7 @@ export async function inspectBuyJournal(db:Db,now:Date,manual=false,requiredCash
   // A cheaper candidate may still fit what open positions leave of the budget.
   if(summary.principal+requiredCash>MAX_PILOT_WON)return 'budget_exceeded' as const
   if(manual){
-   const cancel=await db.prepare("SELECT COUNT(*) AS n FROM live_cancel_journal WHERE status IN ('CLAIMED','UNKNOWN','REJECTED')").first()
+   const cancel=await db.prepare("SELECT COUNT(*) AS n "+openCancelSql).first()
    if(num(cancel?.n)!==0)return 'risk_blocked' as const
   }
   return summary
@@ -361,7 +361,7 @@ async function submitLiveBuy(db:Db,env:LiveEnv,fill:LiveFill,now:Date,mode:'pers
  }
  const id=manual?'manual-buy-'+fill.id:identity('BUY',fill.id)
  const gate=manual?manualGateSql:automaticGateSql
- const cancelGuard=manual?" AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE status IN ('CLAIMED','UNKNOWN','REJECTED'))":''
+ const cancelGuard=manual?" AND NOT EXISTS (SELECT 1 "+openCancelSql+")":''
  // Automatic counts all daily attempts. Manual checks unreviewed failures
  // and the failure ceiling, not accepted orders that were fully canceled.
  const dailyGuard=manual
@@ -385,7 +385,7 @@ async function submitLiveSell(db:Db,env:LiveEnv,fill:LiveFill,now:Date):Promise<
  const shares=num(owned?.shares)
  if(!Number.isSafeInteger(shares)||shares<1)return 'no_trial_shares'
  const buy=await db.prepare("SELECT COUNT(*) AS n FROM live_order_journal WHERE code=? AND id NOT LIKE 'manual-buy-%' AND side='BUY' AND (state='FILLED' OR (state='CANCELED' AND filled_quantity>0))").bind(fill.code).first()
- const existing=await db.prepare("SELECT COUNT(*) AS n FROM live_order_journal WHERE code=? AND side='SELL'").bind(fill.code).first()
+ const existing=await db.prepare("SELECT COUNT(*) AS n FROM live_order_journal WHERE code=? AND "+blockingSellSql).bind(fill.code).first()
  if(num(buy?.n)!==1||num(existing?.n)!==0)return 'sell_not_safe'
  // The settled balance is 0 until a purchase settles, so requiring it would block every
  // stop loss for two trading days. The orderable quantity alone proves the shares can be sold.
@@ -395,7 +395,7 @@ async function submitLiveSell(db:Db,env:LiveEnv,fill:LiveFill,now:Date):Promise<
  const id=identity('SELL',fill.id),day=tradingDay(now),stamp=now.toISOString()
  const sql="INSERT OR IGNORE INTO live_order_journal (id,trading_day,code,side,quantity,limit_price,reserved_won,state,broker_order_id,filled_quantity,created_at,updated_at) "+
   "SELECT ?,?,?,'SELL',?,?,0,'RESERVED',NULL,0,?,? WHERE "+automaticGateSql+" "+
-  "AND NOT EXISTS(SELECT 1 FROM live_order_journal WHERE side='SELL' AND code=?) "+
+  "AND NOT EXISTS(SELECT 1 FROM live_order_journal WHERE code=? AND "+blockingSellSql+") "+
   // Another symbol's open order must not delay this position's stop loss.
   "AND NOT EXISTS(SELECT 1 FROM live_order_journal WHERE code=? AND state IN ('RESERVED','SENDING','UNKNOWN','ACCEPTED','PARTIAL','CANCEL_REQUESTED'))"
  const saved=await db.prepare(sql).bind(id,day,fill.code,shares,fill.price,stamp,stamp,persistentApproval,fill.code,fill.code).run()
@@ -464,8 +464,10 @@ async function claimAndSubmit(db:Db,env:LiveEnv,id:string,code:string,side:'BUY'
 }
 /**
  * Cancel unresolved BUY/SELL limit orders after 5 minutes of age.
- * A durable UNIQUE cancel claim is persisted BEFORE contacting KB.
- * Lost ACK, a crash or duplicated Cron invocation NEVER sends another cancel.
+ * A durable UNIQUE cancel claim is persisted BEFORE contacting KB, so duplicated Cron
+ * invocations never send two cancels. When KB still shows the order open five minutes after a
+ * cancel without a positive answer, the claim is renewed once per five minutes: a cancel names
+ * its original order, so repeating it can never affect another order.
  * An accepted cancel request is NOT proof that the remaining shares were canceled.
  */
 export async function cancelStaleLiveOrders(
@@ -473,10 +475,17 @@ export async function cancelStaleLiveOrders(
 ):Promise<{attempted:number;accepted:number;unknown:number;skipped:number}>{
  const result={attempted:0,accepted:0,unknown:0,skipped:0}
  if(!db||!hardSwitch(env)||!(await getLiveGate(db,env,now)).enabled)return result
+ const staleBefore=new Date(now.getTime()-5*60_000).toISOString()
+ // An order of an earlier day lapsed at that close; reconciliation settles it without a cancel.
  const rowsResult=await db.prepare(
-  "SELECT * FROM live_order_journal WHERE state IN ('ACCEPTED','PARTIAL') AND broker_order_id IS NOT NULL AND id NOT LIKE 'manual-buy-%' AND created_at<=? AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE order_id=live_order_journal.id) ORDER BY created_at ASC LIMIT 10"
- ).bind(new Date(now.getTime()-5*60_000).toISOString()).all()
- const rows=Array.isArray(rowsResult?.results)?rowsResult.results:[]
+  "SELECT * FROM live_order_journal WHERE state IN ('ACCEPTED','PARTIAL') AND broker_order_id IS NOT NULL AND id NOT LIKE 'manual-buy-%' AND trading_day=? AND created_at<=? AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE order_id=live_order_journal.id) ORDER BY created_at ASC LIMIT 10"
+ ).bind(tradingDay(now),staleBefore).all()
+ const repeats=await db.prepare(
+  "SELECT o.*,c.updated_at AS cancel_updated_at FROM live_order_journal o JOIN live_cancel_journal c ON c.order_id=o.id "+
+  "WHERE o.state IN ('ACCEPTED','PARTIAL','CANCEL_REQUESTED') AND o.broker_order_id IS NOT NULL AND o.id NOT LIKE 'manual-buy-%' AND o.trading_day=? "+
+  "AND c.status IN ('CLAIMED','UNKNOWN','REJECTED') AND c.updated_at<=? ORDER BY o.created_at ASC LIMIT 10"
+ ).bind(tradingDay(now),staleBefore).all()
+ const rows=[...(rowsResult?.results??[]),...(repeats?.results??[])]
  for(const raw of rows){
   const row=rowFromDb(raw)
   if(!/^[0-9]{1,15}$/.test(row.brokerOrderId||'')||!Number.isSafeInteger(row.filledQuantity)||
@@ -493,22 +502,23 @@ export async function cancelStaleLiveOrders(
      broker.order.remainingQuantity<=0){
    result.skipped++;continue
   }
-  // Conditional claim: ensures the same order cannot be cancelled twice,
-  // even with simultaneous Cron executions. The UNIQUE primary key persists
-  // indefinitely and is NOT cleared by a timeout.
-  const claim=await db.prepare(
+  // Conditional claim: simultaneous Cron executions cannot both send. A repeat must win
+  // the same comparison against the previous attempt's timestamp.
+  const claim=raw.cancel_updated_at?await db.prepare(
+   "UPDATE live_cancel_journal SET status='CLAIMED',cancel_order_no=NULL,updated_at=? WHERE order_id=? AND broker_order_id=? "+
+   "AND status IN ('CLAIMED','UNKNOWN','REJECTED') AND updated_at=?"
+  ).bind(new Date().toISOString(),row.id,row.brokerOrderId,raw.cancel_updated_at).run():await db.prepare(
    "INSERT OR IGNORE INTO live_cancel_journal(order_id,broker_order_id,status,cancel_order_no,claimed_at,updated_at) "+
    "SELECT id,broker_order_id,'CLAIMED',NULL,?,? FROM live_order_journal "+
    "WHERE id=? AND state IN ('ACCEPTED','PARTIAL') AND broker_order_id=? "+
    "AND NOT EXISTS (SELECT 1 FROM live_cancel_journal WHERE order_id=?)"
   ).bind(now.toISOString(),now.toISOString(),row.id,row.brokerOrderId,row.id).run()
   if(!changed(claim)){result.skipped++;continue}
-  // First claim is irrevocable: a crash here leaves the order for manual review.
   result.attempted++
   try{
    const marked=await db.prepare(
     "UPDATE live_order_journal SET state='CANCEL_REQUESTED',updated_at=? "+
-    "WHERE id=? AND state IN ('ACCEPTED','PARTIAL') AND broker_order_id=?"
+    "WHERE id=? AND state IN ('ACCEPTED','PARTIAL','CANCEL_REQUESTED') AND broker_order_id=?"
    ).bind(new Date().toISOString(),row.id,row.brokerOrderId).run()
    if(!changed(marked)){result.unknown++;continue}
   }catch{result.unknown++;continue}
@@ -745,26 +755,98 @@ export async function closeManualPosition(db:Db,env:LiveEnv,id:string,now=new Da
  return {decision:'closed',message:'KB 매도 체결과 보유 0주 확인 · 수동 매수 기록을 종결했습니다.'}
 }
 
-export async function reconcileLiveOrders(db:Db|undefined,env:LiveEnv):Promise<{checked:number;updated:number;unresolved:number;reasons:Record<string,string>}>{
+const SETTLED_ABSENT_MS=5*60_000
+/** An automatic sell KB never answered, or one interrupted before its result was saved. Either
+ * KB's complete list shows the order, which is then tracked, or it shows no sell of this stock
+ * at all after five minutes, which ends the attempt so that the stop loss can try again. */
+async function settleUnansweredSell(db:Db,env:LiveEnv,row:OrderRecord,now:Date):Promise<string|null>{
+ const age=now.getTime()-Date.parse(row.updatedAt)
+ // A server run may still be sending this order.
+ if(!Number.isFinite(age)||(row.state!=='UNKNOWN'&&age<SETTLED_ABSENT_MS))return 'KB 응답 대기 중'
+ const history=await completeDayHistory(env,row)
+ if(typeof history==='string')return history
+ const sells=history.filter(order=>order.code===row.code&&order.side==='SELL'&&/^0*$/.test(order.originalOrderNo))
+ const known=await db.prepare("SELECT broker_order_id FROM live_order_journal WHERE broker_order_id IS NOT NULL AND trading_day=?").bind(row.tradingDay).all()
+ const taken=new Set((known?.results??[]).map((item:any)=>String(item.broker_order_id)))
+ const unclaimed=sells.filter(order=>!taken.has(order.orderNo))
+ if(unclaimed.length){
+  const match=unclaimed.filter(order=>order.orderQuantity===row.quantity&&order.orderPrice===row.limitPrice)
+  if(unclaimed.length!==1||match.length!==1)return 'KB에 같은 종목의 다른 매도 주문이 있어 구분할 수 없음'
+  const saved=await db.prepare("UPDATE live_order_journal SET state='ACCEPTED',broker_order_id=?,updated_at=? "+
+   "WHERE id=? AND state=? AND broker_order_id IS NULL AND filled_quantity=0 AND updated_at=? "+
+   "AND NOT EXISTS (SELECT 1 FROM live_order_journal WHERE broker_order_id=?)")
+   .bind(match[0].orderNo,now.toISOString(),row.id,row.state,row.updatedAt,match[0].orderNo).run()
+  return changed(saved)?null:'주문 상태 변경됨'
+ }
+ if(age<SETTLED_ABSENT_MS)return 'KB 내역에 아직 없음'
+ // The state comparison also stops an interrupted run from sending afterwards.
+ const saved=await db.prepare("UPDATE live_order_journal SET state='REJECTED',updated_at=?,write_diagnostic=? "+
+  "WHERE id=? AND side='SELL' AND state=? AND broker_order_id IS NULL AND filled_quantity=0 AND updated_at=?")
+  .bind(now.toISOString(),JSON.stringify({side:'SELL',tr:'SSAM1801',stage:'response',outcome:'absence_verified',post_started:false}),
+   row.id,row.state,row.updatedAt).run()
+ return changed(saved)?null:'주문 상태 변경됨'
+}
+/** Every KB order of the row's own trading day, or the reason the list is not complete. */
+async function completeDayHistory(env:LiveEnv,row:OrderRecord){
+ const day=dateToKb(row.tradingDay)
+ try{
+  const history=await listKbRecentOrders(env,1,new Date(row.tradingDay+'T03:00:00.000Z'),env.KB_MARKET_EGRESS)
+  return history.partial||history.checkedDates.length!==1||history.checkedDates[0]!==day
+   ?'KB 주문내역 조회 미완료 · '+(history.failedReasons[day]??'INCOMPLETE'):history.orders
+ }catch(error){return 'KB 주문내역 조회 실패 · '+classifyKbOrderHistoryError(error)}
+}
+/** Settles an order whose cancel was never acknowledged, or a day order left from an earlier
+ * trading day. Returns what KB's complete list proves, or the reason nothing is proven yet. */
+async function settleFromDayHistory(env:LiveEnv,row:OrderRecord,lapsed:boolean):Promise<{state:'FILLED'|'CANCELED'|'OPEN';filled:number}|string>{
+ const orders=await completeDayHistory(env,row)
+ if(typeof orders==='string')return orders
+ const own=orders.filter(order=>order.code===row.code&&order.side===row.side)
+ const original=own.filter(order=>order.orderNo===row.brokerOrderId)
+ if(original.length!==1)return 'KB 내역에서 원주문을 찾지 못함'
+ const {orderQuantity,orderPrice,filledQuantity,remainingQuantity}=original[0]
+ if(orderQuantity!==row.quantity||orderPrice!==row.limitPrice||filledQuantity<row.filledQuantity||filledQuantity>row.quantity)
+  return 'KB 원주문 내용 불일치'
+ if(filledQuantity===row.quantity)return {state:'FILLED',filled:filledQuantity}
+ for(const cancel of own.filter(order=>order.originalOrderNo===row.brokerOrderId))try{
+  const proof=confirmKbCancelLines(own,row.brokerOrderId!,cancel.orderNo,row.code,row.side,row.quantity,row.filledQuantity)
+  if(proof.confirmed)return {state:'CANCELED',filled:proof.filledQuantity}
+ }catch{/* Not proof; the checks below still apply. */}
+ // These are regular-session day orders, so nothing of them survives that day's close.
+ if(lapsed)return {state:'CANCELED',filled:filledQuantity}
+ return remainingQuantity>0?{state:'OPEN',filled:filledQuantity}:'KB 취소 완료 표시 대기'
+}
+
+export async function reconcileLiveOrders(db:Db|undefined,env:LiveEnv,now=new Date()):Promise<{checked:number;updated:number;unresolved:number;reasons:Record<string,string>}>{
  // Why each order could not be settled in this run, for the owner's delay notice.
  const reasons:Record<string,string>={}
  if(!db)return {checked:0,updated:0,unresolved:0,reasons}
- const result=await db.prepare("SELECT * FROM live_order_journal WHERE state IN ('SENDING','UNKNOWN','ACCEPTED','PARTIAL','CANCEL_REQUESTED') ORDER BY created_at LIMIT 10").all()
+ const result=await db.prepare("SELECT * FROM live_order_journal WHERE state IN ('RESERVED','SENDING','UNKNOWN','ACCEPTED','PARTIAL','CANCEL_REQUESTED') ORDER BY created_at LIMIT 10").all()
  const rows=Array.isArray(result?.results)?result.results:[]
  let checked=0,updated=0,unresolved=0
  for(const raw of rows){
   const row=rowFromDb(raw)
-  if(!row.brokerOrderId){unresolved++;continue}
+  if(!row.brokerOrderId){
+   if(row.side!=='SELL'){unresolved++;continue}
+   checked++
+   try{
+    const reason=await settleUnansweredSell(db,env,row,now)
+    if(reason){reasons[row.id]=reason;unresolved++}else updated++
+   }catch{unresolved++}
+   continue
+  }
   let actual:null|Awaited<ReturnType<typeof lookupKbOrder>>['order']=null
   let canceled=false
   let canceledFilled=row.filledQuantity
+  const lapsed=row.tradingDay<tradingDay(now)
+  let useHistory=lapsed
   if(row.state==='CANCEL_REQUESTED'){
    let cancelInfo:any
    try{
     cancelInfo=await db.prepare('SELECT status,cancel_order_no,broker_order_id FROM live_cancel_journal WHERE order_id=?')
      .bind(row.id).first()
    }catch{unresolved++;continue}
-   if(cancelInfo?.status==='ACKNOWLEDGED'&&
+   if(cancelInfo?.status!=='ACKNOWLEDGED')useHistory=true
+   if(!useHistory&&cancelInfo?.status==='ACKNOWLEDGED'&&
       cancelInfo?.broker_order_id===row.brokerOrderId&&
       /^[0-9]{1,15}$/.test(String(cancelInfo?.cancel_order_no??''))&&
       cancelInfo.cancel_order_no!==row.brokerOrderId){
@@ -787,6 +869,14 @@ export async function reconcileLiveOrders(db:Db|undefined,env:LiveEnv):Promise<{
     }else{unresolved++;continue}
    }
   }
+  if(useHistory){
+   const settled=await settleFromDayHistory(env,row,lapsed)
+   checked++
+   if(typeof settled==='string'){reasons[row.id]=settled;unresolved++;continue}
+   if(settled.state==='CANCELED'){canceled=true;canceledFilled=settled.filled}
+   else actual={orderNo:row.brokerOrderId,code:row.code,side:row.side,orderQuantity:row.quantity,
+    filledQuantity:settled.filled,remainingQuantity:row.quantity-settled.filled,orderPrice:row.limitPrice,cancelOrAmend:'',originalOrderNo:''}
+  }
   if(!actual&&!canceled){
    let found
    // Stop-loss checks start only after a fill is confirmed, so this read also gets the Seoul route.
@@ -801,8 +891,8 @@ export async function reconcileLiveOrders(db:Db|undefined,env:LiveEnv):Promise<{
     transitionOrder(row,'CANCELED',canceledFilled,row.brokerOrderId)
     const update=await db.prepare(
      "UPDATE live_order_journal SET state='CANCELED',filled_quantity=?,updated_at=? "+
-     "WHERE id=? AND state='CANCEL_REQUESTED' AND filled_quantity=? AND broker_order_id=?"
-    ).bind(canceledFilled,new Date().toISOString(),row.id,row.filledQuantity,row.brokerOrderId).run()
+     "WHERE id=? AND state IN ('ACCEPTED','PARTIAL','CANCEL_REQUESTED') AND filled_quantity=? AND broker_order_id=? AND state=?"
+    ).bind(canceledFilled,new Date().toISOString(),row.id,row.filledQuantity,row.brokerOrderId,row.state).run()
     if(changed(update))updated++;else unresolved++
    }catch{unresolved++}
    continue

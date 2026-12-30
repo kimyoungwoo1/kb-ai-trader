@@ -1,3 +1,4 @@
+import {kstTradingDay,krxOpenMinute} from './marketSession'
 export type ScanReportStock={code:string;name:string;price:number|null;outcome:'candidate'|'missed'|'blocked'|'no_data';trigger:number|null;ceiling?:number|null;reasons:string[]}
 /** held: why this scan could not lead to a buy even for a stock that met every condition. */
 export type ScanReport={checkedAt:string;held:string|null;stocks:ScanReportStock[]}
@@ -20,10 +21,10 @@ const ago=(ms:number)=>ms<60_000?'방금':Math.floor(ms/60_000)+'분 전'
 /** One plain answer to "is automatic trading really running?". Never used for trading. */
 export function scanVerdict(health:ScanHealth|null|undefined,enabled:boolean,armed:boolean,now=new Date()):Verdict{
  if(!armed)return {tone:'muted',title:'꺼져 있음',detail:'실주문이 잠겨 있어 매수 후보를 검사하지 않습니다.'}
- if(!enabled)return {tone:'muted',title:'장 시작 대기 중',detail:'정규장(평일 09:00~15:30)에만 매수 후보를 검사합니다.'}
+ if(!enabled)return {tone:'muted',title:'장 시작 대기 중',detail:'정규장(휴장일을 뺀 평일 09:00~15:30)에만 매수 후보를 검사합니다.'}
  if(!health)return {tone:'warn',title:'작동 여부 확인 불가',detail:'서버 검사 기록을 읽지 못했습니다.'}
  const age=(at:string|null)=>at?Math.max(0,now.getTime()-Date.parse(at)):Infinity
- const sinceOpen=now.getTime()-Date.parse(new Date(now.getTime()+9*3600_000).toISOString().slice(0,10)+'T09:00:00+09:00')
+ const today=kstTradingDay(now),sinceOpen=now.getTime()-Date.parse(today+'T00:00:00+09:00')-krxOpenMinute(today)*60_000
  if(Math.min(age(health.lastRunAt),sinceOpen)>RUN_STALE_MS)
   return {tone:'warn',title:'서버 감시가 멈춘 것 같습니다',
    detail:health.lastRunAt?'마지막 기록이 '+ago(age(health.lastRunAt))+'입니다. 원래는 1분마다 기록됩니다.':'오늘 서버 기록이 없습니다. 원래는 1분마다 기록됩니다.'}
