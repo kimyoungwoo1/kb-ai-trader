@@ -28,7 +28,7 @@ async function socketCheck():Promise<Check>{
  const start=Date.now()
  let socket:ReturnType<typeof connect>|undefined
  try{
-  socket=connect({hostname:host,port:targetPort},{secureTransport:'on'})
+  socket=connect({hostname:host,port:targetPort},{secureTransport:'on'} as SocketOptions)
   // Avoid unhandled closed-promise rejections on abrupt upstream reset.
   void socket.closed.catch(()=>{})
   await Promise.race([
@@ -62,7 +62,7 @@ async function tlsHttpCheck():Promise<Check>{
   }finally{if(timer!==undefined)clearTimeout(timer)}
  }
  try{
-  socket=connect({hostname:host,port:targetPort},{secureTransport:'on'})
+  socket=connect({hostname:host,port:targetPort},{secureTransport:'on'} as SocketOptions)
   void socket.closed.catch(()=>{})
   await timeout(socket.opened,8000)
   writer=socket.writable.getWriter()

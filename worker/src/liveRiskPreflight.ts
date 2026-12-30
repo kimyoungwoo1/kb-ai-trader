@@ -47,15 +47,15 @@ export function evaluateBuyPreview(code:string,price:number,quantity:number,
   const reserve=requiredCash-notional
   if(!Number.isSafeInteger(notional)||notional<=0||notional>PILOT_LIMIT_WON)reasons.push(LIVE_BUY_LIMIT_LABEL+' 원금 한도 초과/금액 오류')
   if(requiredCash>PILOT_LIMIT_WON)reasons.push('수수료 여유금 포함 총 '+LIVE_BUY_LIMIT_LABEL+' 한도 초과')
-  if(options.dailyBuys===null||!Number.isSafeInteger(options.dailyBuys)||options.dailyBuys<0)
+  if(options.dailyBuys===null||!Number.isSafeInteger(options.dailyBuys)||options.dailyBuys!<0)
     reasons.push('당일 매수건수 검증 실패')
-  else if(dailyBuysBlocked(options.dailyBuys,options.manual===true))reasons.push(options.manual?'당일 매수 '+LIVE_DAILY_BUYS+'회 체결, 미검증 주문 거부 또는 당일 실패 3회 제한':'당일 매수 '+LIVE_DAILY_BUYS+'회 제한')
-  if(options.activeTrialOrders===null||!Number.isSafeInteger(options.activeTrialOrders)||options.activeTrialOrders<0)
+  else if(dailyBuysBlocked(options.dailyBuys!,options.manual===true))reasons.push(options.manual?'당일 매수 '+LIVE_DAILY_BUYS+'회 체결, 미검증 주문 거부 또는 당일 실패 3회 제한':'당일 매수 '+LIVE_DAILY_BUYS+'회 제한')
+  if(options.activeTrialOrders===null||!Number.isSafeInteger(options.activeTrialOrders)||options.activeTrialOrders!<0)
     reasons.push('실주문 진행 상태 검증 실패')
-  else if(options.activeTrialOrders>0)reasons.push('미확인/진행 중 실주문이 있어 신규 주문 차단')
-  if(options.otherTrialSymbols===null||!Number.isSafeInteger(options.otherTrialSymbols)||options.otherTrialSymbols<0)
+  else if(options.activeTrialOrders!>0)reasons.push('미확인/진행 중 실주문이 있어 신규 주문 차단')
+  if(options.otherTrialSymbols===null||!Number.isSafeInteger(options.otherTrialSymbols)||options.otherTrialSymbols!<0)
     reasons.push('시험 운용 보유종목 검증 실패')
-  else if(options.otherTrialSymbols>=LIVE_MAX_POSITIONS)reasons.push('시험 운용 동시 '+LIVE_MAX_POSITIONS+'종목 제한')
+  else if(options.otherTrialSymbols!>=LIVE_MAX_POSITIONS)reasons.push('시험 운용 동시 '+LIVE_MAX_POSITIONS+'종목 제한')
   if(!balances)reasons.push('KB 실계좌 주문가능 현금 검증 실패')
   else {
     if(!Number.isSafeInteger(balances.orderableCash)||balances.orderableCash<0||
