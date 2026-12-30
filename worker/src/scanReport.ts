@@ -1,6 +1,7 @@
 import {DIP_ENTRY,previousCloseOf,type SignalInput,type TradeSignal} from '../../src/tradeSignals'
 import type {ScanHealth,ScanReport,ScanReportStock} from '../../src/liveHealth'
 import type {Pending} from './liveCandidates'
+import {LIVE_BUY_LIMIT_WON,liveBuyRequiredCash,tickAtOrAbove,tickAtOrBelow} from '../../src/livePilotLimits'
 
 /**
  * Explains the latest market scan on the live screen. Display only: nothing here
@@ -31,6 +32,23 @@ export function missedChecks(stock:SignalInput):string[]|null{
  return missed
 }
 
+/** How far the price is from the buy band when nothing else is missing, with the average traded
+ * price as it was at the scan. A missing dip or thin trading has no single distance: undefined. */
+export function buyMove(stock:SignalInput):ScanReportStock['move']{
+ const missed=missedChecks(stock),price=numeric(stock.price),average=numeric(stock.averagePrice)
+ const previousClose=previousCloseOf(stock)
+ if(!missed?.length||price===null||average===null||previousClose===null)return undefined
+ const low=tickAtOrAbove(Math.max(average*DIP_ENTRY.averageRatio,Math.floor(previousClose*(1+DIP_ENTRY.minRatePct/100))+1))
+ const high=tickAtOrBelow(Math.ceil(previousClose*(1+DIP_ENTRY.maxRatePct/100))-1)
+ const target=price<low?low:high
+ if(low>high||target===price||liveBuyRequiredCash(target)>LIVE_BUY_LIMIT_WON)return undefined
+ // The same check that explains the misses decides whether this price alone would be enough.
+ const moved={...stock,price:target,changeRate:(target/previousClose-1)*100,previousClose,
+  highPrice:Math.max(numeric(stock.highPrice)!,target),lowPrice:Math.min(numeric(stock.lowPrice)!,target)}
+ if(numeric(stock.lowPrice)!>previousClose*DIP_ENTRY.lowRatio||missedChecks(moved)?.length!==0)return undefined
+ return {price:target,pct:(target/price-1)*100}
+}
+
 function buildReport(quotes:SignalInput[],signals:TradeSignal[],candidates:Pending[],checkedAt:string,held:string|null):ScanReport{
  const status=new Map(signals.map(signal=>[signal.code,signal.status]))
  const bands=new Map(candidates.map(item=>[item.code,item]))
@@ -40,7 +58,10 @@ function buildReport(quotes:SignalInput[],signals:TradeSignal[],candidates:Pendi
   if(base.trigger!==null)return {...base,outcome:'candidate',reasons:[]}
   const missed=missedChecks(quote)
   if(!missed)return {...base,outcome:'no_data',reasons:['시세 일부 누락']}
-  if(missed.length)return {...base,outcome:'missed',reasons:missed}
+  if(missed.length){
+   const move=buyMove(quote)
+   return {...base,outcome:'missed',reasons:missed,...(move?{move}:{})}
+  }
   return {...base,outcome:'blocked',reasons:[held??(status.get(quote.code)==='위험 주의'?'뉴스·공시에서 위험 단어 발견':'매수 한도 또는 후보 수 초과')]}
  })
  return {checkedAt,held,stocks:stocks.sort((a,b)=>rank[a.outcome]-rank[b.outcome]||a.reasons.length-b.reasons.length)}

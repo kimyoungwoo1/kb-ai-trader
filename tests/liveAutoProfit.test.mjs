@@ -7,7 +7,8 @@ const load=async path=>{
  const built=await build({entryPoints:[path],bundle:true,platform:'node',format:'esm',write:false})
  return import('data:text/javascript;base64,'+Buffer.from(built.outputFiles[0].contents).toString('base64'))
 }
-const {autoProfit}=await load('src/liveAutoProfit.ts')
+const {autoProfit,saleTarget}=await load('src/liveAutoProfit.ts')
+const {isLiveOrderTick,liveOrderTick}=await load('src/livePilotLimits.ts')
 const {liveTrialApi}=await load('worker/src/liveTrial.ts')
 const fill=(code,side,price,fields={})=>({code,side,limit_price:price,filled_quantity:1,trading_day:'2026-12-28',...fields})
 const holding=(code,fields={})=>({code,name:'이름',quantity:1,orderable:1,averagePrice:23650,currentPrice:24000,...fields})
@@ -40,6 +41,23 @@ test('a partial sale splits one stock into a realized and an open part',()=>{
  assert.equal(result.realized,1000)
  assert.equal(result.unrealized,4000)
  assert.equal(result.rows.length,2)
+})
+test('the distance to the automatic sale starts from the order price and ends on an orderable price',()=>{
+ const [row]=autoProfit([fill('011200','BUY',23700)],[holding('011200',{averagePrice:23650,currentPrice:24500})]).rows
+ assert.deepEqual([row.target.profitPrice,row.target.lossPrice],[24900,22950])
+ assert.ok(Math.abs(row.target.profitPct-(24900/24500-1)*100)<1e-9)
+ assert.ok(Math.abs(row.target.lossPct-(22950/24500-1)*100)<1e-9)
+ for(const basis of [878,1999,4990,19990,21700,48500]){
+  const {profitPrice,lossPrice}=saleTarget(basis,basis)
+  assert.ok(profitPrice>=basis*1.05&&lossPrice<=basis*0.97)
+  assert.ok(isLiveOrderTick(profitPrice)&&isLiveOrderTick(lossPrice))
+  assert.ok(profitPrice-liveOrderTick(profitPrice-1)<basis*1.05&&lossPrice+liveOrderTick(lossPrice)>basis*0.97)
+ }
+})
+test('no distance is claimed without a price, after a sale or with two buy prices',()=>{
+ assert.equal(autoProfit([fill('011200','BUY',23700)],[]).rows[0].target,undefined)
+ assert.equal(autoProfit([fill('011200','BUY',23700),fill('011200','SELL',24900)],[]).rows[0].target,undefined)
+ assert.equal(autoProfit([fill('011200','BUY',23700),fill('011200','BUY',20000)],[holding('011200',{quantity:2})]).rows[0].target,undefined)
 })
 test('status returns every filled automatic order and never manual or unfilled ones',async()=>{
  const sql=new DatabaseSync(':memory:')
