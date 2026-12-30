@@ -2,7 +2,7 @@ import {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/m
 export {isKrxRegularSession as isRegularSession,kstTradingDay} from '../../src/marketSession'
 import {entryRangeDecision,readDailyRange} from './dailyRange'
 import {readLiveScan,readScanReport} from './marketScan'
-import {summarizeRuns,type ScanRun} from './scanReport'
+import {summarizeRuns,type ScanRun,type WatchRun} from './scanReport'
 import {readUniverseStatus} from './liveUniverse'
 import {stockNames} from './liveOrderNotices'
 import {automaticBuyBlock,readLiveBuyJournalSummary} from './liveOrderJournal'
@@ -221,13 +221,14 @@ export async function observePaperFill(db:Db|undefined,fill:any,now=new Date()):
 async function readScanHealth(db:Db,now=new Date()){
   try{
     const today=Math.floor(Date.parse(kstTradingDay(now)+'T00:00:00+09:00')/60_000)
-    const [runs,report,journal]=await Promise.all([
+    const [runs,watches,report,journal]=await Promise.all([
       db.prepare('SELECT slot,result,message,finished_at FROM server_paper_cron_runs WHERE slot>=? ORDER BY slot').bind(today).all(),
+      db.prepare('SELECT finished_at,held,failed,reason FROM live_order_watch_runs WHERE slot>=? ORDER BY slot').bind(today).all(),
       readScanReport(db),
       readLiveBuyJournalSummary(db,kstTradingDay(now)),
     ])
     return {
-      ...summarizeRuns((runs.results??[]) as ScanRun[]),report,
+      ...summarizeRuns((runs.results??[]) as ScanRun[],(watches.results??[]) as WatchRun[]),report,
       buyBlock:automaticBuyBlock(journal)?.reason??null,
     }
   }catch{return null}

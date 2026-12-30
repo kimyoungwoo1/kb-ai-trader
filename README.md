@@ -3,7 +3,16 @@ KB Securities AI Swing Trading
 
 ## Live trading
 
-The Worker (`worker/`) runs once a minute during KRX regular hours:
+During KRX regular hours two Cron triggers run every minute, each in its own
+Worker run (`worker/src/scheduledRuns.ts`), so a slow or stopped search cannot
+delay the watch. Each one sends a notice when the other stops leaving records.
+
+**Order watch** (`runOrderWatch`, log `live_order_watch_runs`): exits, then fill
+confirmation, then cancels of orders open for five minutes. Its trigger also runs
+the token, buyable-list and closing jobs.
+
+**Candidate search** (`runCandidateSearch`, log `server_paper_cron_runs`): market
+scan, then entries.
 
 1. **Exits** (`runLiveExits`): checks every automatically bought holding for the
    +5% target, -3% stop and 15-day limit. It reads only the live order journal,

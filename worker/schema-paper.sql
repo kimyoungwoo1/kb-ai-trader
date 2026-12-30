@@ -142,6 +142,9 @@ CREATE TABLE IF NOT EXISTS live_market_scan (id INTEGER PRIMARY KEY CHECK(id=1),
 -- Stocks the live rules could buy at all, rebuilt outside market hours.
 CREATE TABLE IF NOT EXISTS live_universe (id INTEGER PRIMARY KEY CHECK(id=1), busy_until INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, state_json TEXT NOT NULL);
 
+-- One row per minute of the order watch (stop loss, fills, cancels). The candidate search logs to server_paper_cron_runs.
+CREATE TABLE IF NOT EXISTS live_order_watch_runs (slot INTEGER PRIMARY KEY, finished_at TEXT NOT NULL, held INTEGER NOT NULL, failed INTEGER NOT NULL, reason TEXT);
+
 -- Dashboard sign-in. The authenticator secret is encrypted; the recovery code and sessions are hashes.
 CREATE TABLE IF NOT EXISTS login_mfa (id INTEGER PRIMARY KEY CHECK(id=1), secret TEXT, pending TEXT, pending_at INTEGER NOT NULL DEFAULT 0, recovery_hash TEXT, last_step INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS login_sessions (token_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);

@@ -1,16 +1,13 @@
-import {runLiveExits,runLiveEntries,type ExitCheck} from './liveStrategy'
-import {announceLiveOrders,announceUnconfirmedOrders,announceBlockedSells} from './liveOrderNotices'
 import {fetchDartScan} from './dartScan'
 import {kbQuotePrice} from './kbQuotePrice'
 import {KbWatchUnavailable} from './marketScan'
-import {runMonitoredScan,cronPhase} from './scanMonitor'
+import {cronPhase} from './scanMonitor'
+import {isCandidateSearchCron,runCandidateSearch,runOrderWatch} from './scheduledRuns'
 import {buildLiveUniverse,isUniverseBuildTime} from './liveUniverse'
-import {hasKrxCalendar} from '../../src/marketSession'
 import { handleNotifications, publishNotification } from './notifications'
 import { liveTrialApi } from './liveTrial'
-import { getLiveGate, reconcileLiveOrders, cancelStaleLiveOrders } from './liveExecution'
 import { login, logout, refuseWithoutSession } from './login'
-import { getKbAccessToken, clearKbAccessToken, revokeKbAccessToken, kbBaseUrl, KbAuthError, isKbOpeningWarmup, prepareKbOpeningToken, ensureKbToken, isKbTokenRealign, realignKbToken } from './kbToken'
+import { getKbAccessToken, clearKbAccessToken, revokeKbAccessToken, kbBaseUrl, KbAuthError, isKbOpeningWarmup, prepareKbOpeningToken, isKbTokenRealign, realignKbToken } from './kbToken'
 import {readKbAccountJson,fetchKbObserved,isKbGatewayFailure,isKbReadTransportFailure,accountRead,accountScreenTurns,accountReadFailureText,marketRead,readWithBackup,type MarketEgress} from './kbAccountRead'
 import {runAccountBatch} from './kbAccountBatch'
 import {accountSnapshots} from './kbAccountSnapshots'
@@ -1370,7 +1367,7 @@ const service = {
       })());
       return;
     }
-    if(isKbTokenRealign(scheduledAt,now)){
+    if(isKbTokenRealign(scheduledAt,now)&&!isCandidateSearchCron(controller.cron)){
       context.waitUntil((async()=>{
         let result:string;
         try{result=await realignKbToken(env,now);}catch{result='unavailable';}
@@ -1383,9 +1380,11 @@ const service = {
       })());
       return;
     }
+    // Two triggers run every market minute. This one also carries the off-hours jobs above.
+    const searching=isCandidateSearchCron(controller.cron);
     const phase=cronPhase(scheduledAt,now);
-    const buildUniverse=isUniverseBuildTime(scheduledAt)&&isUniverseBuildTime(now);
-    if(phase==='off'&&!buildUniverse)return;
+    const buildUniverse=!searching&&isUniverseBuildTime(scheduledAt)&&isUniverseBuildTime(now);
+    if(searching?phase!=='market':phase==='off'&&!buildUniverse)return;
     const cronQuotes: CronQuotes = new Map();
     const post = async (path: string, body: unknown): Promise<any> => {
       const response = await service.fetch(new Request('https://localhost'+path,{
@@ -1407,84 +1406,7 @@ const service = {
         .catch(()=>console.warn('Live universe build unavailable')));
       return;
     }
-    context.waitUntil((async()=>{
-      // Right after each order step, so the owner hears of an order before it fills.
-      const announce=async()=>{
-        try{await announceLiveOrders(env)}
-        catch{console.warn('Live order notices unavailable')}
-      };
-      let outcome:Awaited<ReturnType<typeof runMonitoredScan>>|null=null;
-      if(phase==='market'&&env.PAPER_DB){
-        // Stop losses need the token as well, so a missing one is requested before anything else.
-        const gate=await getLiveGate(env.PAPER_DB,env,now);
-        if(gate.enabled)await ensureKbToken(env);
-        // Exits come first: a slow or failed candidate scan must never delay a stop loss.
-        let exits:ExitCheck={held:0,failed:1};
-        try{exits=await runLiveExits(env.PAPER_DB,env,post)}
-        catch{console.warn('Live exit check unavailable')}
-        await announce();
-        try{await announceBlockedSells(env,exits.blocked??[])}
-        catch{console.warn('Live blocked sell notices unavailable')}
-        outcome=await runMonitoredScan(env.PAPER_DB,post,gate.enabled,exits,now);
-      }
-      if(env.PAPER_DB){
-        if(phase==='market'){
-          try{await runLiveEntries(env.PAPER_DB,env,post)}
-          catch{console.warn('Live entry account or quote read unavailable')}
-          await announce();
-        }
-        // Reconcile only known KB order IDs; never infer that an unanswered
-        // order was rejected and never submit a duplicate order.
-        let unconfirmed:Record<string,string>={};
-        try{unconfirmed=(await reconcileLiveOrders(env.PAPER_DB,env)).reasons}
-        catch{console.warn('Real pilot reconciliation unavailable')}
-        await announce();
-        try{await announceUnconfirmedOrders(env,unconfirmed)}
-        catch{console.warn('Live order delay notices unavailable')}
-        if(phase==='market'){
-          // Cancel still-open limit orders at most once after 5 minutes.
-          // An irrevocable D1 cancel claim is written before any broker request.
-          // Every ordinary deployment remains hard-locked from real order writes.
-          try{await cancelStaleLiveOrders(env.PAPER_DB,env)}
-          catch{console.warn('Real pilot cancellation monitoring unavailable')}
-          // A 3-error streak triggers a single event keyed by the beginning of the streak.
-          // A successful scan immediately after an error streak triggers recovery.
-          try{
-            const rows=await env.PAPER_DB.prepare(
-              "SELECT slot,result,message FROM server_paper_cron_runs WHERE result NOT IN ('kb_cooldown','idle','busy') ORDER BY slot DESC LIMIT 5"
-            ).all();
-            const recent=(rows.results||[]) as Array<{slot:number;result:string;message:string}>;
-            const current=recent[0];
-            if(current?.result==='error'&&recent.length>=3&&recent.slice(0,3).every(x=>x.result==='error')){
-              const cooldownAt=new Date(Date.now()-30*60_000).toISOString();
-              const recentAlert=await env.PAPER_DB.prepare("SELECT id FROM paper_notifications WHERE kind='error' AND created_at>? ORDER BY id DESC LIMIT 1")
-                .bind(cooldownAt).first();
-              if(!recentAlert)await publishNotification(env,{eventKey:'error:'+current.slot,kind:'error',
-                title:'KB AI TRADER · 서버/API 연속 오류',
-                body:'최근 3회 서버 실행 실패 · '+current.message.slice(0,160)+' · 보유 종목은 M-able에서 직접 확인해 주세요.'});
-            }
-            if(outcome?.result==='scanned'&&!outcome.partial&&
-              current?.result===outcome.result&&recent[1]?.result==='error'){
-              await publishNotification(env,{eventKey:'recovery:'+current.slot,kind:'recovery',
-                title:'KB AI TRADER · 서버 검사 복구',
-                body:'매수 후보 검사 재개 · '+current.message.slice(0,150)});
-            }
-          }catch {console.warn('Notification monitoring event failed')}
-        }
-        if(phase==='close'){
-          const kst=new Date(scheduledAt.getTime()+9*3600_000);
-          const nextYear=kst.getUTCFullYear()+1;
-          if(kst.getUTCMonth()===11&&!hasKrxCalendar(nextYear))try{
-            await publishNotification(env,{eventKey:'krx-calendar:'+nextYear,kind:'error',title:'KB AI TRADER · 휴장일 목록 필요',
-              body:nextYear+'년 휴장일이 앱에 아직 없습니다. 넣지 않으면 공휴일에도 주문이 나갈 수 있습니다.'});
-          }catch{console.warn('Calendar notice unavailable')}
-          try{
-            await env.PAPER_DB.prepare('DELETE FROM server_paper_cron_runs WHERE slot < ?')
-              .bind(Math.floor(scheduledAt.getTime()/60_000)-14*24*60).run();
-          }catch {console.warn('Cron history pruning failed')}
-        }
-      }
-    })());
+    context.waitUntil(searching?runCandidateSearch(env,post,now):runOrderWatch(env,post,phase,scheduledAt,now));
   },
 };
 
