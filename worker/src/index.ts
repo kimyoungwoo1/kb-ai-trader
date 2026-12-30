@@ -5,6 +5,7 @@ import {kbQuotePrice} from './kbQuotePrice'
 import {KbWatchUnavailable} from './marketScan'
 import {runMonitoredScan,cronPhase} from './scanMonitor'
 import {buildLiveUniverse,isUniverseBuildTime} from './liveUniverse'
+import {hasKrxCalendar} from '../../src/marketSession'
 import { handleNotifications, publishNotification } from './notifications'
 import { liveTrialApi } from './liveTrial'
 import { getLiveGate, reconcileLiveOrders, cancelStaleLiveOrders } from './liveExecution'
@@ -1620,6 +1621,11 @@ const service = {
         }
         if(phase==='close'){
           const kst=new Date(scheduledAt.getTime()+9*3600_000);
+          const nextYear=kst.getUTCFullYear()+1;
+          if(kst.getUTCMonth()===11&&!hasKrxCalendar(nextYear))try{
+            await publishNotification(env,{eventKey:'krx-calendar:'+nextYear,kind:'error',title:'KB AI TRADER · 휴장일 목록 필요',
+              body:nextYear+'년 휴장일이 앱에 아직 없습니다. 넣지 않으면 공휴일에도 주문이 나갈 수 있습니다.'});
+          }catch{console.warn('Calendar notice unavailable')}
           try{
             await env.PAPER_DB.prepare('DELETE FROM server_paper_cron_runs WHERE slot < ?')
               .bind(Math.floor(scheduledAt.getTime()/60_000)-14*24*60).run();

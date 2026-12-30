@@ -1,8 +1,10 @@
 import {getLiveGate,processLiveFill,inspectBuyJournal,type LiveEnv,type LiveFill} from './liveExecution'
 import {observePaperFill,recordLiveDecision} from './liveTrial'
 import {readDailyRange,isPriceSuspect,entryRangeDecision} from './dailyRange'
+import {kstTradingDay} from '../../src/marketSession'
 import {liveEntry,type Pending,type Quote} from './liveCandidates'
 import {readLiveScan,type Post} from './marketScan'
+import {blockingSellSql} from './liveOrderJournal'
 
 /** Holdings whose exit condition could not be evaluated this minute count as failed. */
 export type ExitCheck={held:number;failed:number;reason?:string;blocked?:BlockedSell[]}
@@ -12,6 +14,11 @@ const unsentSells=new Set(['account_not_verified','real_holding_insufficient','s
  'duplicate_or_blocked','not_claimed','stale_signal','invalid_signal'])
 // One more quote attempt, unless the run is already slow: another minute's check follows anyway.
 const EXIT_RETRY_BUDGET_MS=25_000
+// KB refused the sale itself, so the same order a minute later would most likely be refused too.
+const REFUSED_SELL_WAIT_MS=10*60_000
+const REFUSED_SELL_MAX_WAIT_MS=60*60_000
+
+const refusedSellSql="side='SELL' AND state='REJECTED' AND CASE WHEN json_valid(write_diagnostic) THEN json_extract(write_diagnostic,'$.outcome')='broker_rejected' ELSE 0 END"
 
 /** Stop-loss, take-profit and holding-period exits. Depends only on the live order
  * journal, never on the market scan, so a failed or slow scan cannot delay a sale.
@@ -25,14 +32,21 @@ export async function runLiveExits(db:any,env:LiveEnv,post:Post,now=new Date()):
   const response=await post('/api/kb/quotes',{stocks:[{code}]})
   return response.results?.find((item:Quote)=>item.code===code)
  }
- const owned=await db.prepare(`SELECT code,limit_price,filled_quantity,created_at FROM live_order_journal
-  WHERE side='BUY' AND id NOT LIKE 'manual-buy-%' AND filled_quantity>0
+ const owned=await db.prepare(`SELECT code,limit_price,filled_quantity,created_at,
+  (SELECT COUNT(*) FROM live_order_journal WHERE side='SELL' AND code=bought.code) AS sell_attempts,
+  (SELECT COUNT(*) FROM live_order_journal WHERE code=bought.code AND ${blockingSellSql}) AS selling,
+  (SELECT COUNT(*) FROM live_order_journal WHERE code=bought.code AND ${refusedSellSql} AND trading_day=?) AS refusals,
+  (SELECT MAX(updated_at) FROM live_order_journal WHERE code=bought.code AND ${refusedSellSql} AND trading_day=?) AS refused_at
+  FROM live_order_journal bought WHERE side='BUY' AND id NOT LIKE 'manual-buy-%' AND filled_quantity>0
   AND state IN ('FILLED','CANCELED') AND NOT EXISTS(
-   SELECT 1 FROM live_order_journal sell WHERE sell.side='SELL' AND sell.code=live_order_journal.code)`).all()
+   SELECT 1 FROM live_order_journal sold WHERE sold.side='SELL' AND sold.state='FILLED' AND sold.code=bought.code)`)
+  .bind(kstTradingDay(now),kstTradingDay(now)).all()
 
  // One failed read or order must not stop the exit checks of the others.
  const holdings=owned.results??[]
  for(const holding of holdings)try{
+  // Its sale is already on the way; reconciliation settles that one first.
+  if(Number(holding.selling)>0)continue
   let quote=await readQuote(holding.code).catch(()=>undefined)
   if((!quote||quote.error||!quote.price)&&Date.now()-startedAt<EXIT_RETRY_BUDGET_MS)quote=await readQuote(holding.code)
   const checked=Date.parse(quote?.checked_at??'')
@@ -42,7 +56,13 @@ export async function runLiveExits(db:any,env:LiveEnv,post:Post,now=new Date()):
   const age=now.getTime()-Date.parse(holding.created_at)
   if(!Number.isSafeInteger(basis)||basis<=0||!Number.isFinite(age)||age<0){miss(holding.code,'매수 기록 확인 실패');continue}
   if(quote.price!<basis*1.05&&quote.price!>basis*0.97&&age<15*24*3600_000)continue
-  const fill:LiveFill={id:'live-exit-'+holding.code+'-'+Date.parse(holding.created_at),code:holding.code,
+  const refusals=Number(holding.refusals)||0
+  if(refusals&&Date.now()-Date.parse(holding.refused_at)<Math.min(refusals*REFUSED_SELL_WAIT_MS,REFUSED_SELL_MAX_WAIT_MS)){
+   blocked.push({code:holding.code,decision:'sell_refused_wait'});continue
+  }
+  // Each attempt has its own ID, so overlapping runs still share one and only one is sent.
+  const attempts=Number(holding.sell_attempts)||0
+  const fill:LiveFill={id:'live-exit-'+holding.code+'-'+Date.parse(holding.created_at)+(attempts?'-r'+attempts:''),code:holding.code,
    side:'SELL',price:quote.price!,quantity:Number(holding.filled_quantity),at:quote.checked_at}
   // Do not sell on a price the exchange could not have traded. If the independent
   // history is unavailable the exit still proceeds: a stop loss must not wait for it.

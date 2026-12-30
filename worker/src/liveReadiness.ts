@@ -1,3 +1,4 @@
+import {openCancelSql} from './liveOrderJournal'
 import {isKrxRegularSession as isRegularSession} from '../../src/marketSession'
 /**
  * Live brokerage pre-activation diagnostics, strictly READ ONLY.
@@ -50,7 +51,7 @@ export async function diagnoseLiveReadiness(db:Db|undefined,env:LiveEnv,now=new 
    const [rawGate,orders,unknownCancels]=await Promise.all([
     db.prepare('SELECT enabled,trading_day FROM live_execution_gate WHERE id=1').first(),
     db.prepare("SELECT COUNT(*) AS total FROM live_order_journal WHERE state IN ('RESERVED','SENDING','UNKNOWN','ACCEPTED','PARTIAL','CANCEL_REQUESTED')").first(),
-    db.prepare("SELECT COUNT(*) AS total FROM live_cancel_journal WHERE status IN ('CLAIMED','UNKNOWN','REJECTED')").first()
+    db.prepare("SELECT COUNT(*) AS total "+openCancelSql).first()
    ])
    const active=nonnegative(orders?.total),unconfirmed=nonnegative(unknownCancels?.total)
    if(rawGate?.enabled===0){

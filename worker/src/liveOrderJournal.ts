@@ -85,6 +85,11 @@ const closedBuySql="(live_order_journal.id NOT LIKE 'manual-buy-%' AND live_orde
 const closedManualSql="(live_order_journal.id LIKE 'manual-buy-%' AND live_order_journal.state IN ('FILLED','CANCELED') AND "+
  "CASE WHEN json_valid(live_order_journal.write_diagnostic) THEN json_extract(live_order_journal.write_diagnostic,'$.position_closed_at') IS NOT NULL ELSE 0 END)"
 export const openBuySql="(side='BUY' AND (state NOT IN ('REJECTED','CANCELED') OR (state='CANCELED' AND filled_quantity>0)) AND NOT "+closedBuySql+" AND NOT "+closedManualSql+")"
+/** A cancel without a positive answer matters only while its order is unfinished. */
+export const openCancelSql="FROM live_cancel_journal WHERE status IN ('CLAIMED','UNKNOWN','REJECTED') AND NOT EXISTS ("+
+ "SELECT 1 FROM live_order_journal ended WHERE ended.id=live_cancel_journal.order_id AND ended.state IN ('FILLED','CANCELED','REJECTED'))"
+/** A sell that is running or filled. One that ended without selling must not end the stop loss. */
+export const blockingSellSql="side='SELL' AND state NOT IN ('REJECTED','CANCELED')"
 // Automatic: every attempt today, capped at LIVE_DAILY_BUYS. Manual: unreviewed
 // failures, plus today's fills once they reach the limit, so any count blocks.
 export const dailyBuysBlocked=(count:number,manual:boolean)=>count>=(manual?1:LIVE_DAILY_BUYS)

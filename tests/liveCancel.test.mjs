@@ -25,6 +25,7 @@ class MemoryD1{
     throw Error('unexpected read '+sql)
    },
    async all(){
+    if(sql.includes('SELECT o.*'))return {results:[]} // Repeats are tested on the real schema.
     if(sql.includes("state IN ('ACCEPTED','PARTIAL')")&&sql.includes('SELECT *'))
      return {results:['ACCEPTED','PARTIAL'].includes(db.order.state)&&
       !(db.claim&&sql.includes('NOT EXISTS'))?[db.order]:[]}

@@ -23,6 +23,7 @@ export function orderNotice(row:Row,name:string,now=new Date()):{stage:string;ti
  const number=row.broker_order_id?' · KB 주문번호 '+row.broker_order_id:''
  const make=(stage:string,result:string,detail:string)=>
   ({stage,title:side+' '+result+' · '+name,body:order+' · '+detail+number})
+ const retry=row.side==='SELL'?' 매도 조건이 유지되면 새 가격으로 다시 주문합니다.':''
  let diagnostic:any=null
  try{diagnostic=JSON.parse(row.write_diagnostic||'null')}catch{/* Shown without the KB reason. */}
  switch(row.state){
@@ -30,13 +31,15 @@ export function orderNotice(row:Row,name:string,now=new Date()):{stage:string;ti
   case 'PARTIAL':return make('partial-'+row.filled_quantity,'일부 체결',row.filled_quantity+'주 체결')
   case 'FILLED':return make('filled','체결 완료',row.filled_quantity+'주 모두 체결됐습니다.')
   case 'CANCELED':return make('canceled','주문 취소',row.filled_quantity>0?
-   row.filled_quantity+'주 체결 후 나머지 취소':'체결 없이 취소됐습니다.')
+   row.filled_quantity+'주 체결 후 나머지 취소':'체결 없이 취소됐습니다.'+retry)
   case 'REJECTED':{
+   if(diagnostic?.outcome==='absence_verified')
+    return make('rejected','주문 없음 확인','KB 주문내역에 이 주문이 없어 기록을 종결했습니다.'+retry)
    if(diagnostic?.post_started===false)
-    return make('rejected','주문 미전송','전송 직전 확인에 실패해 KB로 보내지 않았습니다.')
+    return make('rejected','주문 미전송','전송 직전 확인에 실패해 KB로 보내지 않았습니다.'+retry)
    const reason=typeof diagnostic?.process_message==='string'&&diagnostic.process_message!=='미제공'?
     ' KB 안내: '+diagnostic.process_message.slice(0,120):''
-   return make('rejected','주문 거부','KB가 주문을 받지 않았습니다.'+reason)
+   return make('rejected','주문 거부','KB가 주문을 받지 않았습니다.'+reason+(retry&&' 10분 이상 지난 뒤 다시 시도합니다.'))
   }
   case 'SENDING':if(!(now.getTime()-Date.parse(row.updated_at)>=STUCK_SENDING_MS))return null
   // An interrupted send is as uncertain as an unanswered one.
@@ -80,7 +83,7 @@ export async function announceUnconfirmedOrders(env:Env,reasons:Record<string,st
  const db=env.PAPER_DB
  const ids=Object.keys(reasons)
  if(!db||!ids.length)return 0
- const found=await db.prepare('SELECT '+COLUMNS+" FROM live_order_journal WHERE state IN ('ACCEPTED','PARTIAL') AND created_at<=? ORDER BY created_at LIMIT 10")
+ const found=await db.prepare('SELECT '+COLUMNS+" FROM live_order_journal WHERE state NOT IN ('FILLED','CANCELED','REJECTED') AND created_at<=? ORDER BY created_at LIMIT 10")
   .bind(new Date(now.getTime()-UNCONFIRMED_AFTER_MS).toISOString()).all()
  const rows=((found?.results??[]) as Row[]).filter(row=>ids.includes(row.id))
  if(!rows.length)return 0
@@ -100,6 +103,7 @@ export async function announceUnconfirmedOrders(env:Env,reasons:Record<string,st
 const blockedSellReasons:Record<string,string>={
  account_not_verified:'KB 주문 가능 수량 조회 실패',real_holding_insufficient:'KB 주문 가능 수량 부족',
  sell_not_safe:'매수 기록과 맞지 않음',no_trial_shares:'앱이 산 수량 없음',duplicate_or_blocked:'진행 중인 같은 종목 주문 있음',
+ sell_refused_wait:'KB가 직전 매도 주문을 거부해 잠시 기다리는 중',
 }
 /** A stop loss or take profit that is due but was not sent. */
 export async function announceBlockedSells(env:Env,blocked:Array<{code:string;decision:string}>,now=new Date()):Promise<number>{
@@ -110,7 +114,7 @@ export async function announceBlockedSells(env:Env,blocked:Array<{code:string;de
   const name=names.get(code)??code
   if(await publishNotification(env,{eventKey:'sell-blocked:'+code+':'+Math.floor(now.getTime()/UNCONFIRMED_REPEAT_MS),kind:'trade',
    title:'자동 매도 미전송 · '+name,
-   body:'매도 조건이 됐지만 주문을 보내지 못했습니다. 1분마다 다시 시도합니다. M-able에서 직접 확인해 주세요. 이유: '+
+   body:'매도 조건이 됐지만 주문을 보내지 못했습니다. 자동으로 다시 시도합니다. M-able에서 직접 확인해 주세요. 이유: '+
     (blockedSellReasons[decision]??'주문 직전 확인 실패')}))sent++
  }catch{console.warn('Live blocked sell notice unavailable')}
  return sent

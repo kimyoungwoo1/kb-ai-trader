@@ -14,8 +14,8 @@ const makeDb=(state={gate:0,orders:0,cancels:0})=>({
   const value=this
   return {async first(){
    if(sql.includes('FROM live_execution_gate'))return {enabled:state.gate,trading_day:null,updated_at:null}
-   if(sql.includes('FROM live_order_journal'))return {total:state.orders}
    if(sql.includes('FROM live_cancel_journal'))return {total:state.cancels}
+   if(sql.includes('FROM live_order_journal'))return {total:state.orders}
    throw Error('Unexpected SQL read '+sql)
   },async run(){throw Error('Readiness must never modify D1')}}
  }
