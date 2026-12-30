@@ -1,3 +1,4 @@
+import {postApi,postOrThrow} from './api'
 import {LIVE_BUY_CONFIRMATION,LIVE_BUY_LIMIT_LABEL,LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS,LIVE_MAX_DAILY_RANGE_PCT} from './livePilotLimits'
 import {kstTradingDay} from './marketSession'
 import { useCallback, useEffect, useState } from 'react'
@@ -139,12 +140,9 @@ export function LiveOrderRecovery({order,token,locked,onRefresh}:{order:LiveOrde
   if(!absence||!locked||!absenceConfirmed||pending)return
   setPending(true);setFeedback('')
   try{
-   const response=await fetch(API,{method:'POST',cache:'no-store',signal:AbortSignal.timeout(110_000),
-    headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},
-    body:JSON.stringify({action:'resolveMissingOrder',orderId:order.id,confirmation:'KB 주문내역 없음 확인'})})
-   const data=await response.json().catch(()=>null)
+   const {ok,data}=await postApi(token,API,{action:'resolveMissingOrder',orderId:order.id,confirmation:'KB 주문내역 없음 확인'},{timeoutMs:110_000})
    setFeedback(data?.message||'KB 전체 주문내역 대조 실패 · 기존 원장 유지')
-   if(response.ok&&data?.success===true)setAbsenceOpen(false)
+   if(ok)setAbsenceOpen(false)
   }catch{setFeedback('KB 대조 응답 미확인 · 새로고침 후 원장을 확인해 주세요.')}
   finally{setPending(false);setAbsenceConfirmed(false);void onRefresh()}
  }
@@ -152,13 +150,10 @@ export function LiveOrderRecovery({order,token,locked,onRefresh}:{order:LiveOrde
   if(!ready||pending)return
   setPending(true);setFeedback('')
   try{
-   const response=await fetch(API,{method:'POST',cache:'no-store',signal:AbortSignal.timeout(110_000),
-    headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},
-    body:JSON.stringify({action:'recoverOrder',orderId:order.id,brokerOrderNo:original.trim(),
-      cancelOrderNo:cancel.trim(),confirmation:'M-able 원주문 일치 확인'})})
-   const data=await response.json().catch(()=>null)
+   const {ok,data}=await postApi(token,API,{action:'recoverOrder',orderId:order.id,brokerOrderNo:original.trim(),
+    cancelOrderNo:cancel.trim(),confirmation:'M-able 원주문 일치 확인'},{timeoutMs:110_000})
    setFeedback(data?.message||'KB 대조 결과 확인 실패 · 기존 원장 유지')
-   if(response.ok&&data?.success===true)setOpen(false)
+   if(ok)setOpen(false)
   }catch{setFeedback('KB 대조 응답 미확인 · 새로고침 후 원장을 확인해 주세요.')}
   finally{setPending(false);setConfirmed(false);void onRefresh()}
  }
@@ -212,10 +207,7 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
   const arm=async()=>{
     setBusy(true);setError('');setFeedback('')
     try{
-      const response=await fetch(API,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},
-        body:JSON.stringify({action:'arm',confirmation})})
-      const data=await response.json()
-      if(!response.ok||!data.success)throw Error(data.message||'서버 실거래 잠금 상태')
+      const data=await postOrThrow(token,API,{action:'arm',confirmation},'서버 실거래 잠금 상태')
       setConfirmation('')
       await load()
       setFeedback('✓ '+String(data.message||'자동매매 승인 완료')+' · 실제 주문이 발생할 수 있습니다.')
@@ -224,20 +216,14 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
   }
   const load=useCallback(async()=>{
     try{
-      const response=await fetch(API,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify({action:'status'}),cache:'no-store',signal:AbortSignal.timeout(15_000)})
-      const data=await response.json()
-      if(!response.ok||!data.success)throw Error(data.message||'조회 실패')
-      setStatus(data);setStatusError('')
+      setStatus(await postOrThrow<TrialStatus>(token,API,{action:'status'},'조회 실패',{timeoutMs:15_000}));setStatusError('')
     }catch(e){setStatusError(e instanceof Error?e.message:'서버 연결 오류')}
   },[token])
   useEffect(()=>{void load();const id=setInterval(()=>void load(),30000);return()=>clearInterval(id)},[load])
   const disable=async()=>{
     setBusy(true);setError('');setFeedback('')
     try{
-      const response=await fetch(API,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},
-        body:JSON.stringify({action:'disable'})})
-      const data=await response.json()
-      if(!response.ok||!data.success)throw Error(data.message||'잠금 실패')
+      const data=await postOrThrow(token,API,{action:'disable'},'잠금 실패')
       await load()
       setFeedback('✓ '+(data.message||'실주문 잠금 상태를 확인했습니다.')+' · '+new Date().toLocaleTimeString('ko-KR'))
     }catch(e){setError(e instanceof Error?e.message:'잠금 실패')}finally{setBusy(false)}
@@ -245,12 +231,7 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
   async function runDiagnostic(){
     setCheckingDiagnostic(true);setDiagnostic(null);setDiagnosticError('')
     try{
-      const response=await fetch(API,{method:'POST',cache:'no-store',
-        headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},
-        body:JSON.stringify({action:'autoDiagnostic'}),signal:AbortSignal.timeout(110_000)})
-      const data=await response.json()
-      if(!response.ok||data.success!==true)throw Error('자동매매 진단에 실패했습니다.')
-      setDiagnostic(data)
+      setDiagnostic(await postOrThrow<AutoDiagnostic>(token,API,{action:'autoDiagnostic'},'자동매매 진단에 실패했습니다.',{timeoutMs:110_000}))
     }catch{setDiagnosticError('서버 또는 KB 조회를 완료하지 못했습니다.')}
     finally{setCheckingDiagnostic(false)}
   }

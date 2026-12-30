@@ -1,4 +1,5 @@
 import {useState} from 'react'
+import {postOrThrow} from './api'
 
 type Order={orderNo:string;orderDate:string;code:string;side:'BUY'|'SELL'|'UNKNOWN';
  orderQuantity:number;filledQuantity:number;remainingQuantity:number;orderPrice:number}
@@ -23,24 +24,14 @@ export default function LiveOrderLookup({token}:{token:string}){
  const scan=async()=>{
   setRecentLoading(true);setRecent(null);setError('')
   try{
-   const response=await fetch(API,{method:'POST',cache:'no-store',
-    headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},
-    body:JSON.stringify({action:'recentOrders',days:range}),signal:AbortSignal.timeout(65000)})
-   const value=await response.json() as RecentResponse
-   if(!response.ok||!value.success)throw Error(value.message||'최근 주문 조회 실패')
-   setRecent(value)
+   setRecent(await postOrThrow<RecentResponse>(token,API,{action:'recentOrders',days:range},'최근 주문 조회 실패',{timeoutMs:65_000}))
   }catch(e){setError(e instanceof Error?e.message:'KB 주문 조회 실패')}
   finally{setRecentLoading(false)}
  }
  const lookup=async()=>{
   setLoading(true);setResult(null);setError('')
   try{
-   const response=await fetch(API,{method:'POST',cache:'no-store',
-    headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},
-    body:JSON.stringify({action:'lookup',day,code,orderNo,side}),signal:AbortSignal.timeout(45000)})
-   const value=await response.json() as ExactResponse
-   if(!response.ok||!value.success)throw Error(value.message||'주문 상태 조회 실패')
-   setResult(value)
+   setResult(await postOrThrow<ExactResponse>(token,API,{action:'lookup',day,code,orderNo,side},'주문 상태 조회 실패',{timeoutMs:45_000}))
   }catch(e){setError(e instanceof Error?e.message:'KB 주문 조회 실패')}
   finally{setLoading(false)}
  }

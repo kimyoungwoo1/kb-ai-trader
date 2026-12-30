@@ -41,7 +41,7 @@ test('one OAuth grant and five concurrent KB quotes, then reused on the second t
   }
   try {
     const env = mkEnv('quote-batch-1')
-    const first = await worker.fetch(req(), env)
+    const first = await service.fetch(req(), env)
     assert.equal(first.status, 200)
     assert.equal(first.headers.get('Cache-Control'), 'no-store')
     const result = await first.json()
@@ -51,7 +51,7 @@ test('one OAuth grant and five concurrent KB quotes, then reused on the second t
     assert.ok(result.results.every(item => item.price === 12345 && Number.isFinite(Date.parse(item.checked_at))))
     assert.ok(simultaneous >= 2, 'stocks should be checked concurrently rather than serially')
     assert.ok(!JSON.stringify(result).includes('private-kb-token'))
-    const second = await worker.fetch(req(), env)
+    const second = await service.fetch(req(), env)
     assert.equal((await second.json()).received, 5)
     assert.equal(auths, 1)
     assert.equal(quoted, 10)
@@ -73,7 +73,7 @@ test('one failing quote does not obscure other valid prices', async () => {
       dataBody: { now_prc: 12300 } })
   }
   try {
-    const result = await (await worker.fetch(req(), mkEnv('quote-batch-2'))).json()
+    const result = await (await service.fetch(req(), mkEnv('quote-batch-2'))).json()
     assert.equal(calls, 5)
     assert.equal(result.success, true)
     assert.equal(result.received, 3)
@@ -90,11 +90,11 @@ test('authentication is required, and invalid/too many codes are rejected before
   globalThis.fetch = async () => { count++; throw Error('unexpected KB request') }
   try {
     const env = mkEnv('quote-batch-3')
-    const invalidAuth = await worker.fetch(req(stocks, 'wrong'), env)
+    const invalidAuth = await worker.fetch(req(stocks, 'dashboard-pass'), env)
     assert.equal(invalidAuth.status, 401)
-    const dup = await worker.fetch(req([stocks[0], stocks[0]]), env)
+    const dup = await service.fetch(req([stocks[0], stocks[0]]), env)
     assert.equal(dup.status, 400)
-    const tooMany = await worker.fetch(req([...stocks, { code: '100010', name: 'extra' }]), env)
+    const tooMany = await service.fetch(req([...stocks, { code: '100010', name: 'extra' }]), env)
     assert.equal(tooMany.status, 400)
     assert.equal(count, 0)
   } finally { globalThis.fetch = oldFetch }
@@ -111,11 +111,11 @@ test('persistent HTML 522 allows one scan retry and stops before the next symbol
   }
   try {
     const env = mkEnv('quote-batch-522')
-    const batch = await (await worker.fetch(req([stocks[0]]), env)).json()
+    const batch = await (await service.fetch(req([stocks[0]]), env)).json()
     assert.equal(batch.results[0].upstream_status, 522)
     assert.match(batch.results[0].error, /HTTP 522/)
     assert.deepEqual(requestedCodes.splice(0), [stocks[0].code, stocks[0].code])
-    const scan = await worker.fetch(new Request(base.replace('/kb/quotes', '/market/investor-flow'), {
+    const scan = await service.fetch(new Request(base.replace('/kb/quotes', '/market/investor-flow'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer dashboard-pass' },
       body: JSON.stringify({ stocks, stopOnUpstream: true }),
@@ -143,12 +143,12 @@ test('intermittent 522 retries only failed symbols and a sustained outage gets o
  }
  try{
   const sample=stocks.slice(0,3)
-  const first=await (await worker.fetch(req(sample),mkEnv('quote-recover'))).json()
+  const first=await (await service.fetch(req(sample),mkEnv('quote-recover'))).json()
   assert.equal(first.received,3)
   assert.deepEqual(sample.map(({code})=>calls.get(code)),[2,2,1])
   recover=false
   calls.clear()
-  const second=await (await worker.fetch(req(sample),mkEnv('quote-sustained-522'))).json()
+  const second=await (await service.fetch(req(sample),mkEnv('quote-sustained-522'))).json()
   assert.equal(second.received,0)
   assert.deepEqual(sample.map(({code})=>calls.get(code)),[2,1,1])
   assert.ok(second.results.every(item=>item.upstream_status===522))
@@ -166,7 +166,7 @@ test('scan retains a verified quote when investor flow times out on both attempt
   throw new DOMException('upstream timed out','TimeoutError')
  }
  try{
-  const response=await worker.fetch(new Request(base.replace('/kb/quotes','/market/investor-flow'),{
+  const response=await service.fetch(new Request(base.replace('/kb/quotes','/market/investor-flow'),{
    method:'POST',headers:{Authorization:'Bearer dashboard-pass','Content-Type':'application/json'},
    body:JSON.stringify({stocks:stocks.slice(0,2),stopOnUpstream:true}),
   }),mkEnv('quote-preserve-on-flow-timeout'))

@@ -24,6 +24,30 @@ lists what else a limit above 50,000 KRW needs.
 
 Nothing is scanned or ordered while live trading is locked.
 
+## Signing in
+
+The password (`DASHBOARD_API_KEY`) only opens the sign-in; it is not accepted as
+an API token. After it, a code from an authenticator app is required
+(`worker/src/login.ts`). The first sign-in enrols the app and shows one recovery
+code, which enrols a new app if the phone is lost.
+
+- Every `/api/` route needs a session except those in `openRoutes` in
+  `worker/src/index.ts`. The Cron calls the routes internally and needs none.
+- Sessions last 12 hours. Changing the password ends all of them.
+- Per 15 minutes: five wrong passwords or codes per address, ten wrong codes in total.
+- Screens call the server only through `src/api.ts`.
+
+Locked out without the recovery code: in the Cloudflare dashboard open the
+`kb-ai-trader-paper` D1 database, run the lines below in its console, and sign in
+again to enrol from the start. Do it right away, because until then the password
+alone is enough to enrol.
+
+```sql
+DELETE FROM login_mfa;
+DELETE FROM login_sessions;
+DELETE FROM login_attempts;
+```
+
 ## Retired paper trading
 
 Paper trading was removed. Its records stay in D1 (`server_paper_state`,

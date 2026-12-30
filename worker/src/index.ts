@@ -9,6 +9,7 @@ import {hasKrxCalendar} from '../../src/marketSession'
 import { handleNotifications, publishNotification } from './notifications'
 import { liveTrialApi } from './liveTrial'
 import { getLiveGate, reconcileLiveOrders, cancelStaleLiveOrders } from './liveExecution'
+import { login, logout, refuseWithoutSession } from './login'
 import { getKbAccessToken, clearKbAccessToken, revokeKbAccessToken, kbBaseUrl, KbAuthError, isKbOpeningWarmup, prepareKbOpeningToken, ensureKbToken, isKbTokenRealign, realignKbToken } from './kbToken'
 import {readKbAccountJson,fetchKbObserved,isKbGatewayFailure,isKbReadTransportFailure,accountRead,accountScreenTurns,accountReadFailureText,marketRead,readWithBackup,type MarketEgress} from './kbAccountRead'
 import {runAccountBatch} from './kbAccountBatch'
@@ -85,6 +86,8 @@ type CronQuotes = Map<string, { payload: Record<string, unknown>; receivedAt: nu
 // Public RSS only. Never cache personalized analysis, credentials or account data.
 const publicRssCache = new Map<string,{xml:string;status:number;contentType:string;at:number}>();
 
+// Serves the dashboard and this Worker's own scans alike, so it does not check who is asking.
+// Requests from outside must come through handlePublicRequest below.
 const service = {
   async fetch(request: Request, env: Env, marketEgress?: MarketEgress, cronQuotes?: CronQuotes): Promise<Response> {
     const url = new URL(request.url);
@@ -115,7 +118,7 @@ const service = {
       const probeRead=async (name: typeof routes[number][0],route:string) => {
         try {
           const subrequest=new Request('https://localhost'+route,{
-            method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+env.DASHBOARD_API_KEY},
+            method:'POST',headers:{'Content-Type':'application/json'},
             body:'{}',signal:probeSignal,
           });
           if (env.KB_MARKET_EGRESS) { accountBatchRequests.add(subrequest); deployProbeRequests.add(subrequest); }
@@ -164,23 +167,6 @@ const service = {
       }),{status:success?200:503,headers:{...corsHeaders,'Cache-Control':'no-store'}});
     }
 
-    if (url.pathname === "/api/auth/login" && request.method === "POST") {
-      if (!env.DASHBOARD_API_KEY) return json({ success: false, message: "DASHBOARD_API_KEY Secret이 설정되지 않았습니다." }, 503);
-      let input: { password?: string };
-      try { input = await request.json() as { password?: string }; }
-      catch { return json({ success: false, message: "요청 형식이 올바르지 않습니다." }, 400); }
-      if (typeof input.password !== "string" || input.password !== env.DASHBOARD_API_KEY) {
-        return json({ success: false, message: "비밀번호가 올바르지 않습니다." }, 401);
-      }
-      return json({ success: true, token: env.DASHBOARD_API_KEY });
-    }
-
-    if ((url.pathname === "/api/market/research" || url.pathname === "/api/market/disclosures" || url.pathname === "/api/ai/compare" || url.pathname === "/api/kb/account-batch" || url.pathname === "/api/kb/holdings" || url.pathname === "/api/kb/deposit" || url.pathname === "/api/kb/valuation" || url.pathname === "/api/kb/quotes" || url.pathname === "/api/kb/search-stocks" || url.pathname === "/api/market/investor-flow" || url.pathname === "/api/market/discover" || url.pathname === "/api/notifications" || url.pathname === "/api/live/trial") && request.method === "POST") {
-      const authorization = request.headers.get("Authorization") || "";
-      if (!env.DASHBOARD_API_KEY || authorization !== `Bearer ${env.DASHBOARD_API_KEY}`) {
-        return json({ success: false, message: "로그인이 필요합니다." }, 401);
-      }
-    }
     const fromAccountBatch = accountBatchRequests.has(request);
     const accountTurns = deployProbeRequests.has(request) ? accountScreenTurns.slice(0, 2) : accountScreenTurns;
     // One authenticated request returns the completed account views within the UI deadline.
@@ -188,7 +174,7 @@ const service = {
       const key=String(env.KB_APP_KEY||'')+'|'+String(env.KB_BASE_URL||'')
       const result=await runAccountBatch(key,async (route,signal)=>{
         const subrequest=new Request("https://localhost"+route,{
-          method:"POST",headers:{Authorization:"Bearer "+env.DASHBOARD_API_KEY},signal
+          method:"POST",signal
         });
         accountBatchRequests.add(subrequest);
         const response=await service.fetch(subrequest,env)
@@ -1402,9 +1388,8 @@ const service = {
     if(phase==='off'&&!buildUniverse)return;
     const cronQuotes: CronQuotes = new Map();
     const post = async (path: string, body: unknown): Promise<any> => {
-      if (!env.DASHBOARD_API_KEY) throw Error('서버 API 인증 설정 없음');
       const response = await service.fetch(new Request('https://localhost'+path,{
-        method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+env.DASHBOARD_API_KEY},
+        method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify(body),
       }),env,env.KB_MARKET_EGRESS,cronQuotes);
       const result = await response.json() as any;
@@ -1502,4 +1487,19 @@ const service = {
     })());
   },
 };
-export default { fetch: (request: Request, env: Env) => service.fetch(request, env), scheduled: service.scheduled };
+
+// Everything under /api/ needs a session unless it is listed here. The deploy check carries its own secret.
+const openRoutes = new Set(["GET /api/health", "POST /api/deploy/verify"]);
+async function handlePublicRequest(request: Request, env: Env): Promise<Response> {
+  const { pathname } = new URL(request.url);
+  const route = request.method + " " + pathname;
+  if (request.method !== "OPTIONS" && pathname.startsWith("/api/") && !openRoutes.has(route)) {
+    const reply = route === "POST /api/auth/login" ? await login(request, env)
+      : route === "POST /api/auth/logout" ? await logout(request, env)
+      : await refuseWithoutSession(request, env);
+    if (reply) return new Response(JSON.stringify(reply.body), { status: reply.status,
+      headers: { ...corsHeaders, "Content-Type": "application/json", "Cache-Control": "no-store" } });
+  }
+  return service.fetch(request, env);
+}
+export default { fetch: handlePublicRequest, scheduled: service.scheduled };

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Bell, BellRing, CheckCheck, RefreshCw, Smartphone, Send, ShieldAlert } from 'lucide-react'
 import './styles.css'
-const API='https://kb-ai-trader.ksmsy1.workers.dev/api/notifications'
+import { postOrThrow } from './api'
 type Notice={id:number;kind:string;title:string;body:string;created_at:string;read_at:string|null}
 type PushKind='trade'|'error'|'recovery'|'daily'
 type PushPrefs=Record<PushKind,boolean>
@@ -20,14 +20,8 @@ function fromBase64Url(value:string):Uint8Array{
   for(let i=0;i<bytes.length;i++)output[i]=bytes.charCodeAt(i)
   return output
 }
-async function call(token:string,action:string,extra:Record<string,unknown>={}){
-  const response=await fetch(API,{method:'POST',cache:'no-store',
-    headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},
-    body:JSON.stringify({action,...extra}),signal:AbortSignal.timeout(30000)})
-  const data=await response.json()
-  if(!response.ok||!data.success)throw Error(data.message||'알림 서버 오류')
-  return data
-}
+const call=(token:string,action:string,extra:Record<string,unknown>={})=>
+  postOrThrow(token,'/api/notifications',{action,...extra},'알림 서버 오류',{timeoutMs:30_000})
 export default function NotificationCenter({token}:{token:string}){
   const [inbox,setInbox]=useState<Inbox|null>(null)
   const [permission,setPermission]=useState(typeof Notification==='undefined'?'unsupported':Notification.permission)
