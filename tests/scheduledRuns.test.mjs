@@ -28,12 +28,20 @@ const buy=(sql,state='FILLED')=>sql.prepare("INSERT INTO live_order_journal(id,t
 const kb=(dataBody,processCode='0011')=>Response.json({dataHeader:{resultCode:'200',processFlag:'A',processCode},dataBody})
 const notices=sql=>sql.prepare('SELECT event_key,title FROM paper_notifications ORDER BY id').all().map(row=>({...row}))
 const rows=(sql,table)=>sql.prepare('SELECT COUNT(*) AS n FROM '+table).get().n
-/** Runs one trigger and tells whether it finished within a second. */
-async function fire(env,cron,at){
- const waiting=[]
- await worker.scheduled({scheduledTime:at.getTime(),cron},env,{waitUntil:promise=>waiting.push(promise)})
- const all=Promise.all(waiting)
- return Promise.race([all.then(()=>true),new Promise(resolve=>setImmediate(function tick(n=0){n<2000?setImmediate(()=>tick(n+1)):resolve(false)}))])
+// Real time, also while a test mocks the timers: how many event-loop turns the work takes depends on the machine.
+const realTimeout=globalThis.setTimeout
+const pause=()=>new Promise(resolve=>realTimeout(resolve,2))
+async function until(done,step=()=>{}){
+ const giveUp=performance.now()+20_000
+ while(!done()&&performance.now()<giveUp){await pause();step()}
+ return done()
+}
+/** Starts one trigger. */
+function fire(env,cron,at){
+ const waiting=[],run={done:false}
+ run.finished=worker.scheduled({scheduledTime:at.getTime(),cron},env,{waitUntil:promise=>waiting.push(promise)})
+  .then(()=>Promise.all(waiting)).then(()=>{run.done=true})
+ return run
 }
 
 test('both triggers are deployed, and only the search trigger runs the search',()=>{
@@ -66,15 +74,14 @@ test('a search that hangs on KB does not hold up the stop loss or the fill confi
   sql.prepare("INSERT INTO live_universe(id,updated_at,state_json) VALUES(1,'',?)").run(JSON.stringify({list:{date:'2026-12-29',basis:'50000:4',total:900,unverified:0,
    stocks:[{code:'030200',name:'KT',turnover:20_000_000_000}]}}))
   const search=fire(env,crons[1],at)
-  for(let step=0;step<40&&!asked.includes('ivu10140030200');step++){
-   await new Promise(resolve=>setImmediate(resolve));ctx.mock.timers.tick(100)
-  }
-  assert.ok(asked.includes('ivu10140030200')&&!asked.includes('ivu10140011200'),'the search is waiting for KB')
-  assert.equal(await fire(env,WATCH_CRON,at),true)
+  assert.ok(await until(()=>asked.includes('ivu10140030200'),()=>ctx.mock.timers.tick(100)),'the search is waiting for KB')
+  assert.ok(!asked.includes('ivu10140011200'))
+  const watch=fire(env,WATCH_CRON,at)
+  assert.ok(await until(()=>watch.done),'the watch finishes')
   assert.equal(sent.length,1,'the sale is sent while the search is still running')
   assert.ok(asked.includes('ssqm2341'),'and its result is looked up')
   assert.equal(rows(sql,'live_order_watch_runs'),1)
-  assert.equal(await search,false)
+  assert.equal(search.done,false)
   assert.equal(rows(sql,'server_paper_cron_runs'),0)
  }finally{globalThis.fetch=original}
 })
@@ -95,11 +102,11 @@ test('closing, token and list jobs run from the watch trigger only',async ctx=>{
   sql.exec("INSERT INTO live_order_watch_runs VALUES(1,'x',0,0,NULL)")
   for(const minute of ['06:35','06:36','06:40','06:45']){
    const at=new Date('2026-12-29T'+minute+':00Z');ctx.mock.timers.setTime(at.getTime())
-   await fire(env,crons[1],at)
+   await fire(env,crons[1],at).finished
   }
   assert.equal(calls,0);assert.equal(rows(sql,'live_order_watch_runs'),1)
   const close=new Date('2026-12-29T06:35:00Z');ctx.mock.timers.setTime(close.getTime())
-  await fire(env,WATCH_CRON,close)
+  await fire(env,WATCH_CRON,close).finished
   assert.equal(rows(sql,'live_order_watch_runs'),0,'old records are pruned')
  }finally{globalThis.fetch=original}
 })
