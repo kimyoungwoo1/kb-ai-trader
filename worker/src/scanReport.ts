@@ -90,29 +90,20 @@ function problemCause(message:string):string{
  if(/연결/.test(message))return 'KB 시세 연결 오류'
  return 'KB 시세 응답 오류'
 }
-/** One recorded run holds the exit check and the scan. A failed exit check is stored as an
- * error whatever the scan did, so the scan's own result is read back from its message. */
-function splitRun(run:ScanRun):{exit:'ok'|'failed'|null;result:string;message:string}{
- const ok=/^보유 \d+종목 매도 감시 정상 · /.exec(run.message)
- if(ok)return {exit:'ok',result:run.result,message:run.message.slice(ok[0].length)}
- const failed=/^보유 종목 매도 감시 실패 \d+건(?: \([^)]*\))? · /.exec(run.message)
- if(!failed)return {exit:null,result:run.result,message:run.message}
- const message=run.message.slice(failed[0].length)
- return {exit:'failed',message,result:/^시장 정밀검사 \d+종목/.test(message)?'scanned':
-  message.endsWith(SCAN_RESTING)||/검사 대기|재조회 대기|1분 구간|진행 중|처리 중|경합|시장 후보 없음/.test(message)?'idle':
-  /^정밀검사 |신규 매수 보류/.test(message)?'scan_partial':'error'}
-}
+export type WatchRun={finished_at:string;failed:number;held:number;reason:string|null}
 /** An unfinished scan is retried within its five-minute round, so rounds say more than attempts. */
-export function summarizeRuns(runs:ScanRun[]):Omit<ScanHealth,'report'|'buyBlock'>{
+export function summarizeRuns(runs:ScanRun[],watches:WatchRun[]):Omit<ScanHealth,'report'|'buyBlock'>{
  const rounds=new Set<number>(),completed=new Set<number>(),causes=new Map<string,number>()
  let lastCompleteAt:string|null=null,restedAt:string|null=null,problem:ScanHealth['problem']=null,exit:ScanHealth['exit']=null
- for(const run of runs){
-  const {exit:exitResult,result,message}=splitRun(run)
-  if(exitResult==='ok')exit={misses:0,at:run.finished_at,detail:null}
-  if(exitResult==='failed'){
+ for(const {held,failed,finished_at,reason} of watches){
+  const misses:number=exit?.misses??0
+  if(failed>0){
    causes.set('보유 종목 시세 확인',(causes.get('보유 종목 시세 확인')??0)+1)
-   exit={misses:(exit?.misses??0)+1,at:run.finished_at,detail:/실패 \d+건 \(([^)]*)\)/.exec(run.message)?.[1]??null}
-  }
+   exit={misses:misses+1,at:finished_at,detail:reason}
+  }else exit=held>0?{misses:0,at:finished_at,detail:null}:null
+ }
+ for(const run of runs){
+  const {result,message}=run
   if(message.endsWith(SCAN_RESTING))restedAt=run.finished_at
   const round=Math.floor(run.slot/SCAN_ROUND_MINUTES)
   if(result==='scanned'){rounds.add(round);completed.add(round);lastCompleteAt=run.finished_at}
@@ -123,6 +114,6 @@ export function summarizeRuns(runs:ScanRun[]):Omit<ScanHealth,'report'|'buyBlock
    problem={message,at:run.finished_at}
   }
  }
- return {lastRunAt:runs.map(run=>run.finished_at).sort().at(-1)??null,lastCompleteAt,restedAt,rounds:rounds.size,completed:completed.size,problem,exit,
+ return {lastRunAt:watches.at(-1)?.finished_at??null,lastCompleteAt,restedAt,rounds:rounds.size,completed:completed.size,problem,exit,
   causes:[...causes].map(([label,count])=>({label,count})).sort((a,b)=>b.count-a.count)}
 }

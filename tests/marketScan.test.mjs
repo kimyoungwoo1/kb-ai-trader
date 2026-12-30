@@ -168,7 +168,7 @@ test('nothing is scanned outside market hours or while live trading is locked',a
  useClock(ctx,start)
  const db=makeDb(),market=replies()
  assert.equal((await runMarketScan(db,market.post,new Date('2026-12-23T07:00:00Z'))).result,'market_closed')
- assert.equal((await runMonitoredScan(db,market.post,false,{held:0,failed:0},start)).result,'stopped')
+ assert.equal((await runMonitoredScan(db,market.post,false,start)).result,'stopped')
  assert.equal(market.calls.length,0)
  assert.equal(db.runs()[0].result,'stopped')
 })
@@ -180,10 +180,10 @@ test('no scan runs while no buy could go out, and scanning resumes once one can'
   const add=(id,code,side,at,price,row=state)=>db.sql.prepare("INSERT INTO live_order_journal(id,trading_day,code,side,quantity,limit_price,reserved_won,state,broker_order_id,filled_quantity,created_at,updated_at) VALUES(?,?,?,?,1,?,?,?,?,?,?,?)")
    .run(id,day,code,side,price,side==='BUY'?price:0,row,id,row==='FILLED'?1:0,at,at)
   prices.forEach((price,index)=>add('buy-'+index,'00000'+index,'BUY',day+'T00:10:00.000Z',price))
-  await runMonitoredScan(db,market.post,true,{held:filled,failed:0},start)
+  await runMonitoredScan(db,market.post,true,start)
   assert.equal(market.calls.length,0,reason)
   const [run]=db.runs()
-  assert.equal(run.result,filled?'watched':'stopped');assert.match(run.message,new RegExp(reason+'.*매수 후보 검사 쉼$'))
+  assert.equal(run.result,'stopped');assert.match(run.message,new RegExp(reason+'.*매수 후보 검사 쉼$'))
   const health=(await (await liveTrialApi(db,{action:'status'},{})).json()).progress.health
   assert.match(health.buyBlock,new RegExp(reason));assert.ok(health.restedAt);assert.equal(health.problem,null)
   if(!filled)continue
@@ -194,17 +194,6 @@ test('no scan runs while no buy could go out, and scanning resumes once one can'
   assert.equal((await runMarketScan(db,market.post,at(10))).result,'scanned')
  }
 })
-test('the monitor records exit checks and marks unverified holdings as an error',async ctx=>{
- useClock(ctx,start)
- const db=makeDb(),market=replies()
- await runMonitoredScan(db,market.post,true,{held:2,failed:0},at(1))
- await runMonitoredScan(db,market.post,true,{held:2,failed:1},at(2))
- await runMonitoredScan(db,market.post,true,{held:0,failed:0},at(3))
- const runs=db.runs()
- assert.deepEqual(runs.map(run=>run.result),['watched','error','idle'])
- assert.match(runs[0].message,/^보유 2종목 매도 감시 정상/)
- assert.match(runs[1].message,/^보유 종목 매도 감시 실패 1건/)
-})
 test('Cron runs only in weekday sessions plus one close job',()=>{
  const phase=text=>cronPhase(new Date(text),new Date(text))
  assert.equal(phase('2026-12-23T01:00:00Z'),'market')
@@ -212,13 +201,6 @@ test('Cron runs only in weekday sessions plus one close job',()=>{
  assert.equal(phase('2026-12-23T06:36:00Z'),'off')
  assert.equal(phase('2026-12-26T01:00:00Z'),'off')
 })
-test('the Cron checks exits before the candidate scan and entries after it',()=>{
- const source=readFileSync('worker/src/index.ts','utf8')
- const order=['await runLiveExits(','await runMonitoredScan(','await runLiveEntries('].map(call=>source.indexOf(call))
- assert.ok(order[0]>0&&order[0]<order[1]&&order[1]<order[2])
- assert.ok(!source.includes('/api/paper/'))
-})
-
 test('the scan reads the affordable low-range list instead of the flow ranking',async ctx=>{
  useClock(ctx,start)
  const db=makeDb(),market=replies()
@@ -269,7 +251,9 @@ test('the status reply counts only today and reports the latest problem',async c
  const run=db.sql.prepare("INSERT INTO server_paper_cron_runs(slot,started_at,finished_at,result,message) VALUES(?,?,?,?,?)")
  const add=(minutes,result,message)=>run.run(Math.floor(at(minutes).getTime()/MINUTE),'',at(minutes).toISOString(),result,message)
  add(-1440,'error','어제 오류');add(0,'scanned','정상');add(1,'idle','대기');add(5,'scan_partial','시세 보류');add(6,'scanned','정상');add(7,'idle','대기')
+ const watch=db.sql.prepare('INSERT INTO live_order_watch_runs(slot,finished_at,held,failed,reason) VALUES(?,?,?,?,?)')
+ for(const [minutes,held,failed] of [[-1440,1,1],[7,1,1],[8,1,0]])watch.run(Math.floor(at(minutes).getTime()/MINUTE),at(minutes).toISOString(),held,failed,null)
  const {progress}=await (await liveTrialApi(db,{action:'status'})).json()
- assert.deepEqual(progress.health,{lastRunAt:at(7).toISOString(),lastCompleteAt:at(6).toISOString(),rounds:2,completed:2,exit:null,problem:{message:'시세 보류',at:at(5).toISOString()},
-  causes:[{label:'기타',count:1}],report:null,buyBlock:null,restedAt:null})
+ assert.deepEqual(progress.health,{lastRunAt:at(8).toISOString(),lastCompleteAt:at(6).toISOString(),rounds:2,completed:2,exit:{misses:0,at:at(8).toISOString(),detail:null},problem:{message:'시세 보류',at:at(5).toISOString()},
+  causes:[{label:'보유 종목 시세 확인',count:1},{label:'기타',count:1}],report:null,buyBlock:null,restedAt:null})
 })

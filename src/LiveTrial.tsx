@@ -338,7 +338,7 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
           <div><small>살 수 있는 종목 목록</small>{status.progress.universe?.ready?<>
             <strong>{status.progress.universe.total.toLocaleString('ko-KR')}종목 중 {status.progress.universe.count}종목</strong><span>{status.progress.universe.date} 기준</span></>
             :<strong>{status.progress.universe?.error??(status.progress.universe?.building?'작성 중 · 수급 상위 종목으로 검사':'아직 없음 · 수급 상위 종목으로 검사')}</strong>}</div>
-          <div><small>최근 서버 감시</small>{status.progress.tick?<>
+          <div><small>최근 검사 기록</small>{status.progress.tick?<>
             <strong>{status.progress.tick.message}</strong><time dateTime={status.progress.tick.finished_at}>{shortTime(status.progress.tick.finished_at)}</time></>:<strong>기록 없음</strong>}</div>
         </div>
         {health&&status.enabled&&<>

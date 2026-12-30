@@ -417,6 +417,7 @@ async function main(){
       "CREATE TABLE IF NOT EXISTS kb_oauth_issue_log (id INTEGER PRIMARY KEY CHECK(id=1),day TEXT NOT NULL,issued_at TEXT,failures INTEGER NOT NULL DEFAULT 0,failed_at TEXT,reason TEXT)",
       "CREATE TABLE IF NOT EXISTS live_universe (id INTEGER PRIMARY KEY CHECK(id=1), busy_until INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, state_json TEXT NOT NULL)",
       "CREATE TABLE IF NOT EXISTS live_market_scan (id INTEGER PRIMARY KEY CHECK(id=1), cycle_slot INTEGER NOT NULL DEFAULT -1, busy_until INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, state_json TEXT NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS live_order_watch_runs (slot INTEGER PRIMARY KEY, finished_at TEXT NOT NULL, held INTEGER NOT NULL, failed INTEGER NOT NULL, reason TEXT)",
       "CREATE TABLE IF NOT EXISTS login_mfa (id INTEGER PRIMARY KEY CHECK(id=1), secret TEXT, pending TEXT, pending_at INTEGER NOT NULL DEFAULT 0, recovery_hash TEXT, last_step INTEGER NOT NULL DEFAULT 0)",
       "CREATE TABLE IF NOT EXISTS login_sessions (token_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)",
       "CREATE TABLE IF NOT EXISTS login_attempts (key TEXT PRIMARY KEY, started_at INTEGER NOT NULL, tries INTEGER NOT NULL)",
@@ -461,7 +462,7 @@ async function main(){
   }
   console.log('2/7 테스트 및 프런트엔드 빌드')
   try{
-    exec('node',['--experimental-strip-types','--test','tests/tradeSignals.test.mjs','tests/marketCatalysts.test.mjs', 'tests/login.test.mjs','tests/kbOAuthReuse.test.mjs','tests/kbSharedToken.test.mjs','tests/kbOpeningWarmup.test.mjs','tests/kbAccountRead.test.mjs','tests/kbAccountBatch.test.mjs','tests/accountBatchRouting.test.mjs', 'tests/kbQuoteBatch.test.mjs', 'tests/notifications.test.mjs','tests/notificationPreferences.test.mjs','tests/deploySmoke.test.mjs','tests/liveTrial.test.mjs','tests/liveStrategy.test.mjs','tests/liveCandidates.test.mjs','tests/dailyRange.test.mjs','tests/dartScan.test.mjs','tests/liveOrderNotices.test.mjs','tests/liveAutoProfit.test.mjs','tests/scanReport.test.mjs','tests/kbTransportProbe.test.mjs','tests/marketScan.test.mjs','tests/liveUniverse.test.mjs','tests/deploymentStatus.test.mjs','tests/liveOrderJournal.test.mjs','tests/kbOrderContract.test.mjs','tests/kbOrderSubmit.test.mjs','tests/liveRiskPreflight.test.mjs','tests/liveTrialPreflight.test.mjs','tests/liveExecution.test.mjs','tests/liveRoundTrip.test.mjs','tests/liveManualClose.test.mjs','tests/livePilot50000.test.mjs','tests/liveCancel.test.mjs','tests/liveRecovery.test.mjs','tests/deployProbePolicy.test.mjs','tests/liveTrialUi.test.mjs','tests/kbRecentOrders.test.mjs','tests/liveHoldingsCrossCheck.test.mjs','tests/liveAccountView.test.mjs','tests/kbCancelProof.test.mjs','tests/liveReadiness.test.mjs','tests/deployOAuthDiagnostics.test.mjs','tests/kbSocketReadOnly.test.mjs','tests/kbTlsProofWorker.test.mjs','tests/kbPrivateEgress.test.mjs'])
+    exec('node',['--experimental-strip-types','--test','tests/tradeSignals.test.mjs','tests/marketCatalysts.test.mjs', 'tests/login.test.mjs','tests/kbOAuthReuse.test.mjs','tests/kbSharedToken.test.mjs','tests/kbOpeningWarmup.test.mjs','tests/kbAccountRead.test.mjs','tests/kbAccountBatch.test.mjs','tests/accountBatchRouting.test.mjs', 'tests/kbQuoteBatch.test.mjs', 'tests/notifications.test.mjs','tests/notificationPreferences.test.mjs','tests/deploySmoke.test.mjs','tests/liveTrial.test.mjs','tests/liveStrategy.test.mjs','tests/liveCandidates.test.mjs','tests/dailyRange.test.mjs','tests/dartScan.test.mjs','tests/liveOrderNotices.test.mjs','tests/liveAutoProfit.test.mjs','tests/scanReport.test.mjs','tests/kbTransportProbe.test.mjs','tests/marketScan.test.mjs','tests/scheduledRuns.test.mjs','tests/liveUniverse.test.mjs','tests/deploymentStatus.test.mjs','tests/liveOrderJournal.test.mjs','tests/kbOrderContract.test.mjs','tests/kbOrderSubmit.test.mjs','tests/liveRiskPreflight.test.mjs','tests/liveTrialPreflight.test.mjs','tests/liveExecution.test.mjs','tests/liveRoundTrip.test.mjs','tests/liveManualClose.test.mjs','tests/livePilot50000.test.mjs','tests/liveCancel.test.mjs','tests/liveRecovery.test.mjs','tests/deployProbePolicy.test.mjs','tests/liveTrialUi.test.mjs','tests/kbRecentOrders.test.mjs','tests/liveHoldingsCrossCheck.test.mjs','tests/liveAccountView.test.mjs','tests/kbCancelProof.test.mjs','tests/liveReadiness.test.mjs','tests/deployOAuthDiagnostics.test.mjs','tests/kbSocketReadOnly.test.mjs','tests/kbTlsProofWorker.test.mjs','tests/kbPrivateEgress.test.mjs'])
   }catch(error){
     for(const text of failedTests(error?.stdout))console.error('✗ '+text)
     throw Error('배포 전 테스트 실패 · 운영 전환 없음')
@@ -727,7 +728,7 @@ async function main(){
     const managed=config.triggers.crons
     const scheduleKey=cron=>cron.trim().toLowerCase().replace(/\s+/g,' ')
     const managedKeys=managed.map(scheduleKey)
-    const retiredKeys=new Set(['* * * * *','* 0-6 * * MON-FRI','55,57,59 23 * * SUN-THU'].map(scheduleKey))
+    const retiredKeys=new Set(['* * * * *','55,57,59 23 * * SUN-THU'].map(scheduleKey))
     const replacedKeys=new Set([...retiredKeys,...managedKeys])
     const newSchedules=[...oldSchedules.filter(({cron})=>!replacedKeys.has(scheduleKey(cron))),
       ...managed.map(cron=>({cron}))]
@@ -744,7 +745,7 @@ async function main(){
       catch{console.error('⚠ 기존 Cron 스케줄 복구 실패 · 운영 설정 확인 필요')}
       throw error
     }
-    console.log('✓ 단일 Cron 등록 확인 · 평일 08:50~08:59 매분 KB 인증 준비 · 정규장 1분 감시 · 15:35 마감 작업 · 15:40·15:45 토큰 만료 시각 점검')
+    console.log('✓ Cron 2개 등록 확인 · 평일 08:50~08:59 매분 KB 인증 준비 · 정규장 1분마다 주문 감시와 매수 후보 검사 따로 실행 · 15:35 마감 작업 · 15:40·15:45 토큰 만료 시각 점검')
   }
   console.log('✅ 운영 반영 성공: '+domain)
 }
