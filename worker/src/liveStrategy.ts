@@ -2,6 +2,7 @@ import {getLiveGate,processLiveFill,inspectBuyJournal,type LiveEnv,type LiveFill
 import {observePaperFill,recordLiveDecision} from './liveTrial'
 import {readDailyRange,isPriceSuspect,entryRangeDecision} from './dailyRange'
 import {kstTradingDay} from '../../src/marketSession'
+import {LIVE_MAX_HOLDING_DAYS,LIVE_STOP_LOSS_RATIO,LIVE_TAKE_PROFIT_RATIO} from '../../src/livePilotLimits'
 import {liveEntry,type Pending,type Quote} from './liveCandidates'
 import {readLiveScan,type Post} from './marketScan'
 import {blockingSellSql} from './liveOrderJournal'
@@ -55,7 +56,7 @@ export async function runLiveExits(db:any,env:LiveEnv,post:Post,now=new Date()):
   const basis=Number(holding.limit_price)
   const age=now.getTime()-Date.parse(holding.created_at)
   if(!Number.isSafeInteger(basis)||basis<=0||!Number.isFinite(age)||age<0){miss(holding.code,'매수 기록 확인 실패');continue}
-  if(quote.price!<basis*1.05&&quote.price!>basis*0.97&&age<15*24*3600_000)continue
+  if(quote.price!<basis*LIVE_TAKE_PROFIT_RATIO&&quote.price!>basis*LIVE_STOP_LOSS_RATIO&&age<LIVE_MAX_HOLDING_DAYS*24*3600_000)continue
   const refusals=Number(holding.refusals)||0
   if(refusals&&Date.now()-Date.parse(holding.refused_at)<Math.min(refusals*REFUSED_SELL_WAIT_MS,REFUSED_SELL_MAX_WAIT_MS)){
    blocked.push({code:holding.code,decision:'sell_refused_wait'});continue

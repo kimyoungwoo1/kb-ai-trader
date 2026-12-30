@@ -729,3 +729,7 @@ footer{display:flex;justify-content:space-between;padding:19px 2px 0;color:#6574
 .live-checks>.is-good strong{color:var(--good)}.live-checks>.is-warn strong{color:var(--warn)}.live-checks>.is-info strong{color:var(--info)}
 .live-past{margin-top:12px}
 @media(max-width:760px){.live-page .live-checks{grid-template-columns:1fr}}
+
+.live-sale-distance{display:inline-grid;white-space:nowrap;gap:3px;text-align:right}
+.live-sale-distance small{color:#a9b8cc;font-size:13px;margin-left:4px}
+.live-buy-move{display:block;font-weight:600;color:var(--info);margin-bottom:2px}

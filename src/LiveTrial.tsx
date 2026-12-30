@@ -360,8 +360,9 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
             <StockName code={stock.code} name={stock.name}/><span className="live-scan-price">{stock.price===null?'-':won(stock.price)}</span>
             {stock.outcome==='candidate'&&heldCodes.has(stock.code)?<span className="live-log-result is-muted">이미 보유 중 · 추가 매수하지 않음</span>
               :stock.outcome==='candidate'?<span className="live-log-result is-info">조건 충족 · 검사 후 3분 안에 {won(stock.trigger??0)}{stock.ceiling?'~'+won(stock.ceiling):' 이상'}이면 주문 직전 검사로 진행</span>
-              :<span className={'live-log-result is-'+(stock.outcome==='missed'?'muted':'warn')}>{stock.reasons.join(' · ')}</span>}
+              :<span className={'live-log-result is-'+(stock.outcome==='missed'?'muted':'warn')}>{stock.move&&!heldCodes.has(stock.code)&&<b className="live-buy-move">매수 조건까지 {(stock.move.pct>0?'+':'')+stock.move.pct.toFixed(2)}% ({won(stock.move.price)})</b>}{stock.reasons.join(' · ')}</span>}
           </li>)}</ul>
+          <p className="notification-hint">‘매수 조건까지’는 가격만 맞으면 되는 종목에만 검사 시점 기준으로 표시합니다. 평균 체결가가 계속 바뀌므로 다음 검사에서 달라질 수 있습니다.</p>
         </>}
         <h4 className="live-subheading">최근 주문 판단</h4>
         {decisions.length?<><ul className="live-log">{decisions.slice(0,5).map(decisionRow)}</ul>

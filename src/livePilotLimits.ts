@@ -10,6 +10,10 @@ export const LIVE_MAX_DAILY_RANGE_PCT = 4
 export const LIVE_MAX_POSITIONS = 3
 export const LIVE_DAILY_BUYS = 3
 export const LIVE_BUY_CONFIRMATION = LIVE_BUY_LIMIT_LABEL + ' 실주문 시작'
+/** Automatic sale thresholds against the buy order price. The engine and the screen share them. */
+export const LIVE_TAKE_PROFIT_RATIO = 1.05
+export const LIVE_STOP_LOSS_RATIO = 0.97
+export const LIVE_MAX_HOLDING_DAYS = 15
 export const liveBuyRequiredCash = (price: number) => price + Math.ceil(price / 100)
 
 // Ordinary KRX equity grid. Use this conservative grid when product metadata is unavailable.
@@ -24,3 +28,7 @@ export function liveOrderTick(price: number): number {
 }
 
 export const isLiveOrderTick = (price: number) => price % liveOrderTick(price) === 0
+
+/** The lowest orderable price at or above a value, and the highest at or below it. */
+export const tickAtOrAbove = (value: number) => { const won = Math.ceil(value), tick = liveOrderTick(won); return Math.ceil(won / tick) * tick }
+export const tickAtOrBelow = (value: number) => { const won = Math.floor(value), tick = liveOrderTick(won); return Math.floor(won / tick) * tick }

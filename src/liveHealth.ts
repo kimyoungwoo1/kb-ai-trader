@@ -1,5 +1,7 @@
 import {kstTradingDay,krxOpenMinute} from './marketSession'
-export type ScanReportStock={code:string;name:string;price:number|null;outcome:'candidate'|'missed'|'blocked'|'no_data';trigger:number|null;ceiling?:number|null;reasons:string[]}
+export type ScanReportStock={code:string;name:string;price:number|null;outcome:'candidate'|'missed'|'blocked'|'no_data';trigger:number|null;ceiling?:number|null;reasons:string[]
+ /** Set when price is the only unmet condition: the nearest price that meets it, and the change needed in %. */
+ move?:{price:number;pct:number}}
 /** held: why this scan could not lead to a buy even for a stock that met every condition. */
 export type ScanReport={checkedAt:string;held:string|null;stocks:ScanReportStock[]}
 

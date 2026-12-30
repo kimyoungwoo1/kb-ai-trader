@@ -5,7 +5,7 @@ const load=async entry=>{
  const output=await build({entryPoints:[entry],bundle:true,platform:'node',format:'esm',write:false})
  return import('data:text/javascript;base64,'+Buffer.from(output.outputFiles[0].contents).toString('base64'))
 }
-const {missedChecks,buildScanReport,summarizeRuns}=await load('worker/src/scanReport.ts')
+const {missedChecks,buyMove,buildScanReport,summarizeRuns}=await load('worker/src/scanReport.ts')
 const {generateTradeSignals}=await load('src/tradeSignals.ts')
 const {scanVerdict,currentChecks}=await load('src/liveHealth.ts')
 const now=new Date('2026-12-24T01:30:00Z') // Thursday 10:30 KST
@@ -27,6 +27,25 @@ test('the shown reasons always agree with the real buy decision',()=>{
   seen[missed===null?'empty':missed.length?'missed':'candidate']++
  }
  assert.ok(seen.candidate>100&&seen.missed>100&&seen.empty>100)
+})
+test('a distance to the buy is shown only when that price alone would meet every condition',()=>{
+ assert.deepEqual(buyMove(quote({price:10150,previousClose:10300})).price,10230)
+ assert.equal(buyMove(quote({price:10450,highPrice:10450,previousClose:10300})).price,10400)
+ assert.equal(buyMove(quote({previousClose:10300})),undefined)
+ assert.equal(buyMove(quote({price:10160,lowPrice:10160,previousClose:10300})),undefined)
+ assert.equal(buyMove(quote({price:10150,previousClose:10300,tradeValue:1})),undefined)
+ assert.equal(buyMove(quote({price:10150,previousClose:10300,averagePrice:10500})),undefined)
+ let seed=11,shown=0
+ const random=()=>(seed=(seed*1103515245+12345)%2147483648)/2147483648
+ const near=(base,spread)=>Math.round(base*(1+(random()-0.5)*spread))
+ for(let i=0;i<5000;i++){
+  const stock=quote({price:near(10250,0.06),previousClose:near(10300,0.02),averagePrice:near(10220,0.03),highPrice:10700,lowPrice:near(9950,0.02)})
+  const move=buyMove(stock)
+  if(!move)continue
+  shown++
+  assert.equal(generateTradeSignals([{...stock,price:move.price}],50000,now)[0].status,'관찰 후보',JSON.stringify(stock))
+ }
+ assert.ok(shown>500)
 })
 test('the report explains each stock and puts candidates first',()=>{
  const quotes=[quote({code:'000001',changeRate:2.2}),quote({code:'000002',price:null}),quote({code:'000003'}),quote({code:'000004'})]
