@@ -113,6 +113,36 @@ test('a live buy is refused for wide, unverified or implausible daily prices',as
   assert.deepEqual(decisions,[expected])
  }
 })
+test('a wrong KB price is read again before anything is sold',async()=>{
+ db.enabled=true;db.row.state_json=JSON.stringify({})
+ db.owned=[{code:'323410',limit_price:21700,filled_quantity:1,created_at:scanAt}]
+ const today=new Date(now.getTime()+9*3600_000).toISOString().slice(0,10).replaceAll('-','')
+ const run=async(...prices)=>{
+  calls.length=0;decisions.length=0
+  const asked=[]
+  const result=await runLiveExits(db,{},async(path,body)=>{
+   asked.push(!!body.fresh)
+   const price=prices.shift()
+   return {results:[price?{code:'323410',price,checked_at:new Date().toISOString()}:{code:'323410',price:null,checked_at:'',error:'KB 현재가 응답 시간 초과'}]}
+  },now)
+  return {asked,result,sold:calls.map(call=>call.price),decisions:[...decisions]}
+ }
+ try{
+  history=bars(21800,2)+`<item data="${today}|21650|22450|21650|22300|1000" />`
+  // 2026-12-30 11:14: an impossible price while the stock traded at 22,300.
+  assert.deepEqual(await run(50550,22300),{asked:[false,true],result:{held:1,failed:0},sold:[],decisions:[]})
+  // Possible but wrong: this one would have been sold at a loss that never happened.
+  assert.deepEqual((await run(17000,22300)).sold,[])
+  const twice=await run(50550,50550)
+  assert.deepEqual([twice.sold,twice.decisions,twice.result],[[],['price_suspect'],{held:1,failed:1,reason:'323410 비정상 시세 50,550원'}])
+  const unread=await run(17000,null)
+  assert.deepEqual([unread.sold,unread.result.failed],[[],1])
+  // A real move the independent source has not caught up with is confirmed by the second read.
+  assert.deepEqual((await run(20900,20850)).sold,[20850])
+  history=history.replace('|22300|1000" />','|20950|1000" />')
+  assert.deepEqual([(await run(20900)).asked,calls.length],[[false],1])
+ }finally{db.owned=[]}
+})
 test('an exit ignores an impossible price but never waits for missing history',async()=>{
  db.enabled=true;db.row.state_json=JSON.stringify({})
  db.owned=[{code:'028670',limit_price:5000,filled_quantity:1,created_at:scanAt}]

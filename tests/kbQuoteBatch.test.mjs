@@ -396,9 +396,13 @@ test('Cron watch and scan reuse only fresh completed prices without changing ori
   assert.equal(first.cache_hits,1)
   assert.equal(first.results[0].checked_at,new Date(quotes.get(code).receivedAt).toISOString())
   assert.equal(priceCalls,1);assert.equal(flowCalls,1)
+  const again=new Request(base,{method:'POST',headers:{Authorization:'Bearer dashboard-pass','Content-Type':'application/json'},
+   body:JSON.stringify({stocks:[{code}],fresh:true})})
+  assert.equal((await (await service.fetch(again,env,undefined,quotes)).json()).cache_hits,0)
+  assert.equal(priceCalls,2,'a doubted price is never confirmed by its own cached copy')
   quotes.get(code).receivedAt-=21_000
   assert.equal((await (await service.fetch(req([stocks[0]]),env,undefined,quotes)).json()).cache_hits,0)
-  assert.equal(priceCalls,2)
+  assert.equal(priceCalls,3)
  }finally{globalThis.fetch=old}
 })
 
