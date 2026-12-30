@@ -77,6 +77,17 @@ test('the verdict is good only when a recent scan really completed',()=>{
  assert.equal(verdict(health({lastCompleteAt:minutesAgo(20)})).tone,'warn')
  assert.equal(verdict(health({report:{checkedAt:minutesAgo(4),held:'뉴스 확인 불가',stocks:[]}})).tone,'warn')
  assert.equal(verdict(health({buyBlock:'처리 중인 주문'})).tone,'info')
+ // A scan skipped on purpose is neither late nor failed, whatever happened before it.
+ const resting=health({lastCompleteAt:minutesAgo(90),restedAt:minutesAgo(2),problem:{message:'KB 조회 실패',at:minutesAgo(60)}})
+ assert.deepEqual([verdict({...resting,buyBlock:'매수 한도를 모두 사용'}).tone,verdict(resting).tone],['info','info'])
+ assert.match(verdict({...resting,buyBlock:'매수 한도를 모두 사용'}).detail,/매수 한도를 모두 사용.*쉽니다/)
+ assert.equal(currentChecks({...resting,buyBlock:'매수 한도를 모두 사용'},null,now)[2].state,'쉬는 중')
+ assert.equal(verdict({...resting,restedAt:minutesAgo(20)}).tone,'warn')
+ assert.match(verdict({...resting,problem:{message:'KB 조회 실패',at:minutesAgo(1)}}).detail,/KB 조회 실패/)
+ const rest=(message,result='watched')=>summarizeRuns([{slot:100,result,message:message+' · 매수 후보 검사 쉼',finished_at:minutesAgo(1)}])
+ for(const summary of [rest('보유 3종목 매도 감시 정상 · 동시 보유 종목 수가 가득 참'),rest('오늘 매수 시도 횟수를 모두 사용','stopped'),
+  rest('보유 종목 매도 감시 실패 1건 (011200 KB 현재가 타임아웃) · 매수 한도를 모두 사용','error')])
+  assert.deepEqual([summary.restedAt,summary.rounds,summary.problem],[minutesAgo(1),0,null])
  assert.equal(verdict(null).tone,'warn')
  assert.equal(verdict(health(),false).tone,'muted')
  assert.equal(verdict(health(),false,false).title,'꺼져 있음')

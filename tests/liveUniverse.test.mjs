@@ -25,10 +25,12 @@ const market=(count,overrides={})=>async(path,body)=>{
 }
 const calm={averagePct:2,previousClose:10000,turnover:5_000_000_000}
 
-test('builds only on weekdays before the open and after the close',()=>{
+test('builds only on trading days before the open and after the close',()=>{
  for(const [text,expected] of [['2026-12-22T22:59:00Z',false],['2026-12-22T23:00:00Z',true],['2026-12-22T23:59:00Z',true],
   ['2026-12-23T00:00:00Z',false],['2026-12-23T06:35:00Z',false],['2026-12-23T06:36:00Z',true],['2026-12-23T07:00:00Z',false],
-  ['2026-12-25T23:10:00Z',false],['2026-12-27T23:10:00Z',true]])
+  ['2026-12-25T23:10:00Z',false],['2026-12-27T23:10:00Z',true],
+  // Closed on 12-31 and 01-01; the late open of 01-04 still needs its list.
+  ['2026-12-30T23:10:00Z',false],['2026-12-31T06:40:00Z',false],['2026-12-31T23:10:00Z',false],['2027-01-03T23:10:00Z',true]])
   assert.equal(isUniverseBuildTime(new Date(text)),expected,text)
 })
 test('checks every affordable stock in batches and keeps only buyable ones',async()=>{

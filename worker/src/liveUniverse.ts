@@ -1,4 +1,4 @@
-import {kstTradingDay} from '../../src/marketSession'
+import {isKrxHoliday,kstTradingDay} from '../../src/marketSession'
 import {LIVE_BUY_LIMIT_WON,LIVE_MAX_DAILY_RANGE_PCT,liveBuyRequiredCash} from '../../src/livePilotLimits'
 import {checkDailyRange,type DailyRange} from './dailyRange'
 
@@ -33,11 +33,11 @@ const parseState=(raw:unknown):UniverseState=>{
  try{const value=JSON.parse(String(raw));return value&&typeof value==='object'?value:{}}catch{return {}}
 }
 
-/** Weekdays 08:00-08:59 and 15:36-15:59 KST, so building never competes with live orders. */
+/** Trading days 08:00-08:59 and 15:36-15:59 KST, so building never competes with live orders. */
 export function isUniverseBuildTime(date:Date):boolean{
  const kst=new Date(date.getTime()+9*3600_000)
  const day=kst.getUTCDay(),minutes=kst.getUTCHours()*60+kst.getUTCMinutes()
- return day>=1&&day<=5&&((minutes>=480&&minutes<540)||(minutes>=936&&minutes<960))
+ return day>=1&&day<=5&&!isKrxHoliday(kstTradingDay(date))&&((minutes>=480&&minutes<540)||(minutes>=936&&minutes<960))
 }
 
 const readState=async(db:Db):Promise<UniverseState>=>{
