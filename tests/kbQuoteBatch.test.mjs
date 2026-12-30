@@ -434,7 +434,9 @@ const scanQuotes=(egress,name,list)=>service.fetch(new Request(base.replace('/kb
  method:'POST',headers:{Authorization:'Bearer dashboard-pass','Content-Type':'application/json'},
  body:JSON.stringify({stocks:list,stopOnUpstream:true,quoteOnly:true}),
 }),mkEnv(name),egress,new Map())
-const hangUntilAborted=request=>new Promise((_,reject)=>request.signal.addEventListener('abort',()=>reject(request.signal.reason)))
+// Node may garbage-collect an unreferenced Request, and its signal then never fires.
+const heldRequests=[]
+const hangUntilAborted=request=>(heldRequests.push(request),new Promise((_,reject)=>request.signal.addEventListener('abort',()=>reject(request.signal.reason))))
 test('one hanging quote gets an early backup read instead of blocking the whole scan',async()=>{
  const original=globalThis.fetch,calls=new Map()
  let aborted=0
