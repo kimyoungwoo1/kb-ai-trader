@@ -6,13 +6,15 @@ import {scanVerdict,currentChecks,type ScanHealth} from './liveHealth'
 import LiveOrderLookup from './LiveOrderLookup'
 import LiveAccountHoldings from './LiveAccountHoldings'
 import LiveReadiness from './LiveReadiness'
+import LiveAutoProfit from './LiveAutoProfit'
+import type {AutoFill} from './liveAutoProfit'
 import {isPositionClosed,domesticCode,reservedPilotAmount,type AccountHolding,type AccountValuation} from './liveAccountView'
 export type LiveOrder={id:string;code:string;side:'BUY'|'SELL';trading_day:string;quantity:number;limit_price:number;reserved_won:number;filled_quantity:number;state:string;broker_order_id:string|null;cancel_status?:string|null;cancel_order_no?:string|null;updated_at:string;retry_exempt?:number;write_diagnostic?:string|null}
 type LiveProgress={
  scan:{checkedAt:string;candidates:number}|null;universe?:{date:string|null;count:number;total:number;ready:boolean;building:boolean;error:string|null}|null;health?:ScanHealth|null;token?:{issuedAt:string|null;failures:number;failedAt:string|null;reason:string|null}|null;tick:{result:string;message:string;finished_at:string;scanned:number}|null;
  decisions:{event_id:string;code:string;side:string;decision:string;checked_at:string}[]
 }
-type TrialStatus={enabled:boolean;armed?:boolean;hardEnabled?:boolean;mode:string;message:string;limits:{budget:number;maxDailyBuys:number;maxSymbols:number;orderType:string};orders?:LiveOrder[];candidates?:{code:string;name?:string|null}[];progress?:LiveProgress|null}
+type TrialStatus={enabled:boolean;armed?:boolean;hardEnabled?:boolean;mode:string;message:string;limits:{budget:number;maxDailyBuys:number;maxSymbols:number;orderType:string};orders?:LiveOrder[];candidates?:{code:string;name?:string|null}[];progress?:LiveProgress|null;autoFills?:AutoFill[]|null}
 type AutoDiagnostic={decision:string;rangeSource?:'ok'|'unavailable';checkedAt:string;sample?:{name:string;code:string;price:number;scanAt?:string}}
 const API='/api/live/trial'
 const decisionLabels:Record<string,string>={
@@ -312,6 +314,8 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
         </div>
       </div>}
     </div>
+    <LiveAutoProfit fills={status?.autoFills} loaded={!!status||!!statusError} holdings={holdings} names={names}
+      accountLoading={accountLoading} onRefreshAccount={onRefreshAccount}/>
     <div className="panel">
       <div className="panel-heading"><div><h3>실계좌 자동매매 진행 상황</h3><span>30초마다 자동 갱신</span></div>
         <button type="button" className="outline-button" disabled={checkingDiagnostic}

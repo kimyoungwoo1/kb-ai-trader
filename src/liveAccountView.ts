@@ -1,7 +1,9 @@
 export type AccountHolding={
  name:string;code:string;quantity:number;orderable:number;unsettled?:boolean;
  averagePrice?:number;currentPrice?:number;valuation?:number;
- profitLoss?:number;yieldRate?:number
+ profitLoss?:number;yieldRate?:number;
+ /** When KB answered with currentPrice. */
+ pricedAt?:string
 }
 export type AccountValuation={purchaseAmount:number;valuationAmount:number;profitLoss:number;yieldRate:number}
 export type PilotOrderSummary={side:'BUY'|'SELL';reserved_won:number;state:string;filled_quantity?:number;write_diagnostic?:string|null}
