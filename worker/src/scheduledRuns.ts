@@ -8,22 +8,18 @@ import {publishNotification} from './notifications'
 import {runMonitoredScan} from './scanMonitor'
 
 /**
- * The two jobs of a market minute. Each has its own Cron trigger, so a slow or stopped
- * candidate search cannot hold up stop losses, fill confirmation or cancels.
- * They may overlap: orders are guarded by the journal's conditional writes, not by timing.
+ * The two jobs of a market minute. They run side by side in the one Cron run, so a slow candidate
+ * search cannot hold up stop losses, fill confirmation or cancels. The Free plan allows five Cron
+ * triggers per account, all in use, so they cannot have a run each: they share its CPU limit.
+ * Orders are guarded by the journal's conditional writes, not by timing.
  */
 type Env=LiveEnv&Parameters<typeof publishNotification>[0]
 const MINUTE=60_000
 
-/** Must equal the second trigger in worker/wrangler.jsonc. Any other trigger runs the order watch. */
-export const CANDIDATE_SEARCH_CRON='* 0-6 * * MON-FRI'
-const cronKey=(cron:string)=>cron.trim().toLowerCase().replace(/\s+/g,' ')
-export const isCandidateSearchCron=(cron:string|undefined)=>!!cron&&cronKey(cron)===cronKey(CANDIDATE_SEARCH_CRON)
-
-// Both triggers start in the same second. The stop loss asks KB, and for a missing token, first.
+// The stop loss asks KB, and for a missing token, first.
 const SEARCH_START_DELAY_MS=2_000
 const WATCH_STALLED_MS=5*MINUTE
-// Longer, because a changed trigger can take up to 15 minutes to start after a deployment.
+// Longer, because the search only records a run once its KB reads are over.
 const SEARCH_STALLED_MS=20*MINUTE
 const ALERT_REPEAT_MS=30*MINUTE
 

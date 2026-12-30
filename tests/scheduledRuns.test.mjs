@@ -9,10 +9,10 @@ const load=async entry=>{
  return import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].contents).toString('base64'))
 }
 const jobs=await load('worker/src/scheduledRuns.ts')
-const {CANDIDATE_SEARCH_CRON,isCandidateSearchCron,runOrderWatch,announceStalled,announceExitFailures}=jobs
+const {runOrderWatch,announceStalled,announceExitFailures}=jobs
 const worker=(await load('worker/src/index.ts')).default
 const crons=JSON.parse(readFileSync('worker/wrangler.jsonc','utf8')).triggers.crons
-const [WATCH_CRON]=crons
+const [CRON]=crons
 const MINUTE=60_000
 
 function makeEnv(){
@@ -44,13 +44,11 @@ function fire(env,cron,at){
  return run
 }
 
-test('both triggers are deployed, and only the search trigger runs the search',()=>{
- assert.deepEqual(crons.map(isCandidateSearchCron),[false,true])
- assert.ok(isCandidateSearchCron(CANDIDATE_SEARCH_CRON.toLowerCase()))
- assert.equal(isCandidateSearchCron(undefined),false)
+test('one trigger is deployed, because the account has no other to spare',()=>{
+ assert.equal(crons.length,1)
  const deploy=readFileSync('scripts/deploy-verified-production.mjs','utf8')
  const retired=/const retiredKeys=new Set\(\[(.*?)\]/.exec(deploy)[1].toLowerCase()
- for(const cron of crons)assert.ok(!retired.includes("'"+cron.toLowerCase()+"'"),'the deploy script must not remove '+cron)
+ assert.ok(!retired.includes("'"+CRON.toLowerCase()+"'"),'the deploy script must not remove '+CRON)
  assert.match(deploy,/CREATE TABLE IF NOT EXISTS live_order_watch_runs/)
 })
 
@@ -73,15 +71,13 @@ test('a search that hangs on KB does not hold up the stop loss or the fill confi
   const {sql,env}=makeEnv();buy(sql)
   sql.prepare("INSERT INTO live_universe(id,updated_at,state_json) VALUES(1,'',?)").run(JSON.stringify({list:{date:'2026-12-29',basis:'50000:4',total:900,unverified:0,
    stocks:[{code:'030200',name:'KT',turnover:20_000_000_000}]}}))
-  const search=fire(env,crons[1],at)
-  assert.ok(await until(()=>asked.includes('ivu10140030200'),()=>ctx.mock.timers.tick(100)),'the search is waiting for KB')
-  assert.ok(!asked.includes('ivu10140011200'))
-  const watch=fire(env,WATCH_CRON,at)
-  assert.ok(await until(()=>watch.done),'the watch finishes')
+  const run=fire(env,CRON,at)
+  assert.ok(await until(()=>sent.length&&asked.includes('ssqm2341')&&asked.includes('ivu10140030200'),()=>ctx.mock.timers.tick(100)),
+   'the sale is sent and looked up while the search waits for KB')
   assert.equal(sent.length,1,'the sale is sent while the search is still running')
   assert.ok(asked.includes('ssqm2341'),'and its result is looked up')
   assert.equal(rows(sql,'live_order_watch_runs'),1)
-  assert.equal(search.done,false)
+  assert.equal(run.done,false)
   assert.equal(rows(sql,'server_paper_cron_runs'),0)
  }finally{globalThis.fetch=original}
 })
@@ -93,20 +89,15 @@ test('the watch never scans or buys, and the search trigger does no off-hours jo
  const order=['runLiveExits(','reconcileLiveOrders(','cancelStaleLiveOrders('].map(call=>watch.indexOf(call))
  assert.ok(order[0]>0&&order[0]<order[1]&&order[1]<order[2])
 })
-test('closing, token and list jobs run from the watch trigger only',async ctx=>{
+test('outside the session the search does not run',async ctx=>{
  ctx.mock.timers.enable({apis:['Date'],now:new Date('2026-12-29T06:35:00Z')})
  const original=globalThis.fetch;let calls=0
  globalThis.fetch=async()=>{calls++;throw new TypeError('offline')}
  try{
   const {sql,env}=makeEnv()
   sql.exec("INSERT INTO live_order_watch_runs VALUES(1,'x',0,0,NULL)")
-  for(const minute of ['06:35','06:36','06:40','06:45']){
-   const at=new Date('2026-12-29T'+minute+':00Z');ctx.mock.timers.setTime(at.getTime())
-   await fire(env,crons[1],at).finished
-  }
-  assert.equal(calls,0);assert.equal(rows(sql,'live_order_watch_runs'),1)
-  const close=new Date('2026-12-29T06:35:00Z');ctx.mock.timers.setTime(close.getTime())
-  await fire(env,WATCH_CRON,close).finished
+  await fire(env,CRON,new Date('2026-12-29T06:35:00Z')).finished
+  assert.equal(calls,0);assert.equal(rows(sql,'server_paper_cron_runs'),0)
   assert.equal(rows(sql,'live_order_watch_runs'),0,'old records are pruned')
  }finally{globalThis.fetch=original}
 })

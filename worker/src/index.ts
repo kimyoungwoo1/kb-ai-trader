@@ -2,7 +2,7 @@ import {fetchDartScan} from './dartScan'
 import {kbQuotePrice} from './kbQuotePrice'
 import {KbWatchUnavailable} from './marketScan'
 import {cronPhase} from './scanMonitor'
-import {isCandidateSearchCron,runCandidateSearch,runOrderWatch} from './scheduledRuns'
+import {runCandidateSearch,runOrderWatch} from './scheduledRuns'
 import {buildLiveUniverse,isUniverseBuildTime} from './liveUniverse'
 import { handleNotifications, publishNotification } from './notifications'
 import { liveTrialApi } from './liveTrial'
@@ -1367,7 +1367,7 @@ const service = {
       })());
       return;
     }
-    if(isKbTokenRealign(scheduledAt,now)&&!isCandidateSearchCron(controller.cron)){
+    if(isKbTokenRealign(scheduledAt,now)){
       context.waitUntil((async()=>{
         let result:string;
         try{result=await realignKbToken(env,now);}catch{result='unavailable';}
@@ -1380,11 +1380,9 @@ const service = {
       })());
       return;
     }
-    // Two triggers run every market minute. This one also carries the off-hours jobs above.
-    const searching=isCandidateSearchCron(controller.cron);
     const phase=cronPhase(scheduledAt,now);
-    const buildUniverse=!searching&&isUniverseBuildTime(scheduledAt)&&isUniverseBuildTime(now);
-    if(searching?phase!=='market':phase==='off'&&!buildUniverse)return;
+    const buildUniverse=isUniverseBuildTime(scheduledAt)&&isUniverseBuildTime(now);
+    if(phase==='off'&&!buildUniverse)return;
     const cronQuotes: CronQuotes = new Map();
     const post = async (path: string, body: unknown): Promise<any> => {
       const response = await service.fetch(new Request('https://localhost'+path,{
@@ -1406,7 +1404,9 @@ const service = {
         .catch(()=>console.warn('Live universe build unavailable')));
       return;
     }
-    context.waitUntil(searching?runCandidateSearch(env,post,now):runOrderWatch(env,post,phase,scheduledAt,now));
+    // Separate tasks, so that neither waits for the other. The watch starts first.
+    context.waitUntil(runOrderWatch(env,post,phase,scheduledAt,now));
+    if(phase==='market')context.waitUntil(runCandidateSearch(env,post,now));
   },
 };
 
