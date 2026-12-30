@@ -192,6 +192,9 @@ type Props={
   deposit:Record<string,unknown>|null;depositMessage:string;accountMessage:string;
   accountLoading:boolean;onRefreshAccount:()=>void|Promise<void>
 }
+// Every tab stays mounted, so a diagnostic or a half-filled recovery form survives switching.
+const LIVE_TABS=[['profit','수익'],['progress','진행 상황'],['orders','주문 기록']] as const
+type LiveTab=typeof LIVE_TABS[number][0]
 export default function LiveTrial({token,holdings,accountSummary,deposit,depositMessage,accountMessage,accountLoading,onRefreshAccount}:Props){
   const [status,setStatus]=useState<TrialStatus|null>(null)
   const [error,setError]=useState('')
@@ -202,6 +205,7 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
   const [diagnosticError,setDiagnosticError]=useState('')
   const [checkingDiagnostic,setCheckingDiagnostic]=useState(false)
   const [confirmation,setConfirmation]=useState('')
+  const [tab,setTab]=useState<LiveTab>('profit')
   // Account data is centrally loaded once by App after login.
   // Switching to this menu must never start a second brokerage lookup.
   // The existing explicit Refresh button still calls App's shared refresh.
@@ -286,7 +290,7 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
       </div>
       {feedback&&<p role="status" aria-live="polite" className="live-trial-inline-success"><CheckCircle2 size={16}/>{feedback}</p>}
       {(error||statusError)&&<p role="alert" className="live-trial-inline-error is-icon"><AlertTriangle size={16}/>{error||statusError}</p>}
-      {attention>0&&<p role="alert" className="live-trial-inline-error is-icon"><AlertTriangle size={16}/>증권사 확인이 필요한 주문이 {attention}건 있습니다. 아래 주문 원장을 확인해 주세요.</p>}
+      {attention>0&&<p role="alert" className="live-trial-inline-error is-icon"><AlertTriangle size={16}/>증권사 확인이 필요한 주문이 {attention}건 있습니다. ‘주문 기록’ 탭에서 확인해 주세요.</p>}
       <dl className="live-facts">
         <div className="live-budget"><dt>매수 한도 사용</dt>
           <dd>{reserved===null?'확인 전':won(reserved)}<small> / {won(LIVE_BUY_LIMIT_WON)}</small></dd>
@@ -314,8 +318,21 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
         </div>
       </div>}
     </div>
+    <div className="live-tabs" role="tablist" aria-label="자동매매 화면 구분">
+      {LIVE_TABS.map(([key,label])=><button key={key} type="button" role="tab" aria-selected={tab===key} aria-controls={'live-tab-'+key}
+        className={tab===key?'active':''} onClick={()=>setTab(key)}>{label}{key==='orders'&&attention>0&&<b>{attention}</b>}</button>)}
+    </div>
+    <div className="live-tab" role="tabpanel" id="live-tab-profit" hidden={tab!=='profit'}>
     <LiveAutoProfit fills={status?.autoFills} loaded={!!status||!!statusError} holdings={holdings} names={names}
       accountLoading={accountLoading} onRefreshAccount={onRefreshAccount}/>
+    <details className="panel live-fold">
+      <summary><span><strong>계좌 잔고·기존 보유종목</strong><small>주문 가능 현금, 평가금액, 보유 수량</small></span><ChevronDown size={18}/></summary>
+      <LiveAccountHoldings holdings={holdings} summary={accountSummary} deposit={deposit}
+        depositMessage={depositMessage} accountMessage={accountMessage} accountLoading={accountLoading}
+        onRefreshAccount={onRefreshAccount} pilotOrders={status?.orders}/>
+    </details>
+    </div>
+    <div className="live-tab" role="tabpanel" id="live-tab-progress" hidden={tab!=='progress'}>
     <div className="panel">
       <div className="panel-heading"><div><h3>실계좌 자동매매 진행 상황</h3><span>30초마다 자동 갱신</span></div>
         <button type="button" className="outline-button" disabled={checkingDiagnostic}
@@ -368,10 +385,16 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
         {decisions.length?<><ul className="live-log">{decisions.slice(0,5).map(decisionRow)}</ul>
           {decisions.length>5&&<details className="live-more"><summary>이전 판단 {decisions.length-5}건 더 보기</summary>
             <ul className="live-log">{decisions.slice(5).map(decisionRow)}</ul></details>}
-        </>:<p className="live-empty">기록된 실주문 판단 없음 · 접수와 체결은 아래 주문 원장에서 확인</p>}
+        </>:<p className="live-empty">기록된 실주문 판단 없음 · 접수와 체결은 ‘주문 기록’ 탭에서 확인</p>}
       </>}
       <p className="notification-hint">진단은 최근 매수 후보 1건으로 주문 직전 검사까지만 점검하며, 실주문은 전송하지 않습니다.</p>
     </div>
+    <details className="panel live-fold">
+      <summary><span><strong>실거래 준비 점검</strong><small>주문 잠금과 KB 조회 연결 상태 점검</small></span><ChevronDown size={18}/></summary>
+      <LiveReadiness token={token}/>
+    </details>
+    </div>
+    <div className="live-tab" role="tabpanel" id="live-tab-orders" hidden={tab!=='orders'}>
     <div className="panel">
       <div className="panel-heading"><div><h3>실계좌 주문 원장</h3><span>자동매매가 보낸 최근 주문과 체결 상태</span></div></div>
       {!status?<p className="live-empty">서버 주문 원장 확인 대기</p>:autoOrders.length?<div className="live-orders">{autoOrders.map(order=>{
@@ -394,18 +417,9 @@ export default function LiveTrial({token,holdings,accountSummary,deposit,deposit
       <p className="notification-hint">KB 주문번호가 확인되지 않은 주문은 새 주문으로 자동 재전송하지 않습니다. 잠금은 이미 접수된 주문을 취소하지 않습니다.</p>
     </div>
     <details className="panel live-fold">
-      <summary><span><strong>계좌 잔고·기존 보유종목</strong><small>주문 가능 현금, 평가금액, 보유 수량</small></span><ChevronDown size={18}/></summary>
-      <LiveAccountHoldings holdings={holdings} summary={accountSummary} deposit={deposit}
-        depositMessage={depositMessage} accountMessage={accountMessage} accountLoading={accountLoading}
-        onRefreshAccount={onRefreshAccount} pilotOrders={status?.orders}/>
-    </details>
-    <details className="panel live-fold">
       <summary><span><strong>KB 주문·체결 조회</strong><small>KB증권에 기록된 최근 주문 직접 확인</small></span><ChevronDown size={18}/></summary>
       <LiveOrderLookup token={token}/>
     </details>
-    <details className="panel live-fold">
-      <summary><span><strong>실거래 준비 점검</strong><small>주문 잠금과 KB 조회 연결 상태 점검</small></span><ChevronDown size={18}/></summary>
-      <LiveReadiness token={token}/>
-    </details>
+    </div>
   </section>
 }
