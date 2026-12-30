@@ -17,7 +17,7 @@ jobs:
         with:
           node-version: '22'
       - name: Install dependencies
-        run: npm ci --no-audit --no-fund
+        run: npm install --no-audit --no-fund
       - name: Validate safe Cloudflare deploy and D1 setup scripts
         run: node --check scripts/deploy-verified-production.mjs && node --check scripts/setup-paper-cloud.mjs
       - name: Typecheck and build
