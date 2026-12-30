@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {build} from 'esbuild'
+import {readFileSync} from 'node:fs'
+import {resolve} from 'node:path'
 
 const bundle=await build({entryPoints:['worker/src/dartScan.ts'],bundle:true,platform:'node',format:'esm',write:false})
 const {fetchDartScan}=await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].contents).toString('base64'))
@@ -106,8 +108,8 @@ test('discards partial pages when the first page changes even at the same total'
 })
 
 test('a scan receives only its own stocks filings while every filing is still counted', async()=>{
- const worker=await build({entryPoints:['worker/src/index.ts'],bundle:true,platform:'node',format:'esm',write:false})
- const {default:api}=await import('data:text/javascript;base64,'+Buffer.from(worker.outputFiles[0].contents).toString('base64'))
+ const worker=await build({stdin:{contents:readFileSync('worker/src/index.ts','utf8')+'\nexport {service}',resolveDir:resolve('worker/src'),sourcefile:'index.ts',loader:'ts'},bundle:true,platform:'node',format:'esm',write:false})
+ const {service:api}=await import('data:text/javascript;base64,'+Buffer.from(worker.outputFiles[0].contents).toString('base64'))
  const oldFetch=globalThis.fetch
  globalThis.fetch=async url=>{
   const params=new URL(String(url)).searchParams,today=params.get('bgn_de')===params.get('end_de')
@@ -116,8 +118,8 @@ test('a scan receives only its own stocks filings while every filing is still co
  }
  try{
   const read=async body=>(await api.fetch(new Request('https://localhost/api/market/disclosures',{method:'POST',
-   headers:{'Content-Type':'application/json',Authorization:'Bearer pass'},body:JSON.stringify(body)}),
-   {DASHBOARD_API_KEY:'pass',DART_API_KEY:'filter-test'})).json()
+   headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}),
+   {DART_API_KEY:'filter-test'})).json()
   const scan=await read({complete:true,codes:['000270','030200']})
   assert.deepEqual(scan.disclosures.map(item=>item.stock_code).sort(),['000270','030200'])
   assert.deepEqual([scan.complete,scan.total_count,scan.fetched_count],[true,3,3])

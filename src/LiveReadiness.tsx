@@ -1,4 +1,5 @@
 import {useState} from 'react'
+import {postOrThrow} from './api'
 import {RefreshCw,ShieldCheck,ShieldAlert} from 'lucide-react'
 type ReadinessCheck={id:string;label:string;status:'PASS'|'BLOCKED'|'UNVERIFIED';detail:string}
 type ReadinessResult={success:boolean;locked:boolean;mode:string;brokerWritesVerified:boolean;readOnlyChecksPassed:boolean;checkedAt:string;checks:ReadinessCheck[];message?:string}
@@ -11,14 +12,7 @@ export default function LiveReadiness({token}:{token:string}){
  const inspect=async()=>{
   setBusy(true);setResult(null);setError('')
   try{
-   const response=await fetch('/api/live/trial',{
-    method:'POST',cache:'no-store',
-    headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},
-    body:JSON.stringify({action:'readiness'}),signal:AbortSignal.timeout(60000)
-   })
-   const body=await response.json() as ReadinessResult
-   if(!response.ok||!body.success)throw Error(body.message||'준비 상태 점검 실패')
-   setResult(body)
+   setResult(await postOrThrow<ReadinessResult>(token,'/api/live/trial',{action:'readiness'},'준비 상태 점검 실패',{timeoutMs:60_000}))
   }catch(e){setError(e instanceof Error?e.message:'점검 요청에 실패했습니다.')}
   finally{setBusy(false)}
  }

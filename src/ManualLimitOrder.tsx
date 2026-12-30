@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { postApi } from './api'
 import { orderStatusLabel, LiveOrderRecovery, LiveOrderEvidence, type LiveOrder } from './LiveTrial'
 import { validateLiveBuyInput } from './liveBuyValidation'
 import { LIVE_BUY_LIMIT_LABEL, LIVE_DAILY_BUYS, LIVE_MAX_POSITIONS } from './livePilotLimits'
@@ -47,14 +48,8 @@ export default function ManualLimitOrder({ token }: { token: string }) {
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const [closeResult, setCloseResult] = useState<{ id: string; message: string } | null>(null)
-  const request = useCallback(async (body: object, timeout = 15_000) => {
-    const response = await fetch('/api/live/trial', {
-      method: 'POST', cache: 'no-store', signal: AbortSignal.timeout(timeout),
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-      body: JSON.stringify(body),
-    })
-    return response.json()
-  }, [token])
+  const request = useCallback(async (body: object, timeoutMs = 15_000) =>
+    (await postApi(token, '/api/live/trial', body, { timeoutMs })).data, [token])
   const refresh = useCallback(async () => {
     try {
       const data = await request({ action: 'manualStatus' })
@@ -76,15 +71,10 @@ export default function ManualLimitOrder({ token }: { token: string }) {
     const timer = window.setTimeout(async () => {
       setSearchMessage('종목 검색 중…')
       try {
-        const response = await fetch('/api/kb/search-stocks', {
-          method: 'POST', cache: 'no-store',
-          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-          body: JSON.stringify({ query: term }),
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(26_000)]),
-        })
-        const data = await response.json()
+        const { ok, data } = await postApi(token, '/api/kb/search-stocks', { query: term },
+          { signal: controller.signal, timeoutMs: 26_000 })
         if (controller.signal.aborted) return
-        if (!response.ok || !data.success || !Array.isArray(data.stocks)) throw Error()
+        if (!ok || !Array.isArray(data.stocks)) throw Error()
         const stocks = data.stocks.filter((item: Stock) =>
           typeof item?.name === 'string' && item.name.trim() && typeof item.code === 'string' && /^\d{6}$/.test(item.code))
         setSearchResult({ term, stocks })
@@ -102,16 +92,11 @@ export default function ManualLimitOrder({ token }: { token: string }) {
     const { code, name } = stock
     void (async () => {
       try {
-        const response = await fetch('/api/kb/quotes', {
-          method: 'POST', cache: 'no-store',
-          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-          body: JSON.stringify({ stocks: [{ code, name }] }),
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(48_000)]),
-        })
-        const data = await response.json()
+        const { ok, data } = await postApi(token, '/api/kb/quotes', { stocks: [{ code, name }] },
+          { signal: controller.signal, timeoutMs: 48_000 })
         if (controller.signal.aborted) return
         const item = Array.isArray(data.results) ? data.results.find((row: {code?: string}) => row?.code === code) : null
-        if (!response.ok || data.success !== true || item?.error || !Number.isFinite(item?.price) ||
+        if (!ok || item?.error || !Number.isFinite(item?.price) ||
             item.price <= 0 || !Number.isFinite(Date.parse(item.checked_at))) {
           setQuote({ code, error: data.rate_limited ? 'KB 현재가 호출 제한 · 잠시 후 다시 조회해 주세요.' :
             'KB 현재가를 확인할 수 없습니다. 다시 조회해 주세요.' })

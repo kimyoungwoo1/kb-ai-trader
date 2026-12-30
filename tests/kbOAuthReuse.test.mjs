@@ -1,12 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 
 const bundle = await build({
-  entryPoints: ['worker/src/index.ts'], bundle: true,
+  stdin: { contents: readFileSync('worker/src/index.ts', 'utf8') + '\nexport { service }',
+    resolveDir: resolve('worker/src'), sourcefile: 'index.ts', loader: 'ts' }, bundle: true,
   platform: 'node', format: 'esm', write: false,
 })
-const { default: worker } = await import('data:text/javascript;base64,'
+const { default: worker, service } = await import('data:text/javascript;base64,'
   + Buffer.from(bundle.outputFiles[0].contents).toString('base64'))
 const endpoint = 'https://kb-ai-trader.ksmsy1.workers.dev/api/kb/quotes'
 const env = {
@@ -39,19 +42,19 @@ test('multiple existing KB price calls share the token for up to 23 hours', asyn
       dataBody: { now_prc: '80000', is_nm: 'TEST' } })
   }
   try {
-    let response = await worker.fetch(quote(), env)
+    let response = await service.fetch(quote(), env)
     assert.equal(response.status, 200)
     const value = await response.json()
     assert.equal(value.results[0].price, 80000)
     assert.equal(JSON.stringify(value).includes('private-test-token'), false)
     clock += 30_000
-    await worker.fetch(quote('035720'), env)
+    await service.fetch(quote('035720'), env)
     clock = start + 23 * 60 * 60 * 1000 - 1
-    await worker.fetch(quote('030200'), env)
+    await service.fetch(quote('030200'), env)
     assert.equal(authCalls, 1)
     assert.equal(priceCalls, 3)
     clock = start + 23 * 60 * 60 * 1000
-    await worker.fetch(quote('005930'), env)
+    await service.fetch(quote('005930'), env)
     assert.equal(authCalls, 2, '23-hour cap forces a fresh token')
     assert.equal(priceCalls, 4)
   } finally {
@@ -76,12 +79,12 @@ test('a shorter KB expiry overrides the 23-hour reuse maximum', async () => {
   }
   try {
     const shortEnv = { ...env, KB_APP_KEY: 'short-expiry-test' }
-    await worker.fetch(quote(), shortEnv)
+    await service.fetch(quote(), shortEnv)
     now += 30_000
-    await worker.fetch(quote(), shortEnv)
+    await service.fetch(quote(), shortEnv)
     assert.equal(authCalls, 1)
     now += 70_000
-    await worker.fetch(quote(), shortEnv)
+    await service.fetch(quote(), shortEnv)
     assert.equal(authCalls, 2)
   } finally {
     globalThis.fetch = fetchOriginal
@@ -93,7 +96,7 @@ test('the quote endpoint refuses unauthenticated requests before hitting KB API'
   const fetchOriginal = globalThis.fetch
   globalThis.fetch = async () => { throw Error('do not request KB') }
   try {
-    const result = await worker.fetch(quote('005930', 'invalid'), env)
+    const result = await worker.fetch(quote(), env)
     assert.equal(result.status, 401)
   } finally { globalThis.fetch = fetchOriginal }
 })
@@ -111,7 +114,7 @@ test('a transient KB authentication transport failure retries once without expos
  }
  try{
    const isolatedEnv={...env,KB_APP_KEY:'retry-key'}
-   const res=await worker.fetch(quote(),isolatedEnv)
+   const res=await service.fetch(quote(),isolatedEnv)
    assert.equal(res.status,200)
    assert.equal(authCalls,2)
  }finally{globalThis.fetch=previous}
@@ -129,7 +132,7 @@ test('a KB-issued authentication rejection is not retried',async()=>{
  }
  try{
    const rejectedEnv={...env,KB_APP_KEY:'rejected-token-key'}
-   const res=await worker.fetch(quote(),rejectedEnv)
+   const res=await service.fetch(quote(),rejectedEnv)
    assert.equal(res.status,502)
    assert.equal(authCalls,1)
  }finally{globalThis.fetch=previous}
@@ -149,7 +152,7 @@ test('an HTML 522 during OAuth is retried once and concurrent readers share reco
  }
  try{
   const isolated={...env,KB_APP_KEY:'oauth-html-522'}
-  const replies=await Promise.all([worker.fetch(quote(),isolated),worker.fetch(quote('035720'),isolated)])
+  const replies=await Promise.all([service.fetch(quote(),isolated),service.fetch(quote('035720'),isolated)])
   assert.ok(replies.every(reply=>reply.status===200))
   assert.equal(authCalls,2)
   assert.equal(quotes,2)

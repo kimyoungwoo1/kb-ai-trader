@@ -141,3 +141,8 @@ CREATE TABLE IF NOT EXISTS kb_oauth_issue_log (id INTEGER PRIMARY KEY CHECK(id=1
 CREATE TABLE IF NOT EXISTS live_market_scan (id INTEGER PRIMARY KEY CHECK(id=1), cycle_slot INTEGER NOT NULL DEFAULT -1, busy_until INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, state_json TEXT NOT NULL);
 -- Stocks the live rules could buy at all, rebuilt outside market hours.
 CREATE TABLE IF NOT EXISTS live_universe (id INTEGER PRIMARY KEY CHECK(id=1), busy_until INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, state_json TEXT NOT NULL);
+
+-- Dashboard sign-in. The authenticator secret is encrypted; the recovery code and sessions are hashes.
+CREATE TABLE IF NOT EXISTS login_mfa (id INTEGER PRIMARY KEY CHECK(id=1), secret TEXT, pending TEXT, pending_at INTEGER NOT NULL DEFAULT 0, recovery_hash TEXT, last_step INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS login_sessions (token_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS login_attempts (key TEXT PRIMARY KEY, started_at INTEGER NOT NULL, tries INTEGER NOT NULL);

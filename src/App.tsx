@@ -1,7 +1,9 @@
 import { BUILD_LABEL } from './buildInfo'
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import './styles.css'
+import { onSessionExpired, postApi, sendApi } from './api'
 import { generateTradeSignals } from './tradeSignals'
+import Login from './Login'
 import NotificationCenter from './NotificationCenter'
 import LiveTrial from './LiveTrial'
 import ManualLimitOrder from './ManualLimitOrder'
@@ -30,12 +32,10 @@ function getInvestorDays(stock: MarketStock): InvestorDay[] {
 }
 type Disclosure = { company: string; stock_code: string; title: string; date: string; receipt_no: string; reporter: string; remark: string; link: string; listed: boolean; priority?: string; matched?: boolean }
 const SIGNAL_MAX_POSITION_WON = 200000
-const API = 'https://kb-ai-trader.ksmsy1.workers.dev'
 
 export default function App() {
-  const [password, setPassword] = useState('')
   const [token, setToken] = useState(() => sessionStorage.getItem('kb-trader-session') || '')
-  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
   const [holdings, setHoldings] = useState<Holding[]>([])
   const [accountSummary, setAccountSummary] = useState<AccountSummary | null>(null)
   const [deposit, setDeposit] = useState<Record<string, unknown> | null>(null)
@@ -68,14 +68,10 @@ export default function App() {
   const [disclosureMessage, setDisclosureMessage] = useState('공시 조회 전 · OpenDART 무료 인증키 필요')
   const [watchlistText, setWatchlistText] = useState(() => localStorage.getItem('kb-trader-watchlist') || '')
   const [activePage, setActivePage] = useState<'dashboard' | 'news' | 'notifications' | 'live' | 'manual' | 'holdings'>(() => new URLSearchParams(window.location.search).get('page') === 'notifications' ? 'notifications' : 'dashboard')
-  async function login(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault(); setError('')
-    try {
-      const response = await fetch(API + '/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password }) })
-      const result = await response.json()
-      if (!response.ok || !result.success) { setError(result.message || '로그인 실패'); return }
-      sessionStorage.setItem('kb-trader-session', result.token); setToken(result.token); setPassword('')
-    } catch { setError('서버에 연결하지 못했습니다.') }
+  const startSession = (next: string) => {
+    sessionStorage.setItem('kb-trader-session', next)
+    setNotice('')
+    setToken(next)
   }
 
   function refresh(): Promise<void> {
@@ -109,25 +105,16 @@ export default function App() {
     setDepositMessage('예수금 조회 중...')
     // Do not expose API tokens, account identifiers, or raw response bodies.
     const failures: string[] = []
-    let sessionExpired = false
     let batchFailure = ''
     // One shared refresh for every menu. The Worker returns each KB read independently.
     // No live-order execution uses these browser values.
-    const accountBatch = fetch(API + '/api/kb/account-batch', {
-      method: 'POST',
-      headers: { Authorization: 'Bearer ' + token },
-      signal: AbortSignal.timeout(35_000),
-    }).catch(() => null).then(async response => {
+    const accountBatch = sendApi(token, '/api/kb/account-batch', {}, { timeoutMs: 35_000 }).catch(() => null).then(async response => {
       if (response?.status === 401) return { expired: true }
       if (!response || [500, 502, 503, 504, 522, 524].includes(response.status)) {
         batchFailure = response ? '계좌 일괄 조회 HTTP ' + response.status : '계좌 일괄 조회 연결 실패 또는 시간 초과'
         await response?.body?.cancel().catch(() => {})
         // A single read-only valuation also provides holdings when KB returns rows.
-        const valuation = await fetch(API + '/api/kb/valuation', {
-          method: 'POST',
-          headers: { Authorization: 'Bearer ' + token },
-          signal: AbortSignal.timeout(15_000),
-        })
+        const valuation = await sendApi(token, '/api/kb/valuation', {}, { timeoutMs: 15_000 })
         if (valuation.status === 401) return { expired: true }
         const data = await valuation.json().catch(() => null)
         return { results: { valuation: { ...data,
@@ -144,11 +131,8 @@ export default function App() {
     const requestAccount = async (endpoint: 'holdings' | 'valuation' | 'deposit', label: string): Promise<any | null> => {
       try {
         const batch = await accountBatch
-        if (batch.expired) {
-          sessionExpired = true
-          failures.push(label + ': 로그인 세션 만료 (HTTP 401)')
-          return null
-        }
+        // The shared 401 handler has already ended this session.
+        if (batch.expired) return null
         const result = batch.results?.[endpoint]
         if (!result || result.success !== true) {
           const reason = String(result?.message || (batchFailure ? '개별 조회 미실행' : 'API 조회 실패')).slice(0, 180)
@@ -192,67 +176,57 @@ export default function App() {
         }
       }
 
-      if (!sessionExpired) {
-        const valuationResult = await requestAccount('valuation', '계좌 평가')
-        if (session !== accountSessionRef.current) return
-        if (valuationResult) {
-          checkedAt.valuation = valuationResult.checked_at
-          const valuationBody = valuationResult.data?.dataBody || {}
-          const valuationHeader = valuationResult.data?.dataHeader || {}
-          const summarySource = { ...valuationHeader, ...valuationBody }
-          const numericField = (value: unknown) => Number(String(value ?? '0').replace(/,/g, '')) || 0
-          setAccountSummary({
-            purchaseAmount: numericField(summarySource.byng_amt_sum),
-            valuationAmount: numericField(summarySource.val_amt_sum),
-            profitLoss: numericField(summarySource.val_pl_sum),
-            yieldRate: numericField(summarySource.val_yld_sum),
-          })
-          const valuationRows = valuationBody.Record1
-          if (!valuationResult.stale && Array.isArray(valuationRows) && valuationRows.length) {
-            const valuationHoldings = valuationRows.map((row: any) => ({
-              name: row.is_nm || '종목명 없음',
-              code: normalizeHoldingCode(row.is_cd),
-              quantity: holdingNumber(row.hld_q) ?? holdingNumber(row.ec_q) ?? 0,
-              orderable: holdingNumber(row.ordr_psbl_q) ?? 0,
-              averagePrice: holdingNumber(row.byng_avr_prc),
-              currentPrice: holdingNumber(row.now_prc),
-              valuation: holdingNumber(row.val_amt),
-              profitLoss: holdingNumber(row.val_pl),
-              yieldRate: holdingNumber(row.val_yld),
-              pricedAt: valuationResult.checked_at,
+      const valuationResult = await requestAccount('valuation', '계좌 평가')
+      if (session !== accountSessionRef.current) return
+      if (valuationResult) {
+        checkedAt.valuation = valuationResult.checked_at
+        const valuationBody = valuationResult.data?.dataBody || {}
+        const valuationHeader = valuationResult.data?.dataHeader || {}
+        const summarySource = { ...valuationHeader, ...valuationBody }
+        const numericField = (value: unknown) => Number(String(value ?? '0').replace(/,/g, '')) || 0
+        setAccountSummary({
+          purchaseAmount: numericField(summarySource.byng_amt_sum),
+          valuationAmount: numericField(summarySource.val_amt_sum),
+          profitLoss: numericField(summarySource.val_pl_sum),
+          yieldRate: numericField(summarySource.val_yld_sum),
+        })
+        const valuationRows = valuationBody.Record1
+        if (!valuationResult.stale && Array.isArray(valuationRows) && valuationRows.length) {
+          const valuationHoldings = valuationRows.map((row: any) => ({
+            name: row.is_nm || '종목명 없음',
+            code: normalizeHoldingCode(row.is_cd),
+            quantity: holdingNumber(row.hld_q) ?? holdingNumber(row.ec_q) ?? 0,
+            orderable: holdingNumber(row.ordr_psbl_q) ?? 0,
+            averagePrice: holdingNumber(row.byng_avr_prc),
+            currentPrice: holdingNumber(row.now_prc),
+            valuation: holdingNumber(row.val_amt),
+            profitLoss: holdingNumber(row.val_pl),
+            yieldRate: holdingNumber(row.val_yld),
+            pricedAt: valuationResult.checked_at,
+          }))
+          if (Array.isArray(holdingsResult?.data?.dataBody?.Record1)) {
+            setHoldings(previous => previous.map(holding => {
+              const valuation = valuationHoldings.find((row: {code: string}) => row.code === holding.code)
+              return valuation ? { ...valuation, ...holding } : holding
             }))
-            if (Array.isArray(holdingsResult?.data?.dataBody?.Record1)) {
-              setHoldings(previous => previous.map(holding => {
-                const valuation = valuationHoldings.find((row: {code: string}) => row.code === holding.code)
-                return valuation ? { ...valuation, ...holding } : holding
-              }))
-            } else if (!checkedAt.holdings) {
-              checkedAt.holdings = valuationResult.checked_at
-              setHoldings(valuationHoldings)
-              failures.push('보유 종목: 계좌 평가 응답 기준 ' + displayTime(valuationResult.checked_at))
-            }
+          } else if (!checkedAt.holdings) {
+            checkedAt.holdings = valuationResult.checked_at
+            setHoldings(valuationHoldings)
+            failures.push('보유 종목: 계좌 평가 응답 기준 ' + displayTime(valuationResult.checked_at))
           }
         }
       }
 
-      if (!sessionExpired) {
-        const depositResult = await requestAccount('deposit', '예수금')
-        if (session !== accountSessionRef.current) return
-        if (depositResult) {
-          checkedAt.deposit = depositResult.checked_at
-          setDeposit(depositResult.data?.dataBody || {})
-        }
-        setDepositMessage(depositResult && !depositResult.stale
-          ? '예수금 조회 성공 · ' + displayTime(depositResult.checked_at)
-          : failures.find(item => item.startsWith('예수금:')) ||
-            [batchFailure || '예수금 조회 실패', checkedAt.deposit && '마지막 성공값 ' + displayTime(checkedAt.deposit)].filter(Boolean).join(' · '))
-
+      const depositResult = await requestAccount('deposit', '예수금')
+      if (session !== accountSessionRef.current) return
+      if (depositResult) {
+        checkedAt.deposit = depositResult.checked_at
+        setDeposit(depositResult.data?.dataBody || {})
       }
-      if (sessionExpired) {
-        logout()
-        setError('세션이 만료되었습니다. 다시 로그인해 주세요.')
-        return
-      }
+      setDepositMessage(depositResult && !depositResult.stale
+        ? '예수금 조회 성공 · ' + displayTime(depositResult.checked_at)
+        : failures.find(item => item.startsWith('예수금:')) ||
+          [batchFailure || '예수금 조회 실패', checkedAt.deposit && '마지막 성공값 ' + displayTime(checkedAt.deposit)].filter(Boolean).join(' · '))
       const times = ([['holdings', '보유 종목'], ['valuation', '계좌 평가']] as const)
         .filter(([item]) => checkedAt[item])
         .map(([item, label]) => label + ' ' + displayTime(checkedAt[item]!))
@@ -271,14 +245,8 @@ export default function App() {
   async function runAiAnalysis() {
     setAiLoading(true); setAiMessage('Cloudflare AI와 Gemini가 동일한 계좌 데이터를 동시에 분석하고 있습니다.'); setCloudflareAnalysis(''); setGeminiAnalysis('')
     try {
-      const response = await fetch(API + '/api/ai/compare', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-        body: JSON.stringify({ holdings, accountSummary, marketData: marketStocks.map(stock => ({ code: stock.code, name: stock.name, price: stock.price, changeRate: stock.changeRate, volume: stock.volume, investorDays: getInvestorDays(stock) })) }),
-      })
-      const result = await response.json()
-      if (response.status === 401) { logout(); setError('세션이 만료되었습니다. 다시 로그인해 주세요.'); return }
-      if (!response.ok || !result.success) { setAiMessage(result.message || 'AI 분석에 실패했습니다.'); return }
+      const { ok, data: result } = await postApi(token, '/api/ai/compare', { holdings, accountSummary, marketData: marketStocks.map(stock => ({ code: stock.code, name: stock.name, price: stock.price, changeRate: stock.changeRate, volume: stock.volume, investorDays: getInvestorDays(stock) })) })
+      if (!ok) { setAiMessage(result.message || 'AI 분석에 실패했습니다.'); return }
       const cloud = result.results?.cloudflare
       const gemini = result.results?.gemini
       setCloudflareAnalysis(cloud?.analysis || 'Cloudflare AI 결과가 없습니다.')
@@ -296,14 +264,9 @@ export default function App() {
     try {
       let disclosureRows: Disclosure[] = []
       try {
-        const disclosureResponse = await fetch(API + '/api/market/disclosures', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-          body: JSON.stringify({}),
-        })
-        const disclosureResult = await disclosureResponse.json()
-        if (disclosureResponse.status === 401) { logout(); setError('세션이 만료되었습니다. 다시 로그인해 주세요.'); return }
-        if (disclosureResponse.ok && disclosureResult.success) {
+        const { ok, status, data: disclosureResult } = await postApi(token, '/api/market/disclosures')
+        if (status === 401) return
+        if (ok) {
           disclosureRows = disclosureResult.disclosures || []
           setDisclosures(disclosureRows)
           setDisclosureMessage((disclosureResult.message || '공시 조회 완료') + ' · ' + disclosureResult.date_range + ' · 전체 ' + (disclosureResult.total_count || 0) + '건 · ' + new Date(disclosureResult.checked_at).toLocaleString('ko-KR'))
@@ -314,14 +277,8 @@ export default function App() {
         setDisclosureMessage('시장 브리핑용 DART 공시 조회에 실패했습니다.')
       }
       const watchlist = watchlistText.split(/[，,\n;]/).map(item => item.trim()).filter(Boolean).slice(0, 30)
-      const response = await fetch(API + '/api/market/research', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-        body: JSON.stringify({ holdings, watchlist, disclosures: disclosureRows }),
-      })
-      const result = await response.json()
-      if (response.status === 401) { logout(); setError('세션이 만료되었습니다. 다시 로그인해 주세요.'); return }
-      if (!response.ok || !result.success) { setNewsMessage(result.message || '시장 뉴스 조회에 실패했습니다.'); return }
+      const { ok, data: result } = await postApi(token, '/api/market/research', { holdings, watchlist, disclosures: disclosureRows })
+      if (!ok) { setNewsMessage(result.message || '시장 뉴스 조회에 실패했습니다.'); return }
       setNews(result.articles || [])
       setMarketAnalysis(result.market_analysis || '')
       if (Array.isArray(result.priority_disclosures)) setDisclosures(result.priority_disclosures)
@@ -346,14 +303,9 @@ export default function App() {
           continue
         }
         if (!item.name || item.name.length < 2) continue
-        const searchResponse = await fetch(API + '/api/kb/search-stocks', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-          body: JSON.stringify({ query: item.name }),
-        })
-        const searchResult = await searchResponse.json()
+        const { ok, data: searchResult } = await postApi(token, '/api/kb/search-stocks', { query: item.name })
         const match = searchResult?.stocks?.[0]
-        if (searchResponse.ok && searchResult.success && match?.code && !stocks.some(stock => stock.code === match.code)) {
+        if (ok && match?.code && !stocks.some(stock => stock.code === match.code)) {
           stocks.push({ code: match.code, name: match.name || item.name })
         }
       }
@@ -362,14 +314,8 @@ export default function App() {
         setMarketDataMessage('조회할 종목이 없습니다. 관심 종목에 종목명 또는 6자리 코드를 입력하거나 계좌 보유 종목을 불러와 주세요.')
         return
       }
-      const response = await fetch(API + '/api/market/investor-flow', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-        body: JSON.stringify({ stocks }),
-      })
-      const result = await response.json()
-      if (response.status === 401) { logout(); setError('세션이 만료되었습니다. 다시 로그인해 주세요.'); return }
-      if (!response.ok || !result.success) {
+      const { ok, data: result } = await postApi(token, '/api/market/investor-flow', { stocks })
+      if (!ok) {
         setMarketDataMessage(result.message || '시장 데이터 수집에 실패했습니다.')
         return
       }
@@ -388,14 +334,8 @@ export default function App() {
     setDisclosureLoading(true)
     setDisclosureMessage('최근 3일간의 전자공시를 조회하고 있습니다.')
     try {
-      const response = await fetch(API + '/api/market/disclosures', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-        body: JSON.stringify({}),
-      })
-      const result = await response.json()
-      if (response.status === 401) { logout(); setError('세션이 만료되었습니다. 다시 로그인해 주세요.'); return }
-      if (!response.ok || !result.success) {
+      const { ok, data: result } = await postApi(token, '/api/market/disclosures')
+      if (!ok) {
         setDisclosureMessage((result.message || '공시 조회에 실패했습니다.') + (result.error_type ? ' · 오류 유형: ' + result.error_type : '') + (result.cause_type ? ' · 원인: ' + result.cause_type : '') + (result.cause_code ? ' · 코드: ' + result.cause_code : '') + (result.stage ? ' · 단계: ' + result.stage : '') + (result.error_detail ? ' · 오류 상세: ' + result.error_detail : '') + (result.redirect_status ? ' · 리다이렉트 HTTP: ' + result.redirect_status : '') + (result.redirect_host ? ' · 이동 호스트: ' + result.redirect_host : '') + (result.redirect_path ? ' · 이동 경로: ' + result.redirect_path : '') + (result.redirect_count !== undefined ? ' · 이동 횟수: ' + result.redirect_count : '') + (result.public_host_ok !== undefined ? ' · 일반 외부 연결: ' + (result.public_host_ok ? '정상' : '실패') : '') + (result.public_host_status ? ' · 외부 응답: ' + result.public_host_status : ''))
         return
       }
@@ -406,8 +346,19 @@ export default function App() {
   }
 
   useEffect(() => { if (token) refresh() }, [token])
+  useEffect(() => onSessionExpired(refused => {
+    if (refused !== sessionStorage.getItem('kb-trader-session')) return
+    endSession()
+    setNotice('로그인이 만료되었습니다. 다시 로그인해 주세요. 자동매매와 손절 감시는 계속됩니다.')
+  }), [])
 
   function logout() {
+    // The screen signs out at once; an unreachable server still drops the session when it expires.
+    void sendApi(token, '/api/auth/logout', {}, { timeoutMs: 15_000 }).catch(() => {})
+    endSession()
+  }
+
+  function endSession() {
     sessionStorage.removeItem('kb-trader-session')
     accountPendingRef.current = null
     accountNextRefreshRef.current = 0
@@ -420,7 +371,7 @@ export default function App() {
     setAccountSummary(null)
   }
 
-  if (!token) return <main className="login-page"><form className="login-card" onSubmit={login}><div className="brand-mark">KB</div><h1>KB AI TRADER</h1><p>대시보드 비밀번호로 로그인하세요.</p><input type="password" value={password} onChange={event => setPassword(event.target.value)} placeholder="대시보드 비밀번호" required /><button type="submit">로그인</button>{error && <p className="error">{error}</p>}</form></main>
+  if (!token) return <Login notice={notice} onLogin={startSession} />
 
   const holdingsPanel = <section className="panel holdings-panel"><div className="panel-heading"><div><h3>보유 종목</h3><span>POSITIONS</span></div></div><div className="table-wrap"><table className="paper-table holdings-table"><thead><tr><th>종목명</th><th>종목코드</th><th>보유 수량</th><th>매도 가능 수량</th><th>평균 매입가</th><th>현재가</th><th>평가금액</th><th>평가손익</th><th>수익률</th></tr></thead><tbody>{holdings.length ? holdings.map(item => <tr key={item.code}><td>{item.name}</td><td data-label="종목코드">{item.code}</td><td data-label="보유 수량">{item.quantity.toLocaleString()}주{item.unsettled ? ' (결제 전 포함)' : ''}</td><td data-label="매도 가능 수량">{item.orderable.toLocaleString()}주</td><td data-label="평균 매입가">{item.averagePrice ? item.averagePrice.toLocaleString() + '원' : '-'}</td><td data-label="현재가">{item.currentPrice ? item.currentPrice.toLocaleString() + '원' : '-'}</td><td data-label="평가금액">{item.valuation ? item.valuation.toLocaleString() + '원' : '-'}</td><td data-label="평가손익">{item.profitLoss !== undefined ? item.profitLoss.toLocaleString() + '원' : '-'}</td><td data-label="수익률">{item.yieldRate !== undefined ? item.yieldRate.toFixed(2) + '%' : '-'}</td></tr>) : <tr><td colSpan={9} className="empty-row"><div><b>{message}</b><span>조회 결과가 여기에 표시됩니다.</span></div></td></tr>}</tbody></table></div></section>
 
