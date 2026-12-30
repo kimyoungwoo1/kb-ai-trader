@@ -28,7 +28,7 @@ export async function runMonitoredScan(db:Db|undefined,post:Post,liveEnabled:boo
   result='error'
   message='보유 종목 매도 감시 실패 '+exits.failed+'건'+(exits.reason?' ('+exits.reason.replace(/[()]/g,'')+')':'')+' · '+message
  }else if(exits.held>0){
-  if(result==='idle')result='watched'
+  if(result==='idle'||result==='stopped')result='watched'
   message='보유 '+exits.held+'종목 매도 감시 정상 · '+message
  }
  try{

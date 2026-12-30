@@ -172,6 +172,28 @@ test('nothing is scanned outside market hours or while live trading is locked',a
  assert.equal(market.calls.length,0)
  assert.equal(db.runs()[0].result,'stopped')
 })
+test('no scan runs while no buy could go out, and scanning resumes once one can',async ctx=>{
+ useClock(ctx,start)
+ const cheap=[2000,2000,2000]
+ for(const [reason,day,prices,state] of [['매수 시도 횟수','2026-12-23',cheap,'REJECTED'],['보유 종목 수','2026-12-22',cheap,'FILLED'],['매수 한도','2026-12-22',[50000],'FILLED']]){
+  const db=makeDb(),market=replies(),filled=state==='FILLED'?1:0
+  const add=(id,code,side,at,price,row=state)=>db.sql.prepare("INSERT INTO live_order_journal(id,trading_day,code,side,quantity,limit_price,reserved_won,state,broker_order_id,filled_quantity,created_at,updated_at) VALUES(?,?,?,?,1,?,?,?,?,?,?,?)")
+   .run(id,day,code,side,price,side==='BUY'?price:0,row,id,row==='FILLED'?1:0,at,at)
+  prices.forEach((price,index)=>add('buy-'+index,'00000'+index,'BUY',day+'T00:10:00.000Z',price))
+  await runMonitoredScan(db,market.post,true,{held:filled,failed:0},start)
+  assert.equal(market.calls.length,0,reason)
+  const [run]=db.runs()
+  assert.equal(run.result,filled?'watched':'stopped');assert.match(run.message,new RegExp(reason+'.*매수 후보 검사 쉼$'))
+  const health=(await (await liveTrialApi(db,{action:'status'},{})).json()).progress.health
+  assert.match(health.buyBlock,new RegExp(reason));assert.ok(health.restedAt);assert.equal(health.problem,null)
+  if(!filled)continue
+  // A sale that is still open does not rest the scan, and a filled one ends the block.
+  add('sell','000000','SELL',day+'T00:20:00.000Z',prices[0],'ACCEPTED')
+  assert.equal((await runMarketScan(db,market.post,at(5))).result,'scanned')
+  db.sql.exec("UPDATE live_order_journal SET state='FILLED',filled_quantity=1 WHERE id='sell'")
+  assert.equal((await runMarketScan(db,market.post,at(10))).result,'scanned')
+ }
+})
 test('the monitor records exit checks and marks unverified holdings as an error',async ctx=>{
  useClock(ctx,start)
  const db=makeDb(),market=replies()
@@ -249,5 +271,5 @@ test('the status reply counts only today and reports the latest problem',async c
  add(-1440,'error','어제 오류');add(0,'scanned','정상');add(1,'idle','대기');add(5,'scan_partial','시세 보류');add(6,'scanned','정상');add(7,'idle','대기')
  const {progress}=await (await liveTrialApi(db,{action:'status'})).json()
  assert.deepEqual(progress.health,{lastRunAt:at(7).toISOString(),lastCompleteAt:at(6).toISOString(),rounds:2,completed:2,exit:null,problem:{message:'시세 보류',at:at(5).toISOString()},
-  causes:[{label:'기타',count:1}],report:null,buyBlock:null})
+  causes:[{label:'기타',count:1}],report:null,buyBlock:null,restedAt:null})
 })

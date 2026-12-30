@@ -10,6 +10,8 @@ export type ScanHealth={
  causes:{label:string;count:number}[];problem:{message:string;at:string}|null;report:ScanReport|null;buyBlock:string|null
  /** Latest stop-loss check. misses: how many checks in a row could not read a price. Null without holdings. */
  exit?:{misses:number;at:string;detail:string|null}|null
+ /** Latest run that skipped the scan because no buy could go out. */
+ restedAt?:string|null
 }
 export type TokenLog={issuedAt:string|null;failures:number;failedAt:string|null;reason:string|null}
 export type CurrentCheck={label:string;tone:'good'|'warn'|'info';state:string;detail:string;at:string|null}
@@ -19,6 +21,9 @@ export type Verdict={tone:'good'|'info'|'warn'|'muted';title:string;detail:strin
 const RUN_STALE_MS=5*60_000
 const SCAN_STALE_MS=12*60_000
 const ago=(ms:number)=>ms<60_000?'방금':Math.floor(ms/60_000)+'분 전'
+
+/** The latest scan was skipped on purpose, so an older failure or a missing scan is no problem. */
+const rested=({restedAt,lastCompleteAt,problem}:ScanHealth)=>!!restedAt&&restedAt>(lastCompleteAt??'')&&restedAt>(problem?.at??'')
 
 /** One plain answer to "is automatic trading really running?". Never used for trading. */
 export function scanVerdict(health:ScanHealth|null|undefined,enabled:boolean,armed:boolean,now=new Date()):Verdict{
@@ -33,6 +38,10 @@ export function scanVerdict(health:ScanHealth|null|undefined,enabled:boolean,arm
  if(health.exit?.misses)return health.exit.misses===1
   ?{tone:'info',title:'작동 중 · 보유 종목 가격을 다시 확인하는 중',detail:'방금 가격을 읽지 못했습니다. 1분 뒤 다시 확인합니다.'}
   :{tone:'warn',title:'보유 종목 매도 감시 '+health.exit.misses+'번 연속 실패',detail:'지금은 자동 손절·익절을 판단하지 못합니다. M-able에서 직접 확인해 주세요.'}
+ if(rested(health)){
+  if(health.buyBlock)return {tone:'info',title:'정상 작동 중 · 새 매수는 멈춤',detail:health.buyBlock+' · 다시 살 수 있을 때까지 매수 후보 검사를 쉽니다.'}
+  if(age(health.restedAt!)<=SCAN_STALE_MS)return {tone:'info',title:'작동 중 · 다음 검사 대기',detail:'매수 후보 검사는 5분마다 시작됩니다.'}
+ }
  const report=health.report,problem=health.problem
  // A newer hold or failure means the latest attempt cannot lead to a buy.
  if(problem&&(!health.lastCompleteAt||problem.at>health.lastCompleteAt)){
@@ -69,7 +78,8 @@ export function currentChecks(health:ScanHealth,token:TokenLog|null|undefined,no
   !exit?{label:'보유 종목 매도 감시',tone:'info',state:'대상 없음',detail:'자동매매로 산 보유 종목이 없습니다',at:null}
    :exit.misses?{label:'보유 종목 매도 감시',tone:'warn',state:exit.misses+'번 연속 실패',detail:exit.detail??'가격 확인 실패 · 1분 뒤 다시 확인',at:exit.at}
    :{label:'보유 종목 매도 감시',tone:'good',state:'정상',detail:'1분마다 가격 확인',at:exit.at},
-  fresh?{label:'매수 후보 검사',tone:'good',state:'정상',detail:'5분마다 검사',at:lastCompleteAt}
+  rested(health)&&health.buyBlock?{label:'매수 후보 검사',tone:'info',state:'쉬는 중',detail:health.buyBlock,at:health.restedAt!}
+   :fresh?{label:'매수 후보 검사',tone:'good',state:'정상',detail:'5분마다 검사',at:lastCompleteAt}
    :{label:'매수 후보 검사',tone:problem?'warn':'info',state:problem?'완료되지 않음':'첫 검사 대기',detail:problem?.message??'5분마다 검사',at:lastCompleteAt??problem?.at??null},
  ]
 }

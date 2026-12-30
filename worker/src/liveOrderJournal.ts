@@ -1,4 +1,4 @@
-import {LIVE_BUY_LIMIT_LABEL,LIVE_BUY_LIMIT_WON,LIVE_DAILY_BUYS} from '../../src/livePilotLimits'
+import {LIVE_BUY_LIMIT_LABEL,LIVE_BUY_LIMIT_WON,LIVE_DAILY_BUYS,LIVE_MAX_POSITIONS} from '../../src/livePilotLimits'
 /**
  * Real order safety journal — preparation only.
  * State validation only: no broker HTTP requests belong in this module. An acknowledged order,
@@ -76,6 +76,14 @@ export const blockingSellSql="side='SELL' AND state NOT IN ('REJECTED','CANCELED
 // Automatic: every attempt today, capped at LIVE_DAILY_BUYS. Manual: unreviewed
 // failures, plus today's fills once they reach the limit, so any count blocks.
 export const dailyBuysBlocked=(count:number,manual:boolean)=>count>=(manual?1:LIVE_DAILY_BUYS)
+/** Why no automatic buy can go out now. An order in progress can settle within a minute, so that reason is not lasting. */
+export function automaticBuyBlock(journal:{dailyBuys:number;active:number;symbols:number;principal:number}):{reason:string;lasting:boolean}|null{
+ if(dailyBuysBlocked(journal.dailyBuys,false))return {reason:'오늘 매수 시도 횟수를 모두 사용',lasting:true}
+ if(journal.active>0)return {reason:'처리 중인 주문이 있어 결과 확인 대기',lasting:false}
+ if(journal.symbols>=LIVE_MAX_POSITIONS)return {reason:'동시 보유 종목 수가 가득 참',lasting:true}
+ if(journal.principal>=LIVE_BUY_LIMIT_WON)return {reason:'매수 한도를 모두 사용',lasting:true}
+ return null
+}
 export async function readLiveBuyJournalSummary(db:any,day:string,manual=false){
  const daily=manual
   ? "SELECT CASE WHEN COUNT(*)>="+MAX_MANUAL_BUY_FAILURES+" THEN COUNT(*) ELSE COALESCE(SUM(CASE WHEN retry_exempt=0 THEN 1 ELSE 0 END),0) END+("+

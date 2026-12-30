@@ -5,7 +5,7 @@ import {readLiveScan,readScanReport} from './marketScan'
 import {summarizeRuns,type ScanRun} from './scanReport'
 import {readUniverseStatus} from './liveUniverse'
 import {stockNames} from './liveOrderNotices'
-import {dailyBuysBlocked,readLiveBuyJournalSummary} from './liveOrderJournal'
+import {automaticBuyBlock,readLiveBuyJournalSummary} from './liveOrderJournal'
 import {LIVE_BUY_LIMIT_LABEL,LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS,LIVE_BUY_CONFIRMATION,liveBuyRequiredCash} from '../../src/livePilotLimits'
 import { getLiveGate, disarmLiveTrading, armLiveTrading, submitManualLimitBuy, diagnoseManualBuy, diagnoseAutoBuy, resolveMissingLiveOrder, recoverMissingLiveOrder, closeManualPosition, type LiveEnv } from './liveExecution'
 import { lookupKbOrder, listKbRecentOrders, listKbRecentOrdersForView } from './kbOrderContract'
@@ -228,10 +228,7 @@ async function readScanHealth(db:Db,now=new Date()){
     ])
     return {
       ...summarizeRuns((runs.results??[]) as ScanRun[]),report,
-      buyBlock:dailyBuysBlocked(journal.dailyBuys,false)?'오늘 매수 시도 횟수를 모두 사용':
-        journal.active>0?'처리 중인 주문이 있어 결과 확인 대기':
-        journal.symbols>=LIVE_MAX_POSITIONS?'동시 보유 종목 수가 가득 참':
-        journal.principal>=LIVE_BUY_LIMIT_WON?'매수 한도를 모두 사용':null,
+      buyBlock:automaticBuyBlock(journal)?.reason??null,
     }
   }catch{return null}
 }

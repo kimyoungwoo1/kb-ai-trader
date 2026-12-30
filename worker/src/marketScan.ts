@@ -1,9 +1,10 @@
 import {generateTradeSignals} from '../../src/tradeSignals'
 import {applyCatalystGate,type CatalystSnapshot} from '../../src/marketCatalysts'
-import {isKrxRegularSession as marketOpen} from '../../src/marketSession'
+import {isKrxRegularSession as marketOpen,kstTradingDay} from '../../src/marketSession'
 import {liveCandidates,type Pending} from './liveCandidates'
 import type {ScanReport} from '../../src/liveHealth'
-import {buildScanReport} from './scanReport'
+import {buildScanReport,SCAN_RESTING} from './scanReport'
+import {automaticBuyBlock,readLiveBuyJournalSummary} from './liveOrderJournal'
 import {pickUniverse,readLiveUniverse} from './liveUniverse'
 import {LIVE_BUY_LIMIT_WON,liveBuyRequiredCash} from '../../src/livePilotLimits'
 
@@ -119,6 +120,10 @@ export async function runMarketScan(db:Db|undefined,post:Post,date=new Date()):P
   return {result:'kb_cooldown',message:'KB 재조회 대기',scanned:0}
  if(state.retryAfterSlot===undefined&&slot%SCAN_EVERY_MINUTES!==0)
   return {result:'idle',message:'다음 매수 후보 검사 대기',scanned:0}
+ // Candidates expire after three minutes, so finding some while no buy can go out only costs KB reads.
+ // An unreadable journal changes nothing here: every buy checks it again.
+ const block=await readLiveBuyJournalSummary(db,kstTradingDay(date)).then(automaticBuyBlock).catch(()=>null)
+ if(block?.lasting)return {result:'stopped',message:block.reason+SCAN_RESTING,scanned:0}
  // One conditional write reserves the scan across all Worker instances.
  const reserved=await db.prepare('UPDATE live_market_scan SET cycle_slot=?,busy_until=? WHERE id=1 AND cycle_slot=? AND busy_until<=?')
   .bind(slot,date.getTime()+LEASE_MS,row.cycle_slot,date.getTime()).run()
