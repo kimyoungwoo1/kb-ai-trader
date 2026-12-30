@@ -37,6 +37,20 @@ const exec = (program,args,dir=cwd) => {
   }
   return execFileSync(program,args,options)
 }
+// The runner writes TAP when its output is piped; keep only each failed test's name and first error line.
+const failedTests = output => {
+  const lines=String(output||'').split('\n')
+  const found=lines.flatMap((line,at)=>{
+    const failed=/^\s*not ok \d+ - (.+)$/.exec(line)
+    if(!failed)return []
+    const next=lines.findIndex((text,i)=>i>at&&/^\s*(?:not )?ok \d+ /.test(text))
+    const block=lines.slice(at+1,next<0?undefined:next)
+    const from=block.findIndex(text=>/^\s*error:/.test(text))
+    const why=from<0?'':block.slice(from,from+3).map(text=>text.trim()).join(' ')
+    return [(failed[1]+' · '+why).slice(0,400)]
+  })
+  return found.length?found.slice(0,20):['실패한 테스트 이름을 출력에서 찾지 못했습니다.']
+}
 const ensure = (ok,msg) => { if(!ok) throw Error(msg) }
 const parseJson = (value, label='CLI') => {
   const raw=String(value||'')
@@ -443,7 +457,12 @@ async function main(){
     console.log('○ D1 미설정: 실계좌 자동매매를 사용할 수 없습니다')
   }
   console.log('2/7 테스트 및 프런트엔드 빌드')
-  exec('node',['--experimental-strip-types','--test','tests/tradeSignals.test.mjs','tests/marketCatalysts.test.mjs', 'tests/kbOAuthReuse.test.mjs','tests/kbSharedToken.test.mjs','tests/kbOpeningWarmup.test.mjs','tests/kbAccountRead.test.mjs','tests/kbAccountBatch.test.mjs','tests/accountBatchRouting.test.mjs', 'tests/kbQuoteBatch.test.mjs', 'tests/notifications.test.mjs','tests/notificationPreferences.test.mjs','tests/deploySmoke.test.mjs','tests/liveTrial.test.mjs','tests/liveStrategy.test.mjs','tests/liveCandidates.test.mjs','tests/dailyRange.test.mjs','tests/marketScan.test.mjs','tests/liveUniverse.test.mjs','tests/deploymentStatus.test.mjs','tests/liveOrderJournal.test.mjs','tests/kbOrderContract.test.mjs','tests/kbOrderSubmit.test.mjs','tests/liveRiskPreflight.test.mjs','tests/liveTrialPreflight.test.mjs','tests/liveExecution.test.mjs','tests/liveRoundTrip.test.mjs','tests/liveManualClose.test.mjs','tests/livePilot50000.test.mjs','tests/liveCancel.test.mjs','tests/liveRecovery.test.mjs','tests/deployProbePolicy.test.mjs','tests/liveTrialUi.test.mjs','tests/kbRecentOrders.test.mjs','tests/liveHoldingsCrossCheck.test.mjs','tests/liveAccountView.test.mjs','tests/kbCancelProof.test.mjs','tests/liveReadiness.test.mjs','tests/deployOAuthDiagnostics.test.mjs','tests/kbSocketReadOnly.test.mjs','tests/kbTlsProofWorker.test.mjs','tests/kbPrivateEgress.test.mjs'])
+  try{
+    exec('node',['--experimental-strip-types','--test','tests/tradeSignals.test.mjs','tests/marketCatalysts.test.mjs', 'tests/kbOAuthReuse.test.mjs','tests/kbSharedToken.test.mjs','tests/kbOpeningWarmup.test.mjs','tests/kbAccountRead.test.mjs','tests/kbAccountBatch.test.mjs','tests/accountBatchRouting.test.mjs', 'tests/kbQuoteBatch.test.mjs', 'tests/notifications.test.mjs','tests/notificationPreferences.test.mjs','tests/deploySmoke.test.mjs','tests/liveTrial.test.mjs','tests/liveStrategy.test.mjs','tests/liveCandidates.test.mjs','tests/dailyRange.test.mjs','tests/marketScan.test.mjs','tests/liveUniverse.test.mjs','tests/deploymentStatus.test.mjs','tests/liveOrderJournal.test.mjs','tests/kbOrderContract.test.mjs','tests/kbOrderSubmit.test.mjs','tests/liveRiskPreflight.test.mjs','tests/liveTrialPreflight.test.mjs','tests/liveExecution.test.mjs','tests/liveRoundTrip.test.mjs','tests/liveManualClose.test.mjs','tests/livePilot50000.test.mjs','tests/liveCancel.test.mjs','tests/liveRecovery.test.mjs','tests/deployProbePolicy.test.mjs','tests/liveTrialUi.test.mjs','tests/kbRecentOrders.test.mjs','tests/liveHoldingsCrossCheck.test.mjs','tests/liveAccountView.test.mjs','tests/kbCancelProof.test.mjs','tests/liveReadiness.test.mjs','tests/deployOAuthDiagnostics.test.mjs','tests/kbSocketReadOnly.test.mjs','tests/kbTlsProofWorker.test.mjs','tests/kbPrivateEgress.test.mjs'])
+  }catch(error){
+    for(const text of failedTests(error?.stdout))console.error('✗ '+text)
+    throw Error('배포 전 테스트 실패 · 운영 전환 없음')
+  }
   // Shown in the dashboard header so the user can tell which release is live.
   try{
     const [sha,subject]=exec('git',['log','-1','--format=%h%n%s']).trim().split('\n')
