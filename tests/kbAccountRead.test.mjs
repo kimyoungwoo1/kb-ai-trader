@@ -61,6 +61,8 @@ test('upstream 401 is never retried and non-JSON body is not exposed',async()=>{
 
 const holdingsUrl = 'https://developer.kbsec.com:32484/api/v1/ssqm1801'
 const holdingsInit = {method:'POST',body:'{}'}
+// Node may garbage-collect an unreferenced Request, and its signal then never fires.
+const heldRequests=[]
 
 const turns = (...starts) => starts.map((startMs,index)=>({route:index%2?'direct':'private',startMs,timeoutMs:200}))
 
@@ -82,6 +84,7 @@ test('a slow private holdings read starts a backup and aborts the losing request
  let primarySignal,direct=0
  globalThis.fetch=async()=>{direct++;return Response.json({route:'direct'})}
  const read=accountRead({fetch(request){
+  heldRequests.push(request)
   primarySignal=request.signal
   return new Promise((_,reject)=>primarySignal.addEventListener('abort',()=>reject(primarySignal.reason),{once:true}))
  }},turns(0,1))
@@ -130,7 +133,7 @@ for(const path of ['ssqm0004','ssqm2952','ssqm1801'])test(path+' recovers on a l
  try{
   const read=accountRead({fetch(request){
    if(++calls===2)return Promise.resolve(Response.json({cash:1}))
-   signals.push(request.signal);return hang(request.signal)
+   heldRequests.push(request);signals.push(request.signal);return hang(request.signal)
   }},turns(0,5,20,1000))
   const response=await read('https://developer.kbsec.com:32484/api/v1/'+path,holdingsInit)
   assert.deepEqual(await response.json(),{cash:1})
