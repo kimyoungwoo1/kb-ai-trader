@@ -47,7 +47,7 @@ export function orderNotice(row:Row,name:string,now=new Date()):{stage:string;ti
 }
 
 const COLUMNS='id,code,side,quantity,limit_price,filled_quantity,state,broker_order_id,write_diagnostic,updated_at'
-async function stockNames(db:any,now:Date):Promise<Map<string,string>>{
+export async function stockNames(db:any,now:Date):Promise<Map<string,string>>{
  const names=new Map<string,string>()
  try{
   for(const item of [...(await readLiveUniverse(db,now)??[]),...((await readLiveScan(db))?.candidates??[])])

@@ -6,7 +6,7 @@ import NotificationCenter from './NotificationCenter'
 import LiveTrial from './LiveTrial'
 import ManualLimitOrder from './ManualLimitOrder'
 
-type Holding = { name: string; code: string; quantity: number; orderable: number; unsettled?: boolean; averagePrice?: number; currentPrice?: number; valuation?: number; profitLoss?: number; yieldRate?: number }
+type Holding = { name: string; code: string; quantity: number; orderable: number; unsettled?: boolean; averagePrice?: number; currentPrice?: number; valuation?: number; profitLoss?: number; yieldRate?: number; pricedAt?: string }
 
 const normalizeHoldingCode = (value: unknown) => String(value ?? '').trim().replace(/^A(?=[0-9]{6}$)/i, '')
 const holdingNumber = (value: unknown) => {
@@ -219,6 +219,7 @@ export default function App() {
               valuation: holdingNumber(row.val_amt),
               profitLoss: holdingNumber(row.val_pl),
               yieldRate: holdingNumber(row.val_yld),
+              pricedAt: valuationResult.checked_at,
             }))
             if (Array.isArray(holdingsResult?.data?.dataBody?.Record1)) {
               setHoldings(previous => previous.map(holding => {

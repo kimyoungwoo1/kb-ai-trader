@@ -4,6 +4,7 @@ import {entryRangeDecision,readDailyRange} from './dailyRange'
 import {readLiveScan,readScanReport} from './marketScan'
 import {summarizeRuns,type ScanRun} from './scanReport'
 import {readUniverseStatus} from './liveUniverse'
+import {stockNames} from './liveOrderNotices'
 import {dailyBuysBlocked,readLiveBuyJournalSummary} from './liveOrderJournal'
 import {LIVE_BUY_LIMIT_LABEL,LIVE_BUY_LIMIT_WON,LIVE_MAX_POSITIONS,LIVE_DAILY_BUYS,LIVE_BUY_CONFIRMATION,liveBuyRequiredCash} from '../../src/livePilotLimits'
 import { getLiveGate, disarmLiveTrading, armLiveTrading, submitManualLimitBuy, diagnoseManualBuy, diagnoseAutoBuy, resolveMissingLiveOrder, recoverMissingLiveOrder, closeManualPosition, type LiveEnv } from './liveExecution'
@@ -52,9 +53,10 @@ export async function liveTrialApi(db:Db|undefined,input:unknown,env?:LiveEnv):P
       const gate=await getLiveGate(db,env||{})
       const journal=await db.prepare("SELECT j.id,j.trading_day,j.code,j.side,j.quantity,j.limit_price,j.reserved_won,j.state,j.broker_order_id,j.filled_quantity,j.created_at,j.updated_at,j.retry_exempt,j.write_diagnostic,c.status AS cancel_status,c.cancel_order_no FROM live_order_journal j LEFT JOIN live_cancel_journal c ON c.order_id=j.id ORDER BY j.created_at DESC LIMIT 20").all()
       const progress=full?await readLiveProgress(db):null
+      const autoFills=full?await readAutoFills(db):null
       return reply({success:true,enabled:gate.enabled,armed:gate.armed,persistent:gate.persistent,hardEnabled:gate.hardEnabled,brokerOrdersVerified:false,
         mode:gate.armed?'ARMED_PILOT':'LOCKED_PILOT',limits,updatedAt:settings?.updated_at||null,
-        ...(full?{candidates:rows?.results||[],progress}:{}),orders:journal.results||[],gate,
+        ...(full?{candidates:rows?.results||[],progress,autoFills}:{}),orders:journal.results||[],gate,
         message:gate.armed?(gate.persistent?'자동매매 승인 유지 · 정규장에만 주문':'기존 당일 승인 · 계속 유지하려면 잠금 후 다시 활성화')+
         (gate.enabled?'':' · 정규장 대기'):'실주문 잠금 상태 · 보유·예수금 조회만 동작합니다.'})
     }
@@ -264,6 +266,20 @@ async function readScanHealth(db:Db,now=new Date()){
         journal.symbols>=LIVE_MAX_POSITIONS?'동시 보유 종목 수가 가득 참':
         journal.principal>=LIVE_BUY_LIMIT_WON?'매수 한도를 모두 사용':null,
     }
+  }catch{return null}
+}
+
+/** Every filled automatic order, for the profit panel. The ledger list above stops at 20 rows
+ * and also holds refused orders, so a total from it would silently lose older trades. */
+async function readAutoFills(db:Db,now=new Date()){
+  try{
+    const found=await db.prepare("SELECT code,side,filled_quantity,limit_price,trading_day,"+
+      "(SELECT name FROM live_trial_candidates c WHERE c.code=live_order_journal.code ORDER BY c.id DESC LIMIT 1) AS name "+
+      "FROM live_order_journal WHERE filled_quantity>0 AND id NOT LIKE 'manual-buy-%' ORDER BY created_at").all()
+    const rows:Array<{code:string;name:string|null}>=found.results??[]
+    if(rows.every(row=>row.name))return rows
+    const names=await stockNames(db,now)
+    return rows.map(row=>({...row,name:row.name||names.get(row.code)||null}))
   }catch{return null}
 }
 
