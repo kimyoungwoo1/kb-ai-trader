@@ -450,7 +450,7 @@ const service = {
     if (url.pathname === "/api/kb/quotes" && request.method === "POST") {
       if (!env.KB_APP_KEY || !env.KB_APP_SECRET)
         return json({ success: false, stage: "configuration", message: "KB Open API 자격 정보가 없습니다." }, 503);
-      let body: { stocks?: { code?: string; name?: string }[] };
+      let body: { stocks?: { code?: string; name?: string }[]; fresh?: boolean };
       try { body = await request.json() as typeof body; }
       catch { return json({ success: false, message: "요청 형식이 올바르지 않습니다." }, 400); }
       const requested = Array.isArray(body.stocks) ? body.stocks : [];
@@ -484,7 +484,7 @@ const service = {
         const stock = stocks[index];
         // Scope is this Cron invocation only. Never refresh the observation
         // timestamp on a hit, or use a quote past the live-entry freshness limit.
-        const saved=attempt===1?cronQuotes?.get(stock.code):undefined;
+        const saved=attempt===1&&body.fresh!==true?cronQuotes?.get(stock.code):undefined;
         const age=saved?Date.now()-saved.receivedAt:-1;
         if(saved&&age>=0&&age<20_000){
           const price=Number(String(kbQuotePrice(saved.payload)??'').replace(/,/g,''));

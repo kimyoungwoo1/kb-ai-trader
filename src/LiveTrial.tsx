@@ -32,7 +32,7 @@ const decisionLabels:Record<string,string>={
  symbol_already_traded:'자동매매로 이미 매도 주문한 종목 · 재매수 제외',
  range_too_wide:`최근 20일 하루 평균 변동폭이 ${LIVE_MAX_DAILY_RANGE_PCT}% 이상 · 매수 제외`,
  range_unverified:'주문 미전송 · 최근 20일 변동폭 확인 실패',
- price_suspect:'주문 미전송 · 전일 종가 대비 상하한가를 벗어난 비정상 시세',
+ price_suspect:'주문 안 함 · KB가 보낸 가격이 실제 시세와 맞지 않아 무시',
  journal_unavailable:'서버 주문 원장 확인 실패', risk_blocked:'주문 한도 또는 위험 조건 미충족',
  duplicate_or_blocked:'중복 주문 또는 원장 제한으로 보류', not_claimed:'서버 주문 전송권 미확보',
  disarmed_after_claim:'전송 직전 잠금 또는 정규장 종료', stale_signal:'신호 유효시간 초과',
