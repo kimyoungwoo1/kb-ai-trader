@@ -728,7 +728,7 @@ async function main(){
     const managed=config.triggers.crons
     const scheduleKey=cron=>cron.trim().toLowerCase().replace(/\s+/g,' ')
     const managedKeys=managed.map(scheduleKey)
-    const retiredKeys=new Set(['* * * * *','55,57,59 23 * * SUN-THU'].map(scheduleKey))
+    const retiredKeys=new Set(['* * * * *','* 0-6 * * MON-FRI','55,57,59 23 * * SUN-THU'].map(scheduleKey))
     const replacedKeys=new Set([...retiredKeys,...managedKeys])
     const newSchedules=[...oldSchedules.filter(({cron})=>!replacedKeys.has(scheduleKey(cron))),
       ...managed.map(cron=>({cron}))]
@@ -745,7 +745,7 @@ async function main(){
       catch{console.error('⚠ 기존 Cron 스케줄 복구 실패 · 운영 설정 확인 필요')}
       throw error
     }
-    console.log('✓ Cron 2개 등록 확인 · 평일 08:50~08:59 매분 KB 인증 준비 · 정규장 1분마다 주문 감시와 매수 후보 검사 따로 실행 · 15:35 마감 작업 · 15:40·15:45 토큰 만료 시각 점검')
+    console.log('✓ 단일 Cron 등록 확인 · 평일 08:50~08:59 매분 KB 인증 준비 · 정규장 1분마다 주문 감시와 매수 후보 검사 동시 실행 · 15:35 마감 작업 · 15:40·15:45 토큰 만료 시각 점검')
   }
   console.log('✅ 운영 반영 성공: '+domain)
 }
